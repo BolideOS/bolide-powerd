@@ -6,11 +6,20 @@
 #include <QMap>
 #include <QVector>
 #include <QDBusAbstractAdaptor>
+#include <QDBusConnection>
+#include <QDBusMessage>
 #include "profilemanager.h"
 #include "batterymonitor.h"
 #include "healthmonitor.h"
 #include "healthstore.h"
+#include "sensorleasemanager.h"
 #include "common.h"
+
+class SubsystemController;
+class WorkoutController;
+class UserLifecycleController;
+class DisplayController;
+class SystemController;
 
 class DBusInterface : public QDBusAbstractAdaptor
 {
@@ -19,7 +28,13 @@ class DBusInterface : public QDBusAbstractAdaptor
 
 public:
     explicit DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
-                           HealthMonitor *hm = nullptr, HealthStore *hs = nullptr);
+                           HealthMonitor *hm = nullptr, HealthStore *hs = nullptr,
+                           SensorLeaseManager *sensorLeases = nullptr,
+                           SubsystemController *subsystems = nullptr,
+                           WorkoutController *workout = nullptr,
+                           UserLifecycleController *lifecycle = nullptr,
+                           DisplayController *display = nullptr,
+                           SystemController *system = nullptr);
 
 public Q_SLOTS:
     // Profile management
@@ -33,7 +48,15 @@ public Q_SLOTS:
 
     // Workout
     bool StartWorkout(const QString &workoutType);
+    bool PauseWorkout();
+    bool ResumeWorkout();
     bool StopWorkout();
+    QString GetWorkoutState();
+    QString GetRecentWorkouts(int limit);
+    QString GetWorkout(const QString &sessionId);
+    QString GetWorkoutSamples(
+        const QString &sessionId, int offset, int limit);
+    QString ImportWorkout(const QString &envelopeJson);
     QString GetWorkoutProfiles();
     bool SetWorkoutProfile(const QString &workoutType, const QString &profileId);
 
@@ -63,14 +86,35 @@ public Q_SLOTS:
     // or disable the sensor while at least one access grant is active.
     bool RequestSensorAccess(const QString &sensorName, int minIntervalMs);
     bool ReleaseSensorAccess(const QString &sensorName);
+    QString AcquireSensorLease(const QString &sensorName, int minIntervalMs,
+                               const QString &purpose, int ttlMs);
+    bool RenewSensorLease(const QString &leaseId, int ttlMs);
+    bool ReleaseSensorLease(const QString &leaseId);
     QString GetAvailableSensors();
     QString GetActiveSensorGrants();
+    QString GetSensorDiagnostics();
+    QString ImportLegacyHealthBatch(const QString &batchJson);
+    QString GetImportedHealthRecord(const QString &destinationId);
+    QString GetImportedHealthRecords(
+        const QString &kind, int offset, int limit);
+
+    // Display and user-input coordination
+    QString GetDisplayState();
+    QString SetDisplayPolicy(const QString &policyJson);
+    QString RequestDisplayState(bool on);
+    QString AcquireDisplayInputLease(
+        const QString &purpose, int ttlMs);
+    QString RenewDisplayInputLease(
+        const QString &leaseId, int ttlMs);
+    QString ReleaseDisplayInputLease(const QString &leaseId);
+    bool RequestInteractionBoost(int durationMs);
 
 Q_SIGNALS:
     void ActiveProfileChanged(const QString &id, const QString &name);
     void ProfilesChanged();
     void WorkoutStarted(const QString &workoutType, const QString &profileId);
     void WorkoutStopped();
+    void WorkoutStateChanged(const QString &stateJson);
     void BatteryLevelChanged(int level, bool charging);
     void BatteryHealthChanged(int healthPercent, int learnedMah, int designMah);
     void ChargeLimitChanged(bool enabled, int percent);
@@ -78,29 +122,54 @@ Q_SIGNALS:
     void SensorAccessReleased(const QString &sensorName);
     void HealthSettingsChanged(const QString &settingsJson);
     void HealthDataUpdated(const QString &metric);
+    void DisplayStateChanged(const QString &stateJson);
 
 private Q_SLOTS:
     void onProfileManagerActiveProfileChanged(const QString &id, const QString &name);
     void onProfileManagerProfilesChanged();
+    void onDisplayOperationFinished(
+        quint64 operationId, const QJsonObject &result);
 
 private:
+    struct PendingDisplayReply {
+        PendingDisplayReply()
+            : connection(QString())
+        {
+        }
+
+        PendingDisplayReply(
+            const QDBusConnection &replyConnection,
+            const QDBusMessage &replyRequest)
+            : connection(replyConnection)
+            , request(replyRequest)
+        {
+        }
+
+        QDBusConnection connection;
+        QDBusMessage request;
+    };
+
     ProfileManager *m_profileManager;
     BatteryMonitor *m_batteryMonitor;
     HealthMonitor *m_healthMonitor;
     HealthStore *m_healthStore;
-    QString m_previousProfileId;
-    QString m_activeWorkoutType;
-    bool m_workoutActive;
+    SensorLeaseManager *m_sensorLeases;
+    SubsystemController *m_subsystems;
+    WorkoutController *m_workoutController;
+    UserLifecycleController *m_lifecycleController;
+    DisplayController *m_displayController;
+    SystemController *m_systemController;
+    QHash<quint64, PendingDisplayReply> m_pendingDisplayReplies;
     QString m_cachedProfilesJson;  // Invalidated on ProfilesChanged
 
     // ── Sensor access tracking ─────────────────────────────────────────
-    struct SensorGrant {
-        int minIntervalMs;
-    };
-    // sensor name → list of grants (one per RequestSensorAccess call)
-    QMap<QString, QVector<SensorGrant>> m_sensorGrants;
-    int effectiveInterval(const QString &sensorName) const;
-    void applySensorMode(const QString &sensorName);
+    QMap<QString, QStringList> m_legacyLeaseIds;
+    const QDBusContext &dbusContext() const;
+    bool calledFromDBus() const;
+    QString requestCaller() const;
+    bool rejectIfTransitioning(const QString &operation);
+    QString beginDisplayOperation(quint64 operationId);
+    QString compactJson(const QJsonObject &object) const;
 };
 
 #endif // DBUSINTERFACE_H

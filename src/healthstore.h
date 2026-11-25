@@ -25,12 +25,30 @@ public:
 
     struct Sample {
         qint64  ts;         // unix epoch ms
-        QString metric;     // "hr", "steps", "hrv_rmssd", "spo2", "rr_interval"
+        QString metric;     // "hr", "workout_steps", "gps", "barometer", ...
         double  value;
-        int     quality;    // 0=good, 1=motion artifact, 2=weak signal
+        int     quality = 0; // 0=good, 1=motion artifact, 2=weak signal
+        QString source;
+        qint64  sourceTs = 0;
+        QJsonObject metadata;
+        QString workoutSessionId;
     };
 
     bool writeSamples(const QVector<Sample> &samples);
+
+    struct StepCounterState {
+        bool valid = false;
+        QString source;
+        qint64 counter = 0;
+        qint64 sourceTs = 0;
+        QString localDay;
+        qint64 updatedAt = 0;
+    };
+
+    StepCounterState stepCounterState(const QString &source) const;
+    bool setStepCounterState(const StepCounterState &state);
+    bool writeSamplesAndStepState(const QVector<Sample> &samples,
+                                  const StepCounterState &state);
 
     // ─── Read (called by D-Bus for UI) ──────────────────────────────────
 
@@ -50,6 +68,25 @@ public:
     qint64 startSession(const QString &type);
     bool endSession(qint64 sessionId, const QJsonObject &metadata = QJsonObject());
     QJsonArray querySessions(const QString &type, qint64 fromTs, qint64 toTs) const;
+    bool saveWorkoutState(const QJsonObject &state);
+    QJsonObject latestUnfinishedWorkoutState() const;
+    QJsonArray recentWorkouts(int limit = 10) const;
+    static constexpr int MAX_WORKOUT_READ_RESULTS = 1000;
+    static constexpr int MAX_WORKOUT_SAMPLE_PAGE_RESULTS = 500;
+    QJsonObject workoutDetails(
+        const QString &sessionId,
+        int maxResults = MAX_WORKOUT_READ_RESULTS) const;
+    QJsonArray queryWorkoutSamples(const QString &sessionId,
+                                   const QString &metric,
+                                   int maxResults = 120) const;
+    QJsonObject importWorkoutEnvelope(const QString &payloadJson);
+    QJsonObject workoutSamplesPage(
+        const QString &sessionId, int offset, int limit) const;
+    QJsonObject importLegacyHealthBatch(const QString &payloadJson);
+    QJsonObject importedHealthRecord(
+        const QString &destinationId) const;
+    QJsonObject importedHealthRecords(
+        const QString &kind, int offset, int limit) const;
 
     // ─── Sync watermarks (for incremental phone sync) ────────────────────
 
@@ -63,9 +100,18 @@ public:
 
 private:
     bool createTables();
+    bool columnExists(const QString &table, const QString &column) const;
+    bool writeSamplesInternal(const QVector<Sample> &samples,
+                              const StepCounterState *state);
     bool exec(const char *sql);
+    QJsonObject importWorkoutEnvelopeInternal(
+        const QString &payloadJson, bool allowOversize,
+        bool manageTransaction = true);
+    QJsonObject importWorkoutV2Envelope(
+        const QJsonObject &envelope, const QString &payloadJson);
     QString m_dbPath;
     sqlite3 *m_db;
+    friend class TestDBusInterface;
 };
 
 #endif // HEALTHSTORE_H

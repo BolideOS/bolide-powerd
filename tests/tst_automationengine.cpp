@@ -379,6 +379,12 @@ void TestAutomationEngine::testWorkoutStartSwitchesProfile()
 
 void TestAutomationEngine::testWorkoutStopRestoresProfile()
 {
+    PowerProfile normal =
+        m_profileManager->profile(QStringLiteral("normal"));
+    normal.automation.time_rules[0].start = QStringLiteral("00:00");
+    normal.automation.time_rules[0].end = QStringLiteral("00:00");
+    QVERIFY(m_profileManager->updateProfile(normal));
+
     QSignalSpy switchSpy(m_engine, &AutomationEngine::profileSwitchRequested);
     QSignalSpy workoutStopSpy(m_engine, &AutomationEngine::workoutStopped);
     

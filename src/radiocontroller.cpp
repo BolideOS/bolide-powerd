@@ -1,4 +1,5 @@
 #include "radiocontroller.h"
+#include "subsystemcontroller.h"
 #include <QDBusConnection>
 #include <QDBusReply>
 #include <QDBusError>
@@ -6,7 +7,14 @@
 #include <QDateTime>
 
 RadioController::RadioController(QObject *parent)
+    : RadioController(nullptr, parent)
+{
+}
+
+RadioController::RadioController(SubsystemController *subsystems,
+                                 QObject *parent)
     : QObject(parent)
+    , m_subsystems(subsystems)
     , m_bluezAdapter(nullptr)
     , m_bluezProperties(nullptr)
     , m_connmanManager(nullptr)
@@ -14,137 +22,137 @@ RadioController::RadioController(QObject *parent)
     , m_connmanBtTechnology(nullptr)
     , m_neardManager(nullptr)
     , m_syncTimer(new QTimer(this))
+    , m_syncWindowTimer(new QTimer(this))
     , m_sleepMode(false)
     , m_bluezAvailable(false)
     , m_connmanAvailable(false)
     , m_neardAvailable(false)
+    , m_manualBleRequested(false)
+    , m_manualWifiRequested(false)
+    , m_syncRequirementRequested(false)
+    , m_syncWindowActive(false)
 {
     qDebug() << "RadioController: Initializing radio control subsystem";
     
-    QDBusConnection systemBus = QDBusConnection::systemBus();
-    
-    // Initialize BlueZ adapter interface
-    m_bluezAdapter = new QDBusInterface(
-        "org.bluez",
-        "/org/bluez/hci0",
-        "org.bluez.Adapter1",
-        systemBus,
-        this
-    );
-    
-    // Initialize BlueZ properties interface (for setting Powered property)
-    m_bluezProperties = new QDBusInterface(
-        "org.bluez",
-        "/org/bluez/hci0",
-        "org.freedesktop.DBus.Properties",
-        systemBus,
-        this
-    );
-    
-    if (m_bluezAdapter->isValid() && m_bluezProperties->isValid()) {
-        m_bluezAvailable = true;
-        qDebug() << "RadioController: BlueZ adapter available";
-    } else {
-        qWarning() << "RadioController: BlueZ not available:" << m_bluezAdapter->lastError().message();
-    }
-    
-    // Initialize ConnMan manager interface
-    m_connmanManager = new QDBusInterface(
-        "net.connman",
-        "/",
-        "net.connman.Manager",
-        systemBus,
-        this
-    );
-    
-    if (m_connmanManager->isValid()) {
-        m_connmanAvailable = true;
-        qDebug() << "RadioController: ConnMan available";
-        
-        // Get WiFi technology interface
-        m_connmanTechnology = new QDBusInterface(
-            "net.connman",
-            "/net/connman/technology/wifi",
-            "net.connman.Technology",
+    if (!m_subsystems) {
+        QDBusConnection systemBus = QDBusConnection::systemBus();
+
+        m_bluezAdapter = new QDBusInterface(
+            "org.bluez",
+            "/org/bluez/hci0",
+            "org.bluez.Adapter1",
             systemBus,
             this
         );
-        
-        if (!m_connmanTechnology->isValid()) {
-            qWarning() << "RadioController: WiFi technology interface not available";
-        }
-        
-        // Get Bluetooth technology interface
-        m_connmanBtTechnology = new QDBusInterface(
-            "net.connman",
-            "/net/connman/technology/bluetooth",
-            "net.connman.Technology",
+        m_bluezProperties = new QDBusInterface(
+            "org.bluez",
+            "/org/bluez/hci0",
+            "org.freedesktop.DBus.Properties",
             systemBus,
             this
         );
-        
-        if (!m_connmanBtTechnology->isValid()) {
-            qWarning() << "RadioController: Bluetooth technology interface not available";
+
+        if (m_bluezAdapter->isValid() && m_bluezProperties->isValid()) {
+            m_bluezAvailable = true;
+            qDebug() << "RadioController: BlueZ adapter available";
+        } else {
+            qWarning() << "RadioController: BlueZ not available:"
+                       << m_bluezAdapter->lastError().message();
         }
-    } else {
-        qWarning() << "RadioController: ConnMan not available:" << m_connmanManager->lastError().message();
-    }
-    
-    // Initialize Neard (NFC) interface
-    m_neardManager = new QDBusInterface(
-        "org.neard",
-        "/",
-        "org.neard.Manager",
-        systemBus,
-        this
-    );
-    
-    if (m_neardManager->isValid()) {
-        m_neardAvailable = true;
-        qDebug() << "RadioController: Neard (NFC) available";
-    } else {
-        qDebug() << "RadioController: Neard not available (NFC not supported)";
+
+        m_connmanManager = new QDBusInterface(
+            "net.connman",
+            "/",
+            "net.connman.Manager",
+            systemBus,
+            this
+        );
+        if (m_connmanManager->isValid()) {
+            m_connmanAvailable = true;
+            qDebug() << "RadioController: ConnMan available";
+            m_connmanTechnology = new QDBusInterface(
+                "net.connman",
+                "/net/connman/technology/wifi",
+                "net.connman.Technology",
+                systemBus,
+                this
+            );
+            if (!m_connmanTechnology->isValid()) {
+                qWarning()
+                    << "RadioController: WiFi technology interface not available";
+            }
+            m_connmanBtTechnology = new QDBusInterface(
+                "net.connman",
+                "/net/connman/technology/bluetooth",
+                "net.connman.Technology",
+                systemBus,
+                this
+            );
+            if (!m_connmanBtTechnology->isValid()) {
+                qWarning()
+                    << "RadioController: Bluetooth technology interface not available";
+            }
+        } else {
+            qWarning() << "RadioController: ConnMan not available:"
+                       << m_connmanManager->lastError().message();
+        }
+
+        m_neardManager = new QDBusInterface(
+            "org.neard",
+            "/",
+            "org.neard.Manager",
+            systemBus,
+            this
+        );
+        if (m_neardManager->isValid()) {
+            m_neardAvailable = true;
+            qDebug() << "RadioController: Neard (NFC) available";
+        } else {
+            qDebug() << "RadioController: Neard not available (NFC not supported)";
+        }
     }
     
     // Connect sync timer
     m_syncTimer->setTimerType(Qt::CoarseTimer);
     connect(m_syncTimer, &QTimer::timeout, this, &RadioController::onSyncTimer);
+    m_syncWindowTimer->setSingleShot(true);
+    m_syncWindowTimer->setTimerType(Qt::CoarseTimer);
+    connect(m_syncWindowTimer, &QTimer::timeout,
+            this, &RadioController::endSyncWindow);
+    if (m_subsystems) {
+        connect(m_subsystems, &SubsystemController::subsystemStateChanged,
+                this, &RadioController::onSubsystemStateChanged);
+        connect(m_subsystems, &SubsystemController::transitionFailed,
+                this, [this](const QString &subsystem,
+                             const QString &reason) {
+            if (m_syncRequirementRequested &&
+                subsystem == m_syncSubsystem) {
+                m_lastSyncError = reason;
+                emit radioError(QStringLiteral("sync"), reason);
+            }
+        });
+    }
 }
 
 RadioController::~RadioController()
 {
+    stopSyncBundle();
     stopSyncSchedule();
+    if (m_subsystems &&
+        (m_manualBleRequested || m_manualWifiRequested)) {
+        m_subsystems->requestRequirements(
+            QStringLiteral("radio-manual"), QSet<QString>(),
+            QStringLiteral("radio controller shutdown"));
+    }
 }
 
 bool RadioController::applyConfig(const RadioConfig &config)
 {
     qDebug() << "RadioController: Applying radio configuration";
     
-    bool success = true;
-    
-    // Apply BLE configuration
-    bool bleEnabled = (config.ble.state == RadioState::On);
-    success &= setBleState(bleEnabled);
-    
-    // Apply WiFi configuration
-    bool wifiEnabled = (config.wifi.state == RadioState::On);
-    success &= setWifiState(wifiEnabled);
-    
-    // LTE
-    success &= setLteState(lteStateToString(config.lte.state));
-    
-    // Apply NFC configuration
-    bool nfcEnabled = (config.nfc.state == RadioState::On);
-    success &= setNfcState(nfcEnabled);
-    
-    if (success) {
-        m_currentConfig = config;
-        
-        // Setup sync scheduling based on BLE and WiFi configs
-        setupSyncSchedule(config.ble, config.wifi);
-    }
-    
-    return success;
+    m_currentConfig = config;
+    setupSyncSchedule(config.ble, config.wifi);
+    return true;
 }
 
 RadioConfig RadioController::currentConfig() const
@@ -154,76 +162,36 @@ RadioConfig RadioController::currentConfig() const
 
 bool RadioController::setBleState(bool enabled)
 {
-    // Use ConnMan to control Bluetooth power — this keeps BlueZ and ConnMan in sync.
-    // Bypassing ConnMan and talking to BlueZ directly causes state desync.
-    if (m_connmanAvailable && m_connmanBtTechnology && m_connmanBtTechnology->isValid()) {
-        qDebug() << "RadioController: Setting BLE to" << (enabled ? "enabled" : "disabled") << "via ConnMan";
-        
-        QDBusReply<void> reply = m_connmanBtTechnology->call(
-            "SetProperty",
-            "Powered",
-            QVariant::fromValue(QDBusVariant(enabled))
-        );
-        
-        if (!reply.isValid()) {
-            qWarning() << "RadioController: Failed to set BLE state via ConnMan:" << reply.error().message();
-            emit radioError("ble", reply.error().message());
-            return false;
-        }
-        
-        qDebug() << "RadioController: BLE" << (enabled ? "enabled" : "disabled");
-        return true;
-    }
-    
-    // Fallback to BlueZ direct if ConnMan BT technology is unavailable
-    if (!m_bluezAvailable || !m_bluezProperties || !m_bluezProperties->isValid()) {
-        qWarning() << "RadioController: Neither ConnMan BT nor BlueZ available, cannot set BLE state";
+    if (!m_subsystems) {
+        m_lastSyncError = QStringLiteral("subsystem controller unavailable");
         return false;
     }
-    
-    qWarning() << "RadioController: ConnMan BT unavailable, falling back to BlueZ direct (state may desync)";
-    
-    QDBusReply<void> reply = m_bluezProperties->call(
-        "Set",
-        "org.bluez.Adapter1",
-        "Powered",
-        QVariant::fromValue(QDBusVariant(enabled))
-    );
-    
-    if (!reply.isValid()) {
-        qWarning() << "RadioController: Failed to set BLE state:" << reply.error().message();
-        emit radioError("ble", reply.error().message());
-        return false;
-    }
-    
-    qDebug() << "RadioController: BLE" << (enabled ? "enabled" : "disabled") << "(BlueZ fallback)";
-    return true;
+    m_manualBleRequested = enabled;
+    QSet<QString> requirements;
+    if (m_manualBleRequested)
+        requirements.insert(QStringLiteral("bluetooth"));
+    if (m_manualWifiRequested)
+        requirements.insert(QStringLiteral("wifi"));
+    return m_subsystems->requestRequirements(
+        QStringLiteral("radio-manual"), requirements,
+        QStringLiteral("manual radio request"));
 }
 
 bool RadioController::setWifiState(bool enabled)
 {
-    if (!m_connmanAvailable || !m_connmanTechnology || !m_connmanTechnology->isValid()) {
-        qWarning() << "RadioController: ConnMan WiFi technology not available";
+    if (!m_subsystems) {
+        m_lastSyncError = QStringLiteral("subsystem controller unavailable");
         return false;
     }
-    
-    qDebug() << "RadioController: Setting WiFi to" << (enabled ? "enabled" : "disabled");
-    
-    // Set Powered property on WiFi technology
-    QDBusReply<void> reply = m_connmanTechnology->call(
-        "SetProperty",
-        "Powered",
-        QVariant::fromValue(QDBusVariant(enabled))
-    );
-    
-    if (!reply.isValid()) {
-        qWarning() << "RadioController: Failed to set WiFi state:" << reply.error().message();
-        emit radioError("wifi", reply.error().message());
-        return false;
-    }
-    
-    qDebug() << "RadioController: WiFi" << (enabled ? "enabled" : "disabled");
-    return true;
+    m_manualWifiRequested = enabled;
+    QSet<QString> requirements;
+    if (m_manualBleRequested)
+        requirements.insert(QStringLiteral("bluetooth"));
+    if (m_manualWifiRequested)
+        requirements.insert(QStringLiteral("wifi"));
+    return m_subsystems->requestRequirements(
+        QStringLiteral("radio-manual"), requirements,
+        QStringLiteral("manual radio request"));
 }
 
 bool RadioController::setLteState(const QString &state)
@@ -264,12 +232,16 @@ void RadioController::triggerSync()
 
 bool RadioController::isBleAvailable() const
 {
-    return m_bluezAvailable;
+    return m_subsystems
+        ? m_subsystems->isActive(QStringLiteral("bluetooth"))
+        : m_bluezAvailable;
 }
 
 bool RadioController::isWifiAvailable() const
 {
-    return m_connmanAvailable;
+    return m_subsystems
+        ? m_subsystems->isActive(QStringLiteral("wifi"))
+        : m_connmanAvailable;
 }
 
 void RadioController::setSleepMode(bool sleeping)
@@ -280,17 +252,19 @@ void RadioController::setSleepMode(bool sleeping)
 
 void RadioController::onSyncTimer()
 {
-    // Check if we should skip sync due to sleep mode
-    bool bleDisableDuringSleep = m_currentConfig.ble.disable_during_sleep;
-    bool wifiDisableDuringSleep = m_currentConfig.wifi.disable_during_sleep;
-    
-    if (m_sleepMode && (bleDisableDuringSleep || wifiDisableDuringSleep)) {
+    const bool disableDuringSleep =
+        m_syncSubsystem == QLatin1String("bluetooth")
+        ? m_currentConfig.ble.disable_during_sleep
+        : m_currentConfig.wifi.disable_during_sleep;
+    if (m_sleepMode && disableDuringSleep) {
         qDebug() << "RadioController: Skipping sync - sleep mode enabled and disable_during_sleep is true";
         return;
     }
     
-    // Trigger the sync
-    triggerSync();
+    if (!beginSyncWindow())
+        return;
+    if (m_syncWindowActive)
+        triggerSync();
 }
 
 void RadioController::setupSyncSchedule(const RadioEntry &bleConfig, const RadioEntry &wifiConfig)
@@ -300,21 +274,29 @@ void RadioController::setupSyncSchedule(const RadioEntry &bleConfig, const Radio
     // Determine which sync mode to use (prefer BLE if both are configured)
     const RadioEntry *activeConfig = nullptr;
     
-    if (bleConfig.state == RadioState::On && bleConfig.sync_mode != SyncMode::Manual) {
+    if (bleConfig.state == RadioState::On &&
+        bleConfig.sync_mode != SyncMode::Manual) {
         activeConfig = &bleConfig;
         qDebug() << "RadioController: Using BLE sync configuration";
-    } else if (wifiConfig.state == RadioState::On && wifiConfig.sync_mode != SyncMode::Manual) {
+    } else if (wifiConfig.state == RadioState::On &&
+               wifiConfig.sync_mode != SyncMode::Manual) {
         activeConfig = &wifiConfig;
         qDebug() << "RadioController: Using WiFi sync configuration";
     }
     
     if (!activeConfig) {
+        m_syncSubsystem.clear();
         qDebug() << "RadioController: No automatic sync configured";
         return;
     }
+
+    const QString subsystem = activeConfig == &bleConfig
+        ? QStringLiteral("bluetooth") : QStringLiteral("wifi");
+    m_syncSubsystem = subsystem;
     
     if (activeConfig->sync_mode == SyncMode::Interval) {
         // Interval-based sync
+        m_syncTimer->setSingleShot(false);
         int intervalMs = calculateIntervalMs(activeConfig->interval_hours);
         m_syncTimer->setInterval(intervalMs);
         m_syncTimer->start();
@@ -339,8 +321,112 @@ void RadioController::setupSyncSchedule(const RadioEntry &bleConfig, const Radio
     }
 }
 
+QString RadioController::syncSubsystem() const
+{
+    return m_syncSubsystem;
+}
+
+bool RadioController::beginSyncWindow()
+{
+    if (m_syncSubsystem.isEmpty()) {
+        m_lastSyncError = QStringLiteral("no sync subsystem configured");
+        emit radioError(QStringLiteral("sync"), m_lastSyncError);
+        return false;
+    }
+    if (!m_subsystems) {
+        m_lastSyncError = QStringLiteral("subsystem controller unavailable");
+        emit radioError(QStringLiteral("sync"), m_lastSyncError);
+        return false;
+    }
+
+    m_syncRequirementRequested = true;
+    const bool accepted = m_subsystems->requestRequirements(
+        QStringLiteral("radio-sync"),
+        {m_syncSubsystem},
+        QStringLiteral("bounded background sync"));
+    if (!accepted) {
+        m_lastSyncError = m_subsystems->diagnostics()
+            .value(QStringLiteral("last_error")).toString();
+        emit radioError(QStringLiteral("sync"), m_lastSyncError);
+        m_syncRequirementRequested = false;
+        return false;
+    }
+    if (m_subsystems->isRequirementsApplied(
+            QStringLiteral("radio-sync"), {m_syncSubsystem}))
+        startSyncWindow();
+    return true;
+}
+
+void RadioController::startSyncWindow()
+{
+    if (m_syncWindowActive)
+        return;
+    const RadioEntry &entry = m_syncSubsystem == QLatin1String("bluetooth")
+        ? m_currentConfig.ble : m_currentConfig.wifi;
+    const int durationMinutes = qBound(1, entry.max_duration_minutes, 30);
+    m_syncWindowActive = true;
+    m_lastSyncError.clear();
+    m_syncWindowTimer->start(durationMinutes * 60 * 1000);
+    emit syncWindowChanged(true);
+}
+
+void RadioController::endSyncWindow()
+{
+    stopSyncBundle();
+}
+
+void RadioController::onSubsystemStateChanged(
+    const QString &subsystem, const QString &state, const QString &)
+{
+    if (subsystem != m_syncSubsystem || !m_syncRequirementRequested ||
+        m_syncWindowActive) {
+        return;
+    }
+    if (state == QLatin1String("active")) {
+        startSyncWindow();
+        triggerSync();
+    }
+}
+
+void RadioController::syncCompleted()
+{
+    stopSyncBundle();
+}
+
+void RadioController::stopSyncBundle()
+{
+    if (!m_syncWindowActive && !m_syncRequirementRequested)
+        return;
+    const bool wasActive = m_syncWindowActive;
+    m_syncWindowActive = false;
+    m_syncRequirementRequested = false;
+    m_syncWindowTimer->stop();
+    if (m_subsystems)
+        m_subsystems->requestRequirements(
+            QStringLiteral("radio-sync"), QSet<QString>(),
+            QStringLiteral("sync window complete"));
+    if (wasActive)
+        emit syncWindowChanged(false);
+}
+
+QJsonObject RadioController::diagnostics() const
+{
+    QJsonObject result;
+    result[QStringLiteral("sync_window_active")] = m_syncWindowActive;
+    result[QStringLiteral("sync_requirement_requested")] =
+        m_syncRequirementRequested;
+    result[QStringLiteral("sync_subsystem")] = m_syncSubsystem;
+    result[QStringLiteral("last_error")] = m_lastSyncError;
+    result[QStringLiteral("ble_requested")] =
+        m_currentConfig.ble.state == RadioState::On;
+    result[QStringLiteral("wifi_requested")] =
+        m_currentConfig.wifi.state == RadioState::On;
+    return result;
+}
+
 void RadioController::stopSyncSchedule()
 {
+    stopSyncBundle();
     if (m_syncTimer->isActive()) {
         m_syncTimer->stop();
         qDebug() << "RadioController: Sync schedule stopped";
@@ -359,6 +445,5 @@ QTime RadioController::calculateNextWindowStart(const QString &startTime)
 
 int RadioController::calculateIntervalMs(int hours)
 {
-    // Convert hours to milliseconds
-    return hours * 60 * 60 * 1000;
+    return qBound(1, hours, 24) * 60 * 60 * 1000;
 }

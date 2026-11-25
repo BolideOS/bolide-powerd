@@ -168,6 +168,34 @@ inline GpsMode gpsModeFromString(const QString &s)
     return GpsMode::Off;
 }
 
+enum class ProfileSamplingMode { Profile, TenMinuteBurst };
+
+inline QString profileSamplingModeToString(ProfileSamplingMode mode)
+{
+    switch (mode) {
+    case ProfileSamplingMode::Profile:
+        return QStringLiteral("profile");
+    case ProfileSamplingMode::TenMinuteBurst:
+        return QStringLiteral("ten_minute_burst");
+    }
+    return QStringLiteral("profile");
+}
+
+inline ProfileSamplingMode profileSamplingModeFromString(
+    const QString &value)
+{
+    const QString mode = value.toLower().trimmed();
+    if (mode == QLatin1String("ten_minute_burst") ||
+        mode == QLatin1String("10m_burst")) {
+        return ProfileSamplingMode::TenMinuteBurst;
+    }
+    if (mode != QLatin1String("profile") && !mode.isEmpty()) {
+        qWarning("Unknown ProfileSamplingMode '%s', defaulting to Profile",
+                 qPrintable(value));
+    }
+    return ProfileSamplingMode::Profile;
+}
+
 // ─── Radio enums ────────────────────────────────────────────────────────────
 
 enum class RadioState { Off, On };
@@ -425,6 +453,47 @@ struct AutomationConfig {
     bool operator!=(const AutomationConfig &o) const { return !(*this == o); }
 };
 
+// ─── Profile sampling and feature contracts ────────────────────────────────
+
+struct ProfileMetricSampling {
+    ProfileSamplingMode mode = ProfileSamplingMode::Profile;
+    int interval_minutes = 0;
+    int interval_ms = 0;
+
+    QJsonObject toJson() const;
+    static ProfileMetricSampling fromJson(const QJsonObject &obj);
+    bool operator==(const ProfileMetricSampling &o) const;
+    bool operator!=(const ProfileMetricSampling &o) const
+    {
+        return !(*this == o);
+    }
+};
+
+struct ProfileSamplingConfig {
+    ProfileMetricSampling heart_rate;
+    ProfileMetricSampling step_counter;
+
+    QJsonObject toJson() const;
+    static ProfileSamplingConfig fromJson(const QJsonObject &obj);
+    bool operator==(const ProfileSamplingConfig &o) const;
+    bool operator!=(const ProfileSamplingConfig &o) const
+    {
+        return !(*this == o);
+    }
+};
+
+struct ProfileFeaturesConfig {
+    bool dedicated_step_counter = false;
+
+    QJsonObject toJson() const;
+    static ProfileFeaturesConfig fromJson(const QJsonObject &obj);
+    bool operator==(const ProfileFeaturesConfig &o) const;
+    bool operator!=(const ProfileFeaturesConfig &o) const
+    {
+        return !(*this == o);
+    }
+};
+
 // ─── PowerProfile ───────────────────────────────────────────────────────────
 
 class PowerProfile {
@@ -435,6 +504,8 @@ public:
     QString          color;
     bool             builtin = false;
     SensorConfig     sensors;
+    ProfileSamplingConfig sampling;
+    ProfileFeaturesConfig features;
     RadioConfig      radios;
     SystemConfig     system;
     CpuConfig        cpu;

@@ -3,6 +3,7 @@
 #include <QFile>
 #include <QDir>
 #include <QDateTime>
+#include <QDataStream>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -29,6 +30,7 @@ private slots:
     void testPredictionConfidenceLevels();
     void testChangeBasedRecording();
     void testHeartbeatRecording();
+    void testHeartbeatSchedulesOnlyOnDemand();
     void testHistoryPersistence();
     void testHistoryPersistenceRoundTrip();
     void testMissingBatterySysfs();
@@ -37,6 +39,10 @@ private slots:
     void testAdaptivePollInterval();
     void testWorkoutPollSwitch();
     void testPredictionNoVectorCopy();
+    void testBelugaRevisionCapacityMapping();
+    void testChargerConnectionIsIndependentOfCharging();
+    void testBoundaryPersistenceWithoutLevelDrop();
+    void testLegacyHistoryVersionOneStillLoads();
 
     // Battery health tests
     void testHealthReadFromSysfs();
@@ -91,6 +97,72 @@ void TestBatteryMonitor::cleanup()
     configDir.removeRecursively();
     QDir sysfsDir(m_mockSysfsDir);
     sysfsDir.removeRecursively();
+}
+
+void TestBatteryMonitor::testBelugaRevisionCapacityMapping()
+{
+    QCOMPARE(BatteryMonitor::designCapacityForBelugaRevision(QStringLiteral("3")), 435000);
+    QCOMPARE(BatteryMonitor::designCapacityForBelugaRevision(QStringLiteral("4")), 435000);
+    QCOMPARE(BatteryMonitor::designCapacityForBelugaRevision(QStringLiteral("5")), 435000);
+    QCOMPARE(BatteryMonitor::designCapacityForBelugaRevision(QStringLiteral("A")), 300000);
+    QCOMPARE(BatteryMonitor::designCapacityForBelugaRevision(QStringLiteral("b")), 300000);
+    QCOMPARE(BatteryMonitor::designCapacityForBelugaRevision(QStringLiteral("unknown")), 0);
+
+    QByteArray rawRevision;
+    QDataStream stream(&rawRevision, QIODevice::WriteOnly);
+    stream.setByteOrder(QDataStream::BigEndian);
+    stream << quint32(10);
+    QCOMPARE(BatteryMonitor::normalizeHardwareRevision(rawRevision),
+             QStringLiteral("A"));
+    QCOMPARE(BatteryMonitor::normalizeHardwareRevisionName(QStringLiteral("10")),
+             QStringLiteral("A"));
+    QCOMPARE(BatteryMonitor::normalizeHardwareRevisionName(QStringLiteral("0x0b")),
+             QStringLiteral("B"));
+
+    BatteryMonitor monitor(m_configDir);
+    monitor.m_hostname = QStringLiteral("beluga");
+    monitor.m_hardwareRevision = QStringLiteral("3");
+    QCOMPARE(monitor.knownDesignCapacityUah(), 435000);
+    monitor.m_hardwareRevision = QStringLiteral("B");
+    QCOMPARE(monitor.knownDesignCapacityUah(), 300000);
+    monitor.m_hardwareRevision = QStringLiteral("unknown");
+    QCOMPARE(monitor.knownDesignCapacityUah(), 0);
+
+    const QString batteryPath = m_mockSysfsDir + QStringLiteral("/beluga-a");
+    createMockHealthSysfs(batteryPath, 100, QStringLiteral("Charging"),
+                          307000, 307000, 3900000, 0, 270, 0);
+    monitor.m_hostname = QStringLiteral("beluga");
+    monitor.m_hardwareRevision = QStringLiteral("A");
+    monitor.m_powerSupplyPath = batteryPath;
+    monitor.m_healthSourcePaths = QStringList() << batteryPath;
+    monitor.readBatteryHealth();
+    QCOMPARE(monitor.designCapacityMah(), 300);
+    QCOMPARE(monitor.learnedCapacityMah(), 307);
+    QCOMPARE(monitor.capacitySource(),
+             QStringLiteral("beluga_hardware_revision"));
+    QVERIFY(monitor.healthInfo()
+                .value(QStringLiteral("charge_full_available")).toBool());
+
+    monitor.m_hardwareRevision.clear();
+    monitor.readBatteryHealth();
+    QCOMPARE(monitor.designCapacityMah(), -1);
+    QCOMPARE(monitor.learnedCapacityMah(), 307);
+    QCOMPARE(monitor.capacitySource(),
+             QStringLiteral("fuel_gauge_echo_unverified"));
+    QCOMPARE(monitor.healthConfidence(), QStringLiteral("low"));
+    QCOMPARE(monitor.healthPercent(), -1);
+
+    QFile legacyHealth(m_configDir + QStringLiteral("/battery_health.json"));
+    QVERIFY(legacyHealth.open(QIODevice::WriteOnly | QIODevice::Text));
+    legacyHealth.write(QJsonDocument(QJsonObject{
+        {QStringLiteral("design_uah"), 430000}
+    }).toJson(QJsonDocument::Compact));
+    legacyHealth.close();
+    monitor.m_designCapacityUah = 0;
+    monitor.m_capacitySource.clear();
+    monitor.m_hardwareRevision.clear();
+    monitor.loadHealthData();
+    QCOMPARE(monitor.m_designCapacityUah, 0);
 }
 
 void TestBatteryMonitor::createMockSysfs(const QString &path, int capacity, const QString &status)
@@ -365,6 +437,55 @@ void TestBatteryMonitor::testHeartbeatRecording()
     QCOMPARE(monitor.m_history.last().activeProfile, QString("test_profile"));
 }
 
+void TestBatteryMonitor::testHeartbeatSchedulesOnlyOnDemand()
+{
+    const QString usb = m_mockSysfsDir + QStringLiteral("/usb");
+    const QString battery = m_mockSysfsDir + QStringLiteral("/battery");
+    QVERIFY(QDir().mkpath(usb));
+    auto writeUsb = [&usb](const QString &name, const QByteArray &value) {
+        QFile file(usb + QLatin1Char('/') + name);
+        return file.open(QIODevice::WriteOnly) && file.write(value) == value.size();
+    };
+    QVERIFY(writeUsb(QStringLiteral("type"), "USB\n"));
+    QVERIFY(writeUsb(QStringLiteral("online"), "1\n"));
+    createMockSysfs(battery, 85, QStringLiteral("Not charging"));
+
+    BatteryMonitor monitor(m_configDir, m_mockSysfsDir);
+    monitor.start();
+    monitor.onDisplayStateChanged(QStringLiteral("off"));
+    QVERIFY(monitor.m_heartbeatTimer->isActive());
+    QVERIFY(monitor.m_pollTimer->isActive());
+
+    QVERIFY(writeUsb(QStringLiteral("online"), "0\n"));
+    createMockSysfs(battery, 85, QStringLiteral("Discharging"));
+    monitor.pollBattery();
+    QVERIFY(!monitor.m_heartbeatTimer->isActive());
+    QVERIFY(monitor.m_pollTimer->isActive());
+    QVERIFY(monitor.m_usbUnplugTimer->isActive());
+    QVERIFY(!monitor.m_history.last().chargerConnected);
+
+    monitor.setWorkoutActive(true);
+    QVERIFY(monitor.m_heartbeatTimer->isActive());
+    monitor.setWorkoutActive(false);
+    QVERIFY(!monitor.m_heartbeatTimer->isActive());
+    monitor.onDisplayStateChanged(QStringLiteral("on"));
+    QVERIFY(monitor.m_heartbeatTimer->isActive());
+    monitor.onDisplayStateChanged(QStringLiteral("off"));
+    QVERIFY(!monitor.m_heartbeatTimer->isActive());
+
+    QVERIFY(writeUsb(QStringLiteral("online"), "1\n"));
+    createMockSysfs(battery, 85, QStringLiteral("Not charging"));
+    monitor.pollBattery();
+    QVERIFY(monitor.m_heartbeatTimer->isActive());
+    QVERIFY(!monitor.m_usbUnplugTimer->isActive());
+    QVERIFY(monitor.m_history.last().chargerConnected);
+    QVERIFY(!monitor.m_history.last().charging);
+
+    monitor.stop();
+    monitor.setWorkoutActive(true);
+    QVERIFY(!monitor.m_heartbeatTimer->isActive());
+}
+
 void TestBatteryMonitor::testHistoryPersistence()
 {
     QString historyPath = m_configDir + "/" + QString::fromLatin1(POWERD_BATTERY_FILE);
@@ -487,6 +608,163 @@ void TestBatteryMonitor::testSysfsReading()
 
     QCOMPARE(monitor.level(), 42);
     QCOMPARE(monitor.charging(), false);
+}
+
+void TestBatteryMonitor::testChargerConnectionIsIndependentOfCharging()
+{
+    const QString batteryPath =
+        m_mockSysfsDir + QStringLiteral("/battery");
+    createMockSysfs(
+        batteryPath, 100, QStringLiteral("Not charging"));
+    const QString pcPort =
+        m_mockSysfsDir + QStringLiteral("/pc_port");
+    const QString usb =
+        m_mockSysfsDir + QStringLiteral("/usb");
+    QDir().mkpath(pcPort);
+    QDir().mkpath(usb);
+    auto writeText = [](const QString &path,
+                        const QString &value) {
+        QFile file(path);
+        QVERIFY(file.open(
+            QIODevice::WriteOnly | QIODevice::Text |
+            QIODevice::Truncate));
+        file.write(value.toUtf8());
+    };
+    writeText(pcPort + QStringLiteral("/type"),
+              QStringLiteral("Unknown\n"));
+    writeText(pcPort + QStringLiteral("/online"),
+              QStringLiteral("1\n"));
+    writeText(usb + QStringLiteral("/type"),
+              QStringLiteral("USB\n"));
+    writeText(usb + QStringLiteral("/online"),
+              QStringLiteral("0\n"));
+
+    BatteryMonitor monitor(m_configDir, m_mockSysfsDir);
+    QVERIFY(!monitor.chargerConnected());
+    monitor.readBatteryLevel();
+    QVERIFY(!monitor.charging());
+    QVERIFY(monitor.chargerConnected());
+    monitor.m_chargingSuspended = true;
+    monitor.onUsbUnplugTimeout();
+    QVERIFY(!monitor.m_usbWakeupDisabled);
+    QVERIFY(monitor.chargerConnected());
+
+    createMockSysfs(
+        batteryPath, 100, QStringLiteral("Full"));
+    monitor.readBatteryLevel();
+    QVERIFY(monitor.charging());
+    QVERIFY(monitor.chargerConnected());
+
+    writeText(pcPort + QStringLiteral("/online"),
+              QStringLiteral("0\n"));
+    createMockSysfs(
+        batteryPath, 95, QStringLiteral("Discharging"));
+    QSignalSpy connectedChanged(
+        &monitor, &BatteryMonitor::chargerConnectedChanged);
+    monitor.pollBattery();
+    QVERIFY(!monitor.charging());
+    QVERIFY(!monitor.chargerConnected());
+    QCOMPARE(connectedChanged.count(), 1);
+    QVERIFY(!connectedChanged.first().first().toBool());
+}
+
+void TestBatteryMonitor::testBoundaryPersistenceWithoutLevelDrop()
+{
+    const QString batteryPath = m_mockSysfsDir + QStringLiteral("/battery");
+    const QString usbPath = m_mockSysfsDir + QStringLiteral("/usb");
+    createMockSysfs(batteryPath, 100, QStringLiteral("Charging"));
+    QDir().mkpath(usbPath);
+
+    QFile usbType(usbPath + QStringLiteral("/type"));
+    QVERIFY(usbType.open(
+        QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate));
+    usbType.write("USB\n");
+    usbType.close();
+    const QString usbOnlinePath = usbPath + QStringLiteral("/online");
+    QFile usbOnline(usbOnlinePath);
+    QVERIFY(usbOnline.open(
+        QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate));
+    usbOnline.write("1\n");
+    usbOnline.close();
+
+    BatteryMonitor monitor(m_configDir, m_mockSysfsDir);
+    monitor.m_level = 100;
+    monitor.m_charging = true;
+    monitor.m_chargerConnected = true;
+    monitor.m_lastRecordedLevel = 100;
+    monitor.m_history.clear();
+
+    QVERIFY(usbOnline.open(
+        QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate));
+    usbOnline.write("0\n");
+    usbOnline.close();
+    createMockSysfs(batteryPath, 100, QStringLiteral("Discharging"));
+    monitor.pollBattery();
+
+    QCOMPARE(monitor.m_history.size(), 1);
+    QCOMPARE(monitor.m_history[0].level, 100);
+    QCOMPARE(monitor.m_history[0].charging, false);
+    QCOMPARE(monitor.m_history[0].chargerConnected, false);
+    QVERIFY(QFile::exists(
+        m_configDir + QStringLiteral("/") +
+        QString::fromLatin1(POWERD_BATTERY_FILE)));
+
+    monitor.onDisplayStateChanged(QStringLiteral("off"));
+    monitor.onDisplayStateChanged(QStringLiteral("on"));
+    QCOMPARE(monitor.m_history.size(), 2);
+    QCOMPARE(monitor.m_history[1].level, 100);
+    QCOMPARE(monitor.m_history[1].charging, false);
+    QCOMPARE(monitor.m_history[1].chargerConnected, false);
+    QCOMPARE(monitor.m_history[1].screenOn, true);
+
+    QVERIFY(usbOnline.open(
+        QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate));
+    usbOnline.write("1\n");
+    usbOnline.close();
+    createMockSysfs(batteryPath, 100, QStringLiteral("Charging"));
+    monitor.pollBattery();
+
+    QCOMPARE(monitor.m_history.size(), 3);
+    QCOMPARE(monitor.m_history[2].level, 100);
+    QCOMPARE(monitor.m_history[2].charging, true);
+    QCOMPARE(monitor.m_history[2].chargerConnected, true);
+
+    BatteryMonitor reloaded(m_configDir, m_mockSysfsDir);
+    QCOMPARE(reloaded.m_history.size(), 3);
+    QCOMPARE(reloaded.m_history[0].chargerConnected, false);
+    QCOMPARE(reloaded.m_history[1].chargerConnected, false);
+    QCOMPARE(reloaded.m_history[2].chargerConnected, true);
+}
+
+void TestBatteryMonitor::testLegacyHistoryVersionOneStillLoads()
+{
+    const QString historyPath =
+        m_configDir + QStringLiteral("/") +
+        QString::fromLatin1(POWERD_BATTERY_FILE);
+    QFile file(historyPath);
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    QDataStream stream(&file);
+    stream.setByteOrder(QDataStream::LittleEndian);
+    const QByteArray profile("week");
+    stream.writeRawData("BATT", 4);
+    stream << quint16(1);
+    stream << quint32(1);
+    stream << quint32(1);
+    stream << qint64(QDateTime::currentSecsSinceEpoch());
+    stream << qint32(77);
+    stream << quint8(1);
+    stream << quint8(1);
+    stream << quint8(0);
+    stream << quint32(profile.size());
+    stream.writeRawData(profile.constData(), profile.size());
+    file.close();
+
+    BatteryMonitor monitor(m_configDir);
+    QCOMPARE(monitor.m_history.size(), 1);
+    QCOMPARE(monitor.m_history[0].level, 77);
+    QCOMPARE(monitor.m_history[0].charging, true);
+    QCOMPARE(monitor.m_history[0].chargerConnected, true);
+    QCOMPARE(monitor.m_history[0].activeProfile, QString("week"));
 }
 
 void TestBatteryMonitor::testHistoryDaysConfiguration()

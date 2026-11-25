@@ -1,19 +1,38 @@
 #include "dbusinterface.h"
 #include "profilemodel.h"
+#include "subsystemcontroller.h"
+#include "subsystempolicy.h"
+#include "workoutcontroller.h"
+#include "userlifecyclecontroller.h"
+#include "displaycontroller.h"
+#include "systemcontroller.h"
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QJsonParseError>
+#include <QDBusMessage>
+#include <QDBusConnection>
 #include <QDebug>
 
 DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
-                             HealthMonitor *hm, HealthStore *hs)
+                             HealthMonitor *hm, HealthStore *hs,
+                             SensorLeaseManager *sensorLeases,
+                             SubsystemController *subsystems,
+                             WorkoutController *workout,
+                             UserLifecycleController *lifecycle,
+                             DisplayController *display,
+                             SystemController *system)
     : QDBusAbstractAdaptor(pm)
     , m_profileManager(pm)
     , m_batteryMonitor(bm)
     , m_healthMonitor(hm)
     , m_healthStore(hs)
-    , m_workoutActive(false)
+    , m_sensorLeases(sensorLeases)
+    , m_subsystems(subsystems)
+    , m_workoutController(workout)
+    , m_lifecycleController(lifecycle)
+    , m_displayController(display)
+    , m_systemController(system)
 {
     // Connect ProfileManager signals to D-Bus signals
     connect(m_profileManager, &ProfileManager::activeProfileChanged,
@@ -37,6 +56,38 @@ DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
     if (m_healthMonitor) {
         connect(m_healthMonitor, &HealthMonitor::healthDataUpdated,
                 this, &DBusInterface::HealthDataUpdated);
+        connect(m_healthMonitor, &HealthMonitor::settingsChanged,
+                this, [this](const HealthSettings &settings) {
+            emit HealthSettingsChanged(compactJson(settings.toJson()));
+        });
+    }
+    if (m_workoutController) {
+        connect(m_workoutController,
+                &WorkoutController::workoutStateChanged,
+                this, &DBusInterface::WorkoutStateChanged);
+        connect(m_workoutController,
+                &WorkoutController::workoutActiveChanged,
+                this, [this](bool active, const QString &type) {
+            if (active) {
+                const QJsonObject state =
+                    m_workoutController->state();
+                emit WorkoutStarted(
+                    type, state.value(QStringLiteral("profile_id")).toString());
+            } else {
+                emit WorkoutStopped();
+            }
+        });
+    }
+    if (m_displayController) {
+        connect(
+            m_displayController, &DisplayController::stateChanged,
+            this, [this](const QJsonObject &state) {
+                emit DisplayStateChanged(compactJson(state));
+            });
+        connect(
+            m_displayController,
+            &DisplayController::operationFinished,
+            this, &DBusInterface::onDisplayOperationFinished);
     }
 }
 
@@ -61,14 +112,48 @@ QString DBusInterface::GetActiveProfile()
 
 bool DBusInterface::SetActiveProfile(const QString &id)
 {
+    if (m_lifecycleController)
+        m_lifecycleController->setDemand(
+            QStringLiteral("settings"), true, 30);
+    if (rejectIfTransitioning(QStringLiteral("profile switch")))
+        return false;
     if (id.isEmpty()) {
         qWarning() << "SetActiveProfile: empty profile ID";
         return false;
     }
+    if (m_workoutController && m_workoutController->active() &&
+        m_profileManager->activeProfileId() != id) {
+        qWarning() << "SetActiveProfile: active workout owns profile selection";
+        return false;
+    }
     
+    const PowerProfile profile = m_profileManager->profile(id);
+    if (!profile.isValid()) {
+        qWarning() << "SetActiveProfile: profile not found:" << id;
+        return false;
+    }
+
+    if (m_subsystems &&
+        !m_subsystems->requestRequirements(
+            QStringLiteral("profile"),
+            profileSubsystemRequirements(profile),
+            QStringLiteral("D-Bus profile switch ") + id)) {
+        m_subsystems->cancelPendingRequirements(
+            QStringLiteral("profile"),
+            QStringLiteral("D-Bus profile switch rejected"));
+        qWarning() << "SetActiveProfile: subsystem transaction failed for" << id;
+        return false;
+    }
+
     bool success = m_profileManager->setActiveProfile(id);
     if (success) {
         m_profileManager->saveProfiles();
+    } else if (m_subsystems) {
+        m_subsystems->requestRequirements(
+            QStringLiteral("profile"),
+            profileSubsystemRequirements(
+                m_profileManager->activeProfile()),
+            QStringLiteral("D-Bus profile switch rollback"));
     }
     return success;
 }
@@ -92,6 +177,11 @@ QString DBusInterface::GetProfile(const QString &id)
 
 bool DBusInterface::UpdateProfile(const QString &profileJson)
 {
+    if (m_lifecycleController)
+        m_lifecycleController->setDemand(
+            QStringLiteral("settings"), true, 30);
+    if (rejectIfTransitioning(QStringLiteral("profile update")))
+        return false;
     if (profileJson.isEmpty()) {
         qWarning() << "UpdateProfile: empty JSON";
         return false;
@@ -115,10 +205,31 @@ bool DBusInterface::UpdateProfile(const QString &profileJson)
         qWarning() << "UpdateProfile: invalid profile data";
         return false;
     }
-    
-    bool success = m_profileManager->updateProfile(profile);
+
+    const bool active = m_profileManager->activeProfileId().compare(
+        profile.id, Qt::CaseInsensitive) == 0;
+    if (active && m_subsystems &&
+        !m_subsystems->requestRequirements(
+            QStringLiteral("profile"),
+            profileSubsystemRequirements(profile),
+            QStringLiteral("D-Bus active profile update ") + profile.id)) {
+        m_subsystems->cancelPendingRequirements(
+            QStringLiteral("profile"),
+            QStringLiteral("D-Bus active profile update rejected"));
+        qWarning() << "UpdateProfile: subsystem transaction failed for"
+                   << profile.id;
+        return false;
+    }
+
+    const bool success = m_profileManager->updateProfile(profile);
     if (success) {
         m_profileManager->saveProfiles();
+    } else if (active && m_subsystems) {
+        m_subsystems->requestRequirements(
+            QStringLiteral("profile"),
+            profileSubsystemRequirements(
+                m_profileManager->activeProfile()),
+            QStringLiteral("D-Bus active profile update rollback"));
     }
     return success;
 }
@@ -178,77 +289,166 @@ bool DBusInterface::DeleteProfile(const QString &id)
 
 bool DBusInterface::StartWorkout(const QString &workoutType)
 {
-    if (workoutType.isEmpty()) {
-        qWarning() << "StartWorkout: empty workout type";
+    if (rejectIfTransitioning(QStringLiteral("workout start")))
         return false;
-    }
-    
-    if (m_workoutActive) {
-        qWarning() << "StartWorkout: workout already active";
+    return m_workoutController &&
+        m_workoutController->startWorkout(workoutType);
+}
+
+bool DBusInterface::PauseWorkout()
+{
+    if (rejectIfTransitioning(QStringLiteral("workout pause")))
         return false;
-    }
-    
-    // Look up the profile assigned to this workout type
-    QString profileId = m_profileManager->workoutProfileId(workoutType);
-    if (profileId.isEmpty()) {
-        qWarning() << "StartWorkout: no profile assigned to workout type:" << workoutType;
+    return m_workoutController &&
+        m_workoutController->pauseWorkout();
+}
+
+bool DBusInterface::ResumeWorkout()
+{
+    if (rejectIfTransitioning(QStringLiteral("workout resume")))
         return false;
-    }
-    
-    if (!m_profileManager->hasProfile(profileId)) {
-        qWarning() << "StartWorkout: assigned profile does not exist:" << profileId;
-        return false;
-    }
-    
-    // Save the current profile so we can restore it later
-    m_previousProfileId = m_profileManager->activeProfileId();
-    m_activeWorkoutType = workoutType;
-    
-    // Switch to the workout profile
-    if (!m_profileManager->setActiveProfile(profileId)) {
-        qWarning() << "StartWorkout: failed to switch to profile:" << profileId;
-        m_previousProfileId.clear();
-        m_activeWorkoutType.clear();
-        return false;
-    }
-    
-    m_workoutActive = true;
-    if (m_healthMonitor) m_healthMonitor->setWorkoutActive(true);
-    m_profileManager->saveProfiles();
-    
-    emit WorkoutStarted(workoutType, profileId);
-    qInfo() << "Workout started:" << workoutType << "-> profile:" << profileId;
-    
-    return true;
+    return m_workoutController &&
+        m_workoutController->resumeWorkout();
 }
 
 bool DBusInterface::StopWorkout()
 {
-    if (!m_workoutActive) {
-        qWarning() << "StopWorkout: no active workout";
+    if (rejectIfTransitioning(QStringLiteral("workout stop")))
         return false;
+    const bool stopped = m_workoutController &&
+        m_workoutController->stopWorkout();
+    if (!stopped && m_workoutController && calledFromDBus() &&
+        m_workoutController->state()
+            .value(QStringLiteral("status")).toString() ==
+                QLatin1String("stopping")) {
+        dbusContext().sendErrorReply(
+            QStringLiteral("org.bolideos.powerd.WorkoutTransitionPending"),
+            QStringLiteral(
+                "Workout stop is persisted and retrying profile/lease teardown"));
     }
-    
-    // Restore the previous profile
-    if (!m_previousProfileId.isEmpty()) {
-        if (!m_profileManager->setActiveProfile(m_previousProfileId)) {
-            qWarning() << "StopWorkout: failed to restore profile:" << m_previousProfileId;
-            // Continue anyway to clear workout state
+    return stopped;
+}
+
+QString DBusInterface::GetWorkoutState()
+{
+    return m_workoutController
+        ? m_workoutController->stateJson()
+        : QString::fromLatin1(
+            "{\"active\":false,\"paused\":false,\"status\":\"idle\","
+            "\"source\":\"powerd\",\"persistence_authoritative\":true}");
+}
+
+QString DBusInterface::GetRecentWorkouts(int limit)
+{
+    QJsonArray workouts;
+    const int boundedLimit = qBound(1, limit, 500);
+    if (m_healthStore) {
+        const bool wasOpen = m_healthStore->isOpen();
+        if (wasOpen || m_healthStore->open()) {
+            workouts = m_healthStore->recentWorkouts(boundedLimit);
+            if (!wasOpen)
+                m_healthStore->close();
+        } else {
+            qWarning() << "GetRecentWorkouts: health store unavailable";
         }
     }
-    
-    m_workoutActive = false;
-    if (m_healthMonitor) m_healthMonitor->setWorkoutActive(false);
-    QString workoutType = m_activeWorkoutType;
-    m_activeWorkoutType.clear();
-    m_previousProfileId.clear();
-    
-    m_profileManager->saveProfiles();
-    
-    emit WorkoutStopped();
-    qInfo() << "Workout stopped:" << workoutType;
-    
-    return true;
+    return QString::fromUtf8(
+        QJsonDocument(workouts).toJson(QJsonDocument::Compact));
+}
+
+QString DBusInterface::GetWorkout(const QString &sessionId)
+{
+    QJsonObject reply;
+    if (!m_healthStore) {
+        reply[QStringLiteral("found")] = false;
+        reply[QStringLiteral("error")] =
+            QStringLiteral("health_store_unavailable");
+        reply[QStringLiteral("retryable")] = true;
+        reply[QStringLiteral("truncated")] = false;
+        reply[QStringLiteral("max_results")] =
+            HealthStore::MAX_WORKOUT_READ_RESULTS;
+    } else {
+        const bool wasOpen = m_healthStore->isOpen();
+        if (wasOpen || m_healthStore->open()) {
+            reply = m_healthStore->workoutDetails(sessionId);
+            if (!wasOpen)
+                m_healthStore->close();
+        } else {
+            reply[QStringLiteral("found")] = false;
+            reply[QStringLiteral("error")] =
+                QStringLiteral("health_store_unavailable");
+            reply[QStringLiteral("retryable")] = true;
+            reply[QStringLiteral("truncated")] = false;
+            reply[QStringLiteral("max_results")] =
+                HealthStore::MAX_WORKOUT_READ_RESULTS;
+        }
+    }
+    return QString::fromUtf8(
+        QJsonDocument(reply).toJson(QJsonDocument::Compact));
+}
+
+QString DBusInterface::GetWorkoutSamples(
+    const QString &sessionId, int offset, int limit)
+{
+    QJsonObject reply;
+    if (!m_healthStore) {
+        reply[QStringLiteral("found")] = false;
+        reply[QStringLiteral("session_id")] = sessionId;
+        reply[QStringLiteral("error")] =
+            QStringLiteral("health_store_unavailable");
+        reply[QStringLiteral("retryable")] = true;
+        reply[QStringLiteral("offset")] = qMax(0, offset);
+        reply[QStringLiteral("limit")] = qBound(1, limit, 500);
+        reply[QStringLiteral("next_offset")] = qMax(0, offset);
+        reply[QStringLiteral("samples")] = QJsonArray();
+        reply[QStringLiteral("truncated")] = false;
+    } else {
+        const bool wasOpen = m_healthStore->isOpen();
+        if (wasOpen || m_healthStore->open()) {
+            reply = m_healthStore->workoutSamplesPage(
+                sessionId, offset, limit);
+            if (!wasOpen)
+                m_healthStore->close();
+        } else {
+            reply[QStringLiteral("found")] = false;
+            reply[QStringLiteral("session_id")] = sessionId;
+            reply[QStringLiteral("error")] =
+                QStringLiteral("health_store_unavailable");
+            reply[QStringLiteral("retryable")] = true;
+            reply[QStringLiteral("offset")] = qMax(0, offset);
+            reply[QStringLiteral("limit")] = qBound(1, limit, 500);
+            reply[QStringLiteral("next_offset")] = qMax(0, offset);
+            reply[QStringLiteral("samples")] = QJsonArray();
+            reply[QStringLiteral("truncated")] = false;
+        }
+    }
+    return compactJson(reply);
+}
+
+QString DBusInterface::ImportWorkout(const QString &envelopeJson)
+{
+    if (!m_healthStore)
+        return QString::fromLatin1(
+            "{\"accepted\":false,\"retryable\":true,"
+            "\"persistence_authoritative\":false,"
+            "\"error\":\"health store unavailable\"}");
+    const bool wasOpen = m_healthStore->isOpen();
+    if (!wasOpen && !m_healthStore->open()) {
+        QJsonObject reply;
+        reply[QStringLiteral("accepted")] = false;
+        reply[QStringLiteral("retryable")] = true;
+        reply[QStringLiteral("persistence_authoritative")] = false;
+        reply[QStringLiteral("error")] =
+            QStringLiteral("health store unavailable");
+        return QString::fromUtf8(
+            QJsonDocument(reply).toJson(QJsonDocument::Compact));
+    }
+    const QJsonObject reply =
+        m_healthStore->importWorkoutEnvelope(envelopeJson);
+    if (!wasOpen)
+        m_healthStore->close();
+    return QString::fromUtf8(
+        QJsonDocument(reply).toJson(QJsonDocument::Compact));
 }
 
 QString DBusInterface::GetWorkoutProfiles()
@@ -266,8 +466,15 @@ QString DBusInterface::GetWorkoutProfiles()
 
 bool DBusInterface::SetWorkoutProfile(const QString &workoutType, const QString &profileId)
 {
+    if (m_lifecycleController)
+        m_lifecycleController->setDemand(
+            QStringLiteral("settings"), true, 30);
     if (workoutType.isEmpty()) {
         qWarning() << "SetWorkoutProfile: empty workout type";
+        return false;
+    }
+    if (m_workoutController && m_workoutController->active()) {
+        qWarning() << "SetWorkoutProfile: workout already active";
         return false;
     }
     
@@ -290,6 +497,9 @@ QString DBusInterface::GetBatteryHistory(int hours)
         obj[QLatin1String("timestamp")] = e.timestamp;
         obj[QLatin1String("level")] = e.level;
         obj[QLatin1String("charging")] = e.charging;
+        obj[QLatin1String("charger_connected")] = e.chargerConnected;
+        obj[QLatin1String("screen_on")] = e.screenOn;
+        obj[QLatin1String("workout_active")] = e.workoutActive;
         obj[QLatin1String("profile")] = e.activeProfile;
         arr.append(obj);
     }
@@ -332,18 +542,43 @@ QString DBusInterface::GetCurrentState()
     if (m_batteryMonitor) {
         battery[QLatin1String("level")] = m_batteryMonitor->level();
         battery[QLatin1String("charging")] = m_batteryMonitor->charging();
+        battery[QLatin1String("charger_connected")] =
+            m_batteryMonitor->chargerConnected();
         battery[QLatin1String("health_percent")] = m_batteryMonitor->healthPercent();
         battery[QLatin1String("learned_capacity_mah")] = m_batteryMonitor->learnedCapacityMah();
         battery[QLatin1String("design_capacity_mah")] = m_batteryMonitor->designCapacityMah();
         battery[QLatin1String("cycle_count")] = m_batteryMonitor->cycleCount();
         battery[QLatin1String("health_confidence")] = m_batteryMonitor->healthConfidence();
+        battery[QLatin1String("hardware_revision")] = m_batteryMonitor->hardwareRevision();
+        battery[QLatin1String("capacity_source")] = m_batteryMonitor->capacitySource();
         battery[QLatin1String("charge_limit_enabled")] = m_batteryMonitor->chargeLimitEnabled();
         battery[QLatin1String("charge_limit_percent")] = m_batteryMonitor->chargeLimitPercent();
+        const QJsonObject observer = m_batteryMonitor->chargerObservationDiagnostics();
+        if (!observer.isEmpty())
+            battery[QLatin1String("charger_observer")] = observer;
     }
     state[QLatin1String("battery")] = battery;
 
-    state[QLatin1String("workout_active")] = m_workoutActive;
-    state[QLatin1String("workout_type")] = m_activeWorkoutType;
+    if (m_workoutController) {
+        const QJsonObject workout = m_workoutController->state();
+        state[QLatin1String("workout")] = workout;
+        state[QLatin1String("workout_active")] =
+            workout.value(QStringLiteral("active")).toBool();
+        state[QLatin1String("workout_type")] =
+            workout.value(QStringLiteral("workout_type")).toString();
+    }
+    if (m_lifecycleController)
+        state[QLatin1String("user_lifecycle")] =
+            m_lifecycleController->diagnostics();
+    if (m_healthMonitor)
+        state[QLatin1String("health")] = m_healthMonitor->diagnostics();
+    if (m_sensorLeases)
+        state[QLatin1String("sensors")] = m_sensorLeases->diagnostics();
+    if (m_subsystems)
+        state[QLatin1String("subsystems")] = m_subsystems->diagnostics();
+    if (m_displayController)
+        state[QLatin1String("display")] =
+            m_displayController->diagnostics();
 
     QJsonDocument doc(state);
     return QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
@@ -366,82 +601,86 @@ void DBusInterface::onProfileManagerProfilesChanged()
 
 bool DBusInterface::RequestSensorAccess(const QString &sensorName, int minIntervalMs)
 {
+    if (rejectIfTransitioning(QStringLiteral("sensor request")))
+        return false;
     if (sensorName.isEmpty() || minIntervalMs <= 0) {
         qWarning() << "RequestSensorAccess: invalid parameters:" << sensorName << minIntervalMs;
         return false;
     }
 
-    SensorGrant grant;
-    grant.minIntervalMs = minIntervalMs;
-    m_sensorGrants[sensorName].append(grant);
+    if (!m_sensorLeases) {
+        qWarning() << "RequestSensorAccess: lease manager unavailable";
+        return false;
+    }
 
-    int eff = effectiveInterval(sensorName);
-    applySensorMode(sensorName);
+    const QString caller = requestCaller();
+    const QString leaseId = m_sensorLeases->acquireLease(
+        caller, QStringLiteral("legacy-request"), sensorName,
+        minIntervalMs, 30 * 60 * 1000);
+    if (leaseId.isEmpty())
+        return false;
+
+    const QString key = caller + QLatin1Char('\n') + sensorName.trimmed().toLower();
+    m_legacyLeaseIds[key].append(leaseId);
+    const int effective = m_sensorLeases->effectiveInterval(sensorName);
 
     qInfo() << "Sensor access granted:" << sensorName
             << "interval:" << minIntervalMs << "ms"
-            << "effective:" << eff << "ms"
-            << "grants:" << m_sensorGrants[sensorName].size();
+            << "effective:" << effective << "ms"
+            << "caller:" << caller;
 
-    emit SensorAccessGranted(sensorName, eff);
+    emit SensorAccessGranted(sensorName, effective);
     return true;
 }
 
 bool DBusInterface::ReleaseSensorAccess(const QString &sensorName)
 {
+    if (rejectIfTransitioning(QStringLiteral("sensor release")))
+        return false;
     if (sensorName.isEmpty()) {
         qWarning() << "ReleaseSensorAccess: empty sensor name";
         return false;
     }
 
-    auto it = m_sensorGrants.find(sensorName);
-    if (it == m_sensorGrants.end() || it->isEmpty()) {
+    if (!m_sensorLeases) {
+        qWarning() << "ReleaseSensorAccess: lease manager unavailable";
+        return false;
+    }
+
+    const QString caller = requestCaller();
+    const QString key = caller + QLatin1Char('\n') + sensorName.trimmed().toLower();
+    auto it = m_legacyLeaseIds.find(key);
+    if (it == m_legacyLeaseIds.end() || it->isEmpty()) {
         qWarning() << "ReleaseSensorAccess: no active grants for:" << sensorName;
         return false;
     }
 
-    // Remove one grant (LIFO – last request released first)
-    it->removeLast();
+    const QString leaseId = it->takeLast();
+    if (it->isEmpty())
+        m_legacyLeaseIds.erase(it);
 
-    if (it->isEmpty()) {
-        m_sensorGrants.erase(it);
-        qInfo() << "Sensor fully released:" << sensorName;
-    } else {
-        int eff = effectiveInterval(sensorName);
-        qInfo() << "Sensor grant released:" << sensorName
-                << "remaining:" << it->size()
-                << "effective:" << eff << "ms";
-    }
-
-    applySensorMode(sensorName);
+    if (!m_sensorLeases->releaseLease(leaseId, caller))
+        return false;
     emit SensorAccessReleased(sensorName);
     return true;
 }
 
 QString DBusInterface::GetAvailableSensors()
 {
-    // Report sensors known to the platform.
-    // In Phase 2 this will auto-discover from SensorFW and IIO.
+    QJsonArray available = m_sensorLeases
+        ? m_sensorLeases->diagnostics()
+            .value(QStringLiteral("available_sensors")).toArray()
+        : QJsonArray();
     QJsonArray arr;
-    static const QStringList knownSensors = {
-        QStringLiteral("heart_rate"),
-        QStringLiteral("accelerometer"),
-        QStringLiteral("gyroscope"),
-        QStringLiteral("barometer"),
-        QStringLiteral("gps"),
-        QStringLiteral("step_count"),
-        QStringLiteral("ppg_raw"),
-        QStringLiteral("spo2"),
-        QStringLiteral("temperature"),
-        QStringLiteral("compass"),
-        QStringLiteral("ambient_light")
-    };
-    for (const QString &s : knownSensors) {
-        QJsonObject obj;
-        obj[QLatin1String("name")] = s;
-        obj[QLatin1String("active_grants")] = m_sensorGrants.value(s).size();
-        obj[QLatin1String("effective_interval_ms")] = effectiveInterval(s);
-        arr.append(obj);
+    for (const QJsonValue &value : available) {
+        const QString sensorName = value.toString();
+        QJsonObject object;
+        object[QLatin1String("name")] = sensorName;
+        object[QLatin1String("active_grants")] = m_sensorLeases
+            ? m_sensorLeases->leaseCount(sensorName) : 0;
+        object[QLatin1String("effective_interval_ms")] = m_sensorLeases
+            ? m_sensorLeases->effectiveInterval(sensorName) : 0;
+        arr.append(object);
     }
     QJsonDocument doc(arr);
     return QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
@@ -449,49 +688,370 @@ QString DBusInterface::GetAvailableSensors()
 
 QString DBusInterface::GetActiveSensorGrants()
 {
-    QJsonObject obj;
-    for (auto it = m_sensorGrants.constBegin(); it != m_sensorGrants.constEnd(); ++it) {
-        QJsonObject sensorObj;
-        sensorObj[QLatin1String("grant_count")] = it->size();
-        sensorObj[QLatin1String("effective_interval_ms")] = effectiveInterval(it.key());
-        QJsonArray intervals;
-        for (const SensorGrant &g : *it)
-            intervals.append(g.minIntervalMs);
-        sensorObj[QLatin1String("intervals")] = intervals;
-        obj[it.key()] = sensorObj;
+    const QJsonArray leases = m_sensorLeases
+        ? m_sensorLeases->diagnostics().value(QStringLiteral("leases")).toArray()
+        : QJsonArray();
+    QJsonObject grouped;
+    for (const QJsonValue &value : leases) {
+        const QJsonObject lease = value.toObject();
+        const QString sensorName = lease.value(QStringLiteral("sensor")).toString();
+        QJsonObject sensorObject = grouped.value(sensorName).toObject();
+        QJsonArray sensorLeases =
+            sensorObject.value(QStringLiteral("leases")).toArray();
+        QJsonArray intervals =
+            sensorObject.value(QStringLiteral("intervals")).toArray();
+        sensorLeases.append(lease);
+        intervals.append(lease.value(QStringLiteral("interval_ms")));
+        sensorObject[QStringLiteral("leases")] = sensorLeases;
+        sensorObject[QStringLiteral("intervals")] = intervals;
+        sensorObject[QStringLiteral("grant_count")] = sensorLeases.size();
+        sensorObject[QStringLiteral("effective_interval_ms")] = m_sensorLeases
+            ? m_sensorLeases->effectiveInterval(sensorName) : 0;
+        grouped[sensorName] = sensorObject;
     }
-    QJsonDocument doc(obj);
+    QJsonDocument doc(grouped);
     return QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
 }
 
-int DBusInterface::effectiveInterval(const QString &sensorName) const
+QString DBusInterface::AcquireSensorLease(const QString &sensorName,
+                                          int minIntervalMs,
+                                          const QString &purpose,
+                                          int ttlMs)
 {
-    const auto grants = m_sensorGrants.value(sensorName);
-    if (grants.isEmpty())
-        return 0;
-
-    // Effective interval = minimum of all requested intervals
-    int minMs = grants.first().minIntervalMs;
-    for (int i = 1; i < grants.size(); ++i) {
-        if (grants[i].minIntervalMs < minMs)
-            minMs = grants[i].minIntervalMs;
-    }
-    return minMs;
+    if (rejectIfTransitioning(QStringLiteral("sensor lease acquire")))
+        return QString();
+    if (!m_sensorLeases)
+        return QString();
+    return m_sensorLeases->acquireLease(
+        requestCaller(), purpose, sensorName, minIntervalMs, ttlMs);
 }
 
-void DBusInterface::applySensorMode(const QString &sensorName)
+bool DBusInterface::RenewSensorLease(const QString &leaseId, int ttlMs)
 {
-    // TODO: Phase 2 – actually communicate with SensorFW / IIO to
-    // set the sensor sampling rate or enable/disable it.
-    // For now, we just track the grants and log the effective rate.
-    int eff = effectiveInterval(sensorName);
-    if (eff > 0) {
-        qDebug() << "applySensorMode:" << sensorName
-                 << "→ active at" << eff << "ms";
-    } else {
-        qDebug() << "applySensorMode:" << sensorName
-                 << "→ no grants, profile-based mode";
+    if (rejectIfTransitioning(QStringLiteral("sensor lease renew")))
+        return false;
+    return m_sensorLeases &&
+        m_sensorLeases->renewLease(leaseId, ttlMs, requestCaller());
+}
+
+bool DBusInterface::ReleaseSensorLease(const QString &leaseId)
+{
+    if (rejectIfTransitioning(QStringLiteral("sensor lease release")))
+        return false;
+    return m_sensorLeases &&
+        m_sensorLeases->releaseLease(leaseId, requestCaller());
+}
+
+QString DBusInterface::GetSensorDiagnostics()
+{
+    QJsonObject result = m_sensorLeases
+        ? m_sensorLeases->diagnostics() : QJsonObject();
+    if (m_healthMonitor)
+        result[QStringLiteral("health")] = m_healthMonitor->diagnostics();
+    if (m_subsystems)
+        result[QStringLiteral("subsystems")] = m_subsystems->diagnostics();
+    QJsonDocument doc(result);
+    return QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
+}
+
+QString DBusInterface::ImportLegacyHealthBatch(
+    const QString &batchJson)
+{
+    if (!m_healthStore) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("accepted"), false},
+            {QStringLiteral("persistence_authoritative"), false},
+            {QStringLiteral("retryable"), true},
+            {QStringLiteral("error"),
+             QStringLiteral("health store unavailable")},
+            {QStringLiteral("copied_count"), 0},
+            {QStringLiteral("skipped_count"), 0},
+            {QStringLiteral("failed_count"), 1}});
     }
+    const bool wasOpen = m_healthStore->isOpen();
+    if (!wasOpen && !m_healthStore->open()) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("accepted"), false},
+            {QStringLiteral("persistence_authoritative"), false},
+            {QStringLiteral("retryable"), true},
+            {QStringLiteral("error"),
+             QStringLiteral("health store unavailable")},
+            {QStringLiteral("copied_count"), 0},
+            {QStringLiteral("skipped_count"), 0},
+            {QStringLiteral("failed_count"), 1}});
+    }
+    const QJsonObject result =
+        m_healthStore->importLegacyHealthBatch(batchJson);
+    if (!wasOpen)
+        m_healthStore->close();
+    return compactJson(result);
+}
+
+QString DBusInterface::GetImportedHealthRecord(
+    const QString &destinationId)
+{
+    if (!m_healthStore) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("found"), false},
+            {QStringLiteral("retryable"), true},
+            {QStringLiteral("error"),
+             QStringLiteral("health store unavailable")}});
+    }
+    const bool wasOpen = m_healthStore->isOpen();
+    if (!wasOpen && !m_healthStore->open()) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("found"), false},
+            {QStringLiteral("retryable"), true},
+            {QStringLiteral("error"),
+             QStringLiteral("health store unavailable")}});
+    }
+    const QJsonObject result =
+        m_healthStore->importedHealthRecord(destinationId);
+    if (!wasOpen)
+        m_healthStore->close();
+    return compactJson(result);
+}
+
+QString DBusInterface::GetImportedHealthRecords(
+    const QString &kind, int offset, int limit)
+{
+    if (!m_healthStore) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("found"), false},
+            {QStringLiteral("kind"), kind},
+            {QStringLiteral("retryable"), true},
+            {QStringLiteral("error"),
+             QStringLiteral("health store unavailable")}});
+    }
+    const bool wasOpen = m_healthStore->isOpen();
+    if (!wasOpen && !m_healthStore->open()) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("found"), false},
+            {QStringLiteral("kind"), kind},
+            {QStringLiteral("retryable"), true},
+            {QStringLiteral("error"),
+             QStringLiteral("health store unavailable")}});
+    }
+    const QJsonObject result =
+        m_healthStore->importedHealthRecords(kind, offset, limit);
+    if (!wasOpen)
+        m_healthStore->close();
+    return compactJson(result);
+}
+
+QString DBusInterface::GetDisplayState()
+{
+    if (!m_displayController) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("generation"), 0},
+            {QStringLiteral("state_status"),
+             QStringLiteral("unknown")},
+            {QStringLiteral("fault"),
+             QStringLiteral("display-controller-unavailable")}});
+    }
+    return m_displayController->stateJson();
+}
+
+QString DBusInterface::SetDisplayPolicy(const QString &policyJson)
+{
+    if (policyJson.toUtf8().size() > 64 * 1024) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("outcome"),
+             QStringLiteral("rejected")},
+            {QStringLiteral("retryable"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("display policy JSON is too large")}});
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document =
+        QJsonDocument::fromJson(
+            policyJson.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError ||
+        !document.isObject()) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("outcome"),
+             QStringLiteral("rejected")},
+            {QStringLiteral("error"),
+             QStringLiteral("display policy JSON is invalid")}});
+    }
+    if (!m_displayController) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("outcome"),
+             QStringLiteral("unknown")},
+            {QStringLiteral("error"),
+             QStringLiteral("display controller unavailable")},
+            {QStringLiteral("retryable"), true}});
+    }
+    return beginDisplayOperation(
+        m_displayController->setPolicy(document.object()));
+}
+
+QString DBusInterface::RequestDisplayState(bool on)
+{
+    if (!m_displayController) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("outcome"),
+             QStringLiteral("unknown")},
+            {QStringLiteral("error"),
+             QStringLiteral("display controller unavailable")},
+            {QStringLiteral("retryable"), true}});
+    }
+    return beginDisplayOperation(
+        m_displayController->requestDisplayState(on));
+}
+
+QString DBusInterface::AcquireDisplayInputLease(
+    const QString &purpose, int ttlMs)
+{
+    if (!m_displayController) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("outcome"),
+             QStringLiteral("unknown")},
+            {QStringLiteral("error"),
+             QStringLiteral("display controller unavailable")},
+            {QStringLiteral("retryable"), true}});
+    }
+    return beginDisplayOperation(
+        m_displayController->acquireInputLease(
+            requestCaller(), purpose, ttlMs));
+}
+
+QString DBusInterface::RenewDisplayInputLease(
+    const QString &leaseId, int ttlMs)
+{
+    if (!m_displayController) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("outcome"),
+             QStringLiteral("unknown")},
+            {QStringLiteral("error"),
+             QStringLiteral("display controller unavailable")},
+            {QStringLiteral("retryable"), true}});
+    }
+    return beginDisplayOperation(
+        m_displayController->renewInputLease(
+            requestCaller(), leaseId, ttlMs));
+}
+
+QString DBusInterface::ReleaseDisplayInputLease(
+    const QString &leaseId)
+{
+    if (!m_displayController) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("outcome"),
+             QStringLiteral("unknown")},
+            {QStringLiteral("error"),
+             QStringLiteral("display controller unavailable")},
+            {QStringLiteral("retryable"), true}});
+    }
+    return beginDisplayOperation(
+        m_displayController->releaseInputLease(
+            requestCaller(), leaseId));
+}
+
+bool DBusInterface::RequestInteractionBoost(int durationMs)
+{
+    return m_systemController &&
+        m_systemController->requestInteractionBoost(durationMs);
+}
+
+void DBusInterface::onDisplayOperationFinished(
+    quint64 operationId, const QJsonObject &result)
+{
+    const auto it = m_pendingDisplayReplies.constFind(operationId);
+    if (it == m_pendingDisplayReplies.constEnd())
+        return;
+    const PendingDisplayReply pending = it.value();
+    m_pendingDisplayReplies.erase(it);
+    if (!pending.connection.isConnected() ||
+        !pending.connection.send(
+            pending.request.createReply(compactJson(result)))) {
+        qWarning() << "DBusInterface: failed to send display operation reply"
+                   << operationId
+                   << pending.connection.lastError().message();
+    }
+}
+
+QString DBusInterface::beginDisplayOperation(
+    quint64 operationId)
+{
+    if (operationId == 0) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("outcome"),
+             QStringLiteral("rejected")},
+            {QStringLiteral("error"),
+             QStringLiteral("display operation could not be queued")}});
+    }
+    if (calledFromDBus()) {
+        const QDBusContext &context = dbusContext();
+        const QDBusConnection connection = context.connection();
+        const QDBusMessage request = context.message();
+        if (!connection.isConnected() ||
+            request.type() != QDBusMessage::MethodCallMessage) {
+            qWarning() << "DBusInterface: incomplete D-Bus context for"
+                       << "display operation" << operationId;
+            return compactJson(QJsonObject{
+                {QStringLiteral("outcome"),
+                 QStringLiteral("unknown")},
+                {QStringLiteral("error"),
+                 QStringLiteral("display D-Bus context unavailable")},
+                {QStringLiteral("retryable"), true}});
+        }
+        if (request.isReplyRequired()) {
+            request.setDelayedReply(true);
+            m_pendingDisplayReplies.insert(
+                operationId, PendingDisplayReply(connection, request));
+        }
+        return QString();
+    }
+    return compactJson(QJsonObject{
+        {QStringLiteral("outcome"), QStringLiteral("unknown")},
+        {QStringLiteral("operation_id"),
+         static_cast<double>(operationId)},
+        {QStringLiteral("state"),
+         m_displayController->state()},
+        {QStringLiteral("error"),
+         QStringLiteral("display operation pending")},
+        {QStringLiteral("retryable"), true}});
+}
+
+QString DBusInterface::compactJson(
+    const QJsonObject &object) const
+{
+    return QString::fromUtf8(
+        QJsonDocument(object).toJson(QJsonDocument::Compact));
+}
+
+QString DBusInterface::requestCaller() const
+{
+    if (calledFromDBus())
+        return dbusContext().message().service();
+    return QStringLiteral("local-direct");
+}
+
+const QDBusContext &DBusInterface::dbusContext() const
+{
+    return m_profileManager->dbusContext();
+}
+
+bool DBusInterface::calledFromDBus() const
+{
+    return m_profileManager &&
+        m_profileManager->dbusContext().calledFromDBus();
+}
+
+bool DBusInterface::rejectIfTransitioning(const QString &operation)
+{
+    if (!m_subsystems || !m_subsystems->isTransitioning())
+        return false;
+    const QString detail =
+        QStringLiteral("%1 is ambiguous while subsystem state is transitioning")
+            .arg(operation);
+    if (calledFromDBus()) {
+        dbusContext().sendErrorReply(
+            QStringLiteral("org.bolideos.powerd.TransitionPending"), detail);
+    }
+    qWarning().noquote() << "DBusInterface:" << detail;
+    return true;
 }
 
 // ─── Charge limit ───────────────────────────────────────────────────────────
@@ -508,6 +1068,9 @@ int DBusInterface::GetChargeLimitPercent()
 
 bool DBusInterface::SetChargeLimitEnabled(bool enabled)
 {
+    if (m_lifecycleController)
+        m_lifecycleController->setDemand(
+            QStringLiteral("settings"), true, 30);
     if (!m_batteryMonitor) return false;
     m_batteryMonitor->setChargeLimitEnabled(enabled);
     return true;
@@ -515,6 +1078,9 @@ bool DBusInterface::SetChargeLimitEnabled(bool enabled)
 
 bool DBusInterface::SetChargeLimitPercent(int percent)
 {
+    if (m_lifecycleController)
+        m_lifecycleController->setDemand(
+            QStringLiteral("settings"), true, 30);
     if (!m_batteryMonitor) return false;
     if (percent < 50 || percent > 100) return false;
     m_batteryMonitor->setChargeLimitPercent(percent);
@@ -532,17 +1098,19 @@ QString DBusInterface::GetHealthSettings()
 
 bool DBusInterface::SetHealthSettings(const QString &settingsJson)
 {
+    if (rejectIfTransitioning(QStringLiteral("health settings update")))
+        return false;
     if (!m_healthMonitor) return false;
-    QJsonParseError err;
-    QJsonDocument doc = QJsonDocument::fromJson(settingsJson.toUtf8(), &err);
-    if (err.error != QJsonParseError::NoError) {
-        qWarning() << "SetHealthSettings: JSON parse error:" << err.errorString();
+    HealthSettings settings = m_healthMonitor->settings();
+    QString fault;
+    if (!HealthSettings::parseJson(settingsJson.toUtf8(), settings, fault)) {
+        qWarning() << "SetHealthSettings:" << fault;
         return false;
     }
-    HealthSettings settings = HealthSettings::fromJson(doc.object());
-    m_healthMonitor->setSettings(settings);
-    emit HealthSettingsChanged(settingsJson);
-    return true;
+    if (m_lifecycleController)
+        m_lifecycleController->setDemand(
+            QStringLiteral("settings"), true, 30);
+    return m_healthMonitor->setSettings(settings);
 }
 
 QString DBusInterface::GetHealthData(const QString &metric, qint64 fromTs, qint64 toTs)

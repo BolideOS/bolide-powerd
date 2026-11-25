@@ -2,17 +2,23 @@
 #define PROFILEMANAGER_H
 
 #include <QObject>
+#include <QDBusContext>
 #include <QList>
 #include <QMap>
 #include <QString>
 #include "profilemodel.h"
 
-class ProfileManager : public QObject
+class ProfileManager : public QObject, protected QDBusContext
 {
     Q_OBJECT
 
 public:
     explicit ProfileManager(const QString &configDir, QObject *parent = nullptr);
+
+    const QDBusContext &dbusContext() const
+    {
+        return *this;
+    }
 
     // Profile CRUD
     QList<PowerProfile> profiles() const;

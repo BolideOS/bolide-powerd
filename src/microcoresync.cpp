@@ -13,6 +13,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QBluetoothUuid>
+#include <QTimer>
+#include <QCryptographicHash>
 #include <QBluetoothAddress>
 #include <QLowEnergyDescriptorData>
 #include <QLowEnergyCharacteristicData>
@@ -110,17 +112,10 @@ bool MicrocoreSync::buildServer()
         return false;
     }
 
-    connect(m_controller, &QLowEnergyController::errorOccurred,
+    connect(m_controller, QOverload<QLowEnergyController::Error>::of(&QLowEnergyController::error),
             this, &MicrocoreSync::onControllerError);
     connect(m_controller, &QLowEnergyController::stateChanged,
             this, &MicrocoreSync::onControllerStateChanged);
-    connect(m_controller, &QLowEnergyController::mtuChanged, this,
-            [this](int mtu) {
-        // Usable payload = MTU − 3 (ATT opcode + handle) − 1 (our frame header).
-        m_effectivePayload = qMax(20, mtu - 4);
-        qInfo() << "MicrocoreSync: MTU=" << mtu
-                << "effective payload=" << m_effectivePayload;
-    });
 
     // ── Characteristics ──────────────────────────────────────────────────
     // Client Characteristic Configuration Descriptor (CCCD) — BLE requires this
@@ -203,7 +198,10 @@ void MicrocoreSync::startAdvertising()
 
 void MicrocoreSync::stopAdvertising()
 {
-    if (!m_controller || !m_advertising) return;
+    if (!m_controller) {
+        m_advertising = false;
+        return;
+    }
     m_controller->stopAdvertising();
     m_advertising = false;
 }
@@ -214,10 +212,15 @@ void MicrocoreSync::onControllerError(QLowEnergyController::Error e)
 {
     qWarning() << "MicrocoreSync: controller error" << e
                << m_controller->errorString();
+    if (m_controller->state() !=
+        QLowEnergyController::AdvertisingState) {
+        m_advertising = false;
+    }
 }
 
 void MicrocoreSync::onControllerStateChanged(QLowEnergyController::ControllerState s)
 {
+    m_advertising = s == QLowEnergyController::AdvertisingState;
     const bool wasConnected = m_clientConnected;
     m_clientConnected = (s == QLowEnergyController::ConnectedState);
     if (m_clientConnected && !wasConnected) {
@@ -228,9 +231,17 @@ void MicrocoreSync::onControllerStateChanged(QLowEnergyController::ControllerSta
         emit clientConnected();
     } else if (!m_clientConnected && wasConnected) {
         qInfo() << "MicrocoreSync: phone disconnected";
+        m_controlReasm.reset();
+        m_dataReasm.reset();
         emit clientDisconnected();
-        // Re-advertise only if still allowed.
-        if (m_bleAllowed && m_running) startAdvertising();
+        if (s == QLowEnergyController::UnconnectedState ||
+            s == QLowEnergyController::ClosingState) {
+            stopAdvertising();
+            QTimer::singleShot(0, this, [this]() {
+                if (m_bleAllowed && m_running && !m_clientConnected)
+                    startAdvertising();
+            });
+        }
     }
 }
 
@@ -353,8 +364,10 @@ void MicrocoreSync::handleControlMessage(const QJsonObject &msg)
         handleRequestData(msg);
     } else if (type == QLatin1String("ack")) {
         handleAck(msg);
-    } else if (type == QLatin1String("sync_complete")) {
+    } else if (type == QLatin1String("sync_complete") ||
+               type == QLatin1String("sync_completed")) {
         refreshWatchState(); // pendingItems may have changed after prune.
+        emit syncCompleted();
     } else if (type == QLatin1String("push_weather")
             || type == QLatin1String("push_profile")) {
         persistInbox(type.mid(5), msg); // "push_xxx" → "xxx"
@@ -405,12 +418,13 @@ void MicrocoreSync::handleRequestData(const QJsonObject &msg)
         if (watermark > sinceMs) sinceMs = watermark;
     }
 
+    const qint64 toMs = QDateTime::currentMSecsSinceEpoch();
     QJsonObject resp;
-    if      (category == QLatin1String("hr"))                resp = buildHrResponse(sinceMs);
-    else if (category == QLatin1String("steps"))             resp = buildStepsResponse(sinceMs);
-    else if (category == QLatin1String("sleep"))             resp = buildSleepResponse(sinceMs);
-    else if (category == QLatin1String("measurements"))      resp = buildMeasurementsResponse(sinceMs);
-    else if (category == QLatin1String("workout_sessions"))  resp = buildWorkoutSessionsResponse(sinceMs);
+    if      (category == QLatin1String("hr"))                resp = buildHrResponse(sinceMs, toMs);
+    else if (category == QLatin1String("steps"))             resp = buildStepsResponse(sinceMs, toMs);
+    else if (category == QLatin1String("sleep"))             resp = buildSleepResponse(sinceMs, toMs);
+    else if (category == QLatin1String("measurements"))      resp = buildMeasurementsResponse(sinceMs, toMs);
+    else if (category == QLatin1String("workout_sessions"))  resp = buildWorkoutSessionsResponse(sinceMs, toMs);
     else {
         sendFramedOnControl(QJsonObject{
             {QStringLiteral("type"),     QStringLiteral("error")},
@@ -419,24 +433,106 @@ void MicrocoreSync::handleRequestData(const QJsonObject &msg)
         return;
     }
 
+    const QString rangeId =
+        registerSyncRange(category, sinceMs, toMs, resp);
+    const SyncRange range = m_pendingSyncRanges.value(rangeId);
+    resp[QStringLiteral("category")] = category;
+    resp[QStringLiteral("range_id")] = rangeId;
+    resp[QStringLiteral("from_ms")] = static_cast<double>(range.fromMs);
+    resp[QStringLiteral("to_ms")] = static_cast<double>(range.toMs);
+    if (resp.value(QStringLiteral("samples")).isArray())
+        resp[QStringLiteral("item_count")] =
+            resp.value(QStringLiteral("samples")).toArray().size();
+    else if (resp.value(QStringLiteral("days")).isArray())
+        resp[QStringLiteral("item_count")] =
+            resp.value(QStringLiteral("days")).toArray().size();
+    else if (resp.value(QStringLiteral("nights")).isArray())
+        resp[QStringLiteral("item_count")] =
+            resp.value(QStringLiteral("nights")).toArray().size();
+    else if (resp.value(QStringLiteral("entries")).isArray())
+        resp[QStringLiteral("item_count")] =
+            resp.value(QStringLiteral("entries")).toArray().size();
+    else if (resp.value(QStringLiteral("sessions")).isArray())
+        resp[QStringLiteral("item_count")] =
+            resp.value(QStringLiteral("sessions")).toArray().size();
+    resp[QStringLiteral("checksum")] = range.checksum;
     // Large payloads always go on the data channel.
     sendFramedOnData(resp);
 }
 
+QString MicrocoreSync::registerSyncRange(
+    const QString &category, qint64 fromMs, qint64 toMs,
+    const QJsonObject &response)
+{
+    const QByteArray payload =
+        QJsonDocument(response).toJson(QJsonDocument::Compact);
+    const QString checksum = QString::fromLatin1(
+        QCryptographicHash::hash(
+            payload, QCryptographicHash::Sha256).toHex());
+    const QString rangeId = QString::fromLatin1(
+        QCryptographicHash::hash(
+            (category + QLatin1Char('|') +
+             QString::number(fromMs) + QLatin1Char('|') +
+             QString::number(toMs) + QLatin1Char('|') +
+             checksum).toUtf8(),
+            QCryptographicHash::Sha256).toHex().left(32));
+    SyncRange range;
+    range.category = category;
+    range.fromMs = fromMs;
+    range.toMs = toMs;
+    range.checksum = checksum;
+    range.issuedAtMs = QDateTime::currentMSecsSinceEpoch();
+    m_pendingSyncRanges[rangeId] = range;
+
+    const qint64 cutoff =
+        range.issuedAtMs - 15 * 60 * 1000;
+    for (auto it = m_pendingSyncRanges.begin();
+         it != m_pendingSyncRanges.end();) {
+        if (it->issuedAtMs < cutoff)
+            it = m_pendingSyncRanges.erase(it);
+        else
+            ++it;
+    }
+    while (m_pendingSyncRanges.size() > 32)
+        m_pendingSyncRanges.erase(m_pendingSyncRanges.begin());
+    return rangeId;
+}
+
 void MicrocoreSync::handleAck(const QJsonObject &msg)
 {
-    // Phone has durably stored category data up to `before` ISO time.
-    // Record the watermark so next sync is incremental (delta only).
     const QString category = msg.value(QStringLiteral("category")).toString();
-    const QString beforeStr = msg.value(QStringLiteral("before")).toString();
-    if (!category.isEmpty() && !beforeStr.isEmpty()) {
-        const auto dt = QDateTime::fromString(beforeStr, Qt::ISODate);
-        if (dt.isValid() && m_store) {
-            if (!m_store->isOpen()) m_store->open();
-            m_store->setSyncWatermark(category, dt.toMSecsSinceEpoch());
-            qInfo() << "MicrocoreSync: watermark" << category << "->" << beforeStr;
-        }
+    const QString rangeId =
+        msg.value(QStringLiteral("range_id")).toString();
+    const QString checksum =
+        msg.value(QStringLiteral("checksum")).toString();
+    auto pending = m_pendingSyncRanges.constFind(rangeId);
+    if (pending == m_pendingSyncRanges.constEnd()) {
+        qWarning() << "MicrocoreSync: ignoring ACK for unknown range";
+        return;
     }
+    const qint64 acknowledgedTo =
+        msg.value(QStringLiteral("to_ms")).toVariant().toLongLong();
+    if (category != pending->category ||
+        checksum != pending->checksum ||
+        acknowledgedTo != pending->toMs) {
+        qWarning() << "MicrocoreSync: ignoring mismatched ACK range";
+        return;
+    }
+    if (!m_store) {
+        qWarning() << "MicrocoreSync: ACK matched but store unavailable";
+        return;
+    }
+    if (!m_store->isOpen() && !m_store->open()) {
+        qWarning() << "MicrocoreSync: ACK watermark persistence failed";
+        return;
+    }
+    if (!m_store->setSyncWatermark(category, pending->toMs)) {
+        qWarning() << "MicrocoreSync: ACK watermark commit failed";
+        return;
+    }
+    qInfo() << "MicrocoreSync: watermark" << category
+            << "->" << pending->toMs;
+    m_pendingSyncRanges.remove(rangeId);
     m_lastClientAckMs = QDateTime::currentMSecsSinceEpoch();
     refreshWatchState();
 }
@@ -465,15 +561,15 @@ void MicrocoreSync::persistInbox(const QString &category, const QJsonObject &msg
 // disables that metric, the response is legitimately empty — the phone
 // should accept that as "no data in the requested window".
 
-QJsonObject MicrocoreSync::buildHrResponse(qint64 sinceMs) const
+QJsonObject MicrocoreSync::buildHrResponse(
+    qint64 sinceMs, qint64 toMs) const
 {
     QJsonArray samples;
     if (m_store && m_store->isOpen()) {
-        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-        const qint64 fromMs = (sinceMs > 0) ? sinceMs : nowMs - qint64(7) * 86400 * 1000;
+        const qint64 fromMs = (sinceMs > 0) ? sinceMs : toMs - qint64(7) * 86400 * 1000;
         // Cap at 5000 samples per sync to keep BLE transfer bounded.
         const QJsonArray raw = m_store->querySamples(
-            QStringLiteral("hr"), fromMs, nowMs, 5000);
+            QStringLiteral("hr"), fromMs, toMs, 5000);
         for (const auto &v : raw) {
             const auto obj = v.toObject();
             samples.append(QJsonObject{
@@ -488,16 +584,16 @@ QJsonObject MicrocoreSync::buildHrResponse(qint64 sinceMs) const
         {QStringLiteral("samples"), samples}};
 }
 
-QJsonObject MicrocoreSync::buildStepsResponse(qint64 sinceMs) const
+QJsonObject MicrocoreSync::buildStepsResponse(
+    qint64 sinceMs, qint64 toMs) const
 {
     // Aggregate the "steps" metric into per-day totals. HealthStore stores
     // step counter deltas as samples; we sum within each local calendar day.
     QJsonArray days;
     if (m_store && m_store->isOpen()) {
-        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-        const qint64 fromMs = (sinceMs > 0) ? sinceMs : nowMs - qint64(30) * 86400 * 1000;
+        const qint64 fromMs = (sinceMs > 0) ? sinceMs : toMs - qint64(30) * 86400 * 1000;
         const QJsonArray raw = m_store->querySamples(
-            QStringLiteral("steps"), fromMs, nowMs, 10000);
+            QStringLiteral("steps"), fromMs, toMs, 10000);
 
         QMap<QString, double> byDate;
         for (const auto &v : raw) {
@@ -518,7 +614,7 @@ QJsonObject MicrocoreSync::buildStepsResponse(qint64 sinceMs) const
         {QStringLiteral("days"), days}};
 }
 
-QJsonObject MicrocoreSync::buildSleepResponse(qint64) const
+QJsonObject MicrocoreSync::buildSleepResponse(qint64, qint64) const
 {
     // bolide-powerd does not compute sleep — that's bolide-fitness's
     // SleepTracker via its own D-Bus. Return empty; the phone accepts this.
@@ -527,7 +623,7 @@ QJsonObject MicrocoreSync::buildSleepResponse(qint64) const
         {QStringLiteral("nights"), QJsonArray{}}};
 }
 
-QJsonObject MicrocoreSync::buildMeasurementsResponse(qint64) const
+QJsonObject MicrocoreSync::buildMeasurementsResponse(qint64, qint64) const
 {
     // Manual measurements are entered via bolide-fitness on the watch.
     // Not available from HealthStore. Return empty.
@@ -536,14 +632,23 @@ QJsonObject MicrocoreSync::buildMeasurementsResponse(qint64) const
         {QStringLiteral("entries"), QJsonArray{}}};
 }
 
-QJsonObject MicrocoreSync::buildWorkoutSessionsResponse(qint64) const
+QJsonObject MicrocoreSync::buildWorkoutSessionsResponse(
+    qint64 sinceMs, qint64 toMs) const
 {
-    // Workout sessions are owned by bolide-fitness. Return empty here; a
-    // future enhancement can proxy over the session bus to
-    // org.bolide.fitness.Companion.GetRecentWorkouts.
+    QJsonArray sessions;
+    if (m_store && m_store->isOpen()) {
+        const QJsonArray recent = m_store->recentWorkouts(500);
+        for (const QJsonValue &value : recent) {
+            const QJsonObject session = value.toObject();
+            const qint64 endMs = session.value(
+                QStringLiteral("end_timestamp_ms")).toVariant().toLongLong();
+            if (endMs >= sinceMs && endMs <= toMs)
+                sessions.append(session);
+        }
+    }
     return QJsonObject{
         {QStringLiteral("type"),     QStringLiteral("data_workout_session")},
-        {QStringLiteral("sessions"), QJsonArray{}}};
+        {QStringLiteral("sessions"), sessions}};
 }
 
 // ─── WatchState characteristic ─────────────────────────────────────────────

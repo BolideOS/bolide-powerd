@@ -11,6 +11,8 @@
 #include "sysfsbackend.h"
 #include "radiocontroller.h"
 #include "systemcontroller.h"
+#include "microcoresync.h"
+#include "healthstore.h"
 #include "profilemodel.h"
 
 class TestControllers : public QObject
@@ -26,10 +28,22 @@ private slots:
     // SensorController tests
     void testSensorConfigModeMapping();
     void testSensorFwBackendAvailability();
+    void testSensorFwReadinessGate();
+    void testSensorFwCanonicalIds();
+    void testSensorFwLiveServiceContract();
+    void testHeartRateFreshnessPerSession();
+    void testStepCounterRequiresReportAndKeepsSourceOrder();
+    void testGpsLocationReadingValidation();
+    void testBarometerReadingMapping();
+    void testSensorFwBackendGenerationReset();
+    void testSensorFwOwnerLossInvalidatesLateDiscovery();
     void testSensorFwBackendApplyConfig();
     void testSysfsBackendDiscovery();
     void testSysfsBackendEnableDisable();
     void testSensorModeToIntervalMapping();
+    void testGpsStopRetriesUntilConfirmed();
+    void testMicrocoreAdvertisingAndSyncCompletion();
+    void testMicrocoreAckCommitsOnlyExactRange();
 
     // RadioController tests
     void testRadioControllerBleState();
@@ -39,10 +53,9 @@ private slots:
     void testRadioConfigApplication();
 
     // SystemController tests
-    void testSystemControllerAlwaysOnDisplay();
-    void testSystemControllerTiltToWake();
     void testSystemControllerBackgroundSync();
     void testSystemConfigApplication();
+    void testScreenBoostDurationPreservesWakeBudget();
 
     // Integration tests
     void testControllerErrorHandling();
@@ -210,6 +223,286 @@ void TestControllers::testSensorFwBackendAvailability()
     QVERIFY(gyroAvail == true || gyroAvail == false);
 }
 
+void TestControllers::testSensorFwReadinessGate()
+{
+    SensorFwBackend backend;
+    backend.m_discoveryComplete = false;
+    backend.m_sensorfwAvailable = true;
+    backend.m_availableSensors = QStringList()
+        << QStringLiteral("heart_rate")
+        << QStringLiteral("step_count");
+
+    QVERIFY(!backend.isReady());
+    QVERIFY(backend.availableSensors().isEmpty());
+
+    backend.m_discoveryComplete = true;
+    QVERIFY(backend.isReady());
+    QCOMPARE(backend.availableSensors(),
+             QStringList({QStringLiteral("heart_rate"),
+                          QStringLiteral("step_count")}));
+}
+
+void TestControllers::testSensorFwCanonicalIds()
+{
+    QCOMPARE(SensorFwBackend::sensorIdFor(QStringLiteral("heart_rate")),
+             QStringLiteral("hrmsensor"));
+    QCOMPARE(SensorFwBackend::sensorIdFor(QStringLiteral("step_count")),
+             QStringLiteral("stepcountersensor"));
+
+    SensorFwBackend backend;
+    QCOMPARE(backend.sensorInterfaceFor(QStringLiteral("hrmsensor")),
+             QStringLiteral("local.HrmSensor"));
+    QCOMPARE(backend.sensorInterfaceFor(QStringLiteral("stepcountersensor")),
+             QStringLiteral("local.StepCounterSensor"));
+}
+
+void TestControllers::testSensorFwLiveServiceContract()
+{
+    QFile source(QStringLiteral(
+        CMAKE_SOURCE_DIR "/src/sensorfwbackend.cpp"));
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    const QByteArray contents = source.readAll();
+
+    QVERIFY(contents.contains("com.nokia.SensorService"));
+    QVERIFY(contents.contains("availableSensorPlugins"));
+    QVERIFY(contents.contains("requestSensor"));
+    QVERIFY(contents.contains("readHeartRateProperty"));
+    QVERIFY(contents.contains("readStepCountProperty"));
+    QVERIFY(contents.contains("readPressureProperty"));
+    QVERIFY(contents.contains("HeartRateChanged"));
+    QVERIFY(contents.contains("LocationUpdated"));
+    QVERIFY(contents.contains("DesiredAccuracyLevel"));
+    QVERIFY(contents.contains(
+        "SENSOR_MANAGER_PATH + QStringLiteral(\"/\") + sensorId"));
+    QVERIFY(!contents.contains(
+        "asyncCall(QStringLiteral(\"availableSensors\"))"));
+    QVERIFY(!contents.contains("QVariant readSensorProperty"));
+    QVERIFY(contents.contains("session.running = false"));
+    QVERIFY(!contents.contains("releaseReply = m_sensorManager->call"));
+}
+
+void TestControllers::testHeartRateFreshnessPerSession()
+{
+    SensorFwBackend backend;
+    backend.markHeartRateSessionStarted();
+    const SensorController::SensorReading property =
+        backend.heartRateReadingFromValues(4, 72, 1000, false);
+    QVERIFY(property.valid);
+    QVERIFY(!property.fresh);
+    QCOMPARE(property.timestampOrigin,
+             QStringLiteral("sensorfw_property_observation"));
+    QCOMPARE(property.fault,
+             QStringLiteral("sensorfw_hr_property_cached"));
+
+    const SensorController::SensorReading first =
+        backend.heartRateReadingFromValues(4, 72, 1001, true);
+    QVERIFY(first.fresh);
+    QCOMPARE(first.timestampOrigin,
+             QStringLiteral("sensorfw_signal_observation"));
+
+    const SensorController::SensorReading duplicate =
+        backend.heartRateReadingFromValues(4, 72, 2000, true);
+    QVERIFY(!duplicate.fresh);
+
+    backend.markHeartRateSessionStarted();
+    const SensorController::SensorReading cachedProperty =
+        backend.heartRateReadingFromValues(4, 72, 3000, false);
+    QVERIFY(!cachedProperty.fresh);
+    const SensorController::SensorReading nextSession =
+        backend.heartRateReadingFromValues(4, 72, 3001, true);
+    QVERIFY(nextSession.fresh);
+    QVERIFY(nextSession.sessionMarker > first.sessionMarker);
+
+    SensorFwBackend::SensorSession &session =
+        backend.m_activeSensors[
+            SensorFwBackend::sensorIdFor(QStringLiteral("heart_rate"))];
+    session.sensorId =
+        SensorFwBackend::sensorIdFor(QStringLiteral("heart_rate"));
+    session.running = true;
+    session.signalsConnected = true;
+    SensorFwHeartRate signal;
+    signal.status.value = 4;
+    signal.bpm = 73;
+    backend.markHeartRateSessionStarted();
+    backend.onHeartRateChanged(signal);
+    const SensorController::SensorReading consumed =
+        backend.lastHeartRateReading();
+    QVERIFY(consumed.valid);
+    QVERIFY(consumed.fresh);
+    QCOMPARE(consumed.value, 73.0);
+    QCOMPARE(consumed.timestampOrigin,
+             QStringLiteral("sensorfw_signal_observation"));
+    QVERIFY(!backend.lastHeartRateReading().fresh);
+}
+
+void TestControllers::testStepCounterRequiresReportAndKeepsSourceOrder()
+{
+    SensorFwBackend backend;
+    auto reading = backend.stepReadingFromValues(0, 0, 1000);
+    QVERIFY(!reading.valid);
+    QCOMPARE(reading.fault, QStringLiteral("step_counter_not_reported"));
+
+    reading = backend.stepReadingFromValues(10, 0, 1100);
+    QVERIFY(reading.valid);
+    QVERIFY(reading.fresh);
+    QCOMPARE(reading.value, 0.0);
+    const auto counted = backend.stepReadingFromValues(20, 12, 1200);
+    QVERIFY(counted.valid);
+    QVERIFY(counted.fresh);
+    QCOMPARE(counted.value, 12.0);
+    reading = backend.stepReadingFromValues(20, 12, 1300);
+    QVERIFY(reading.valid);
+    QVERIFY(!reading.fresh);
+    QCOMPARE(reading.sequence, counted.sequence);
+    reading = backend.stepReadingFromValues(15, 11, 1400);
+    QVERIFY(!reading.valid);
+    QCOMPARE(reading.fault, QStringLiteral("step_timestamp_regressed"));
+}
+
+void TestControllers::testGpsLocationReadingValidation()
+{
+    SensorFwBackend backend;
+    backend.m_backendGeneration = 3;
+    backend.markGpsSessionStarted();
+    const qint64 observedAtMs = 1770000000000LL;
+
+    const SensorController::SensorReading valid =
+        backend.gpsReadingFromValues(
+            48.8566, 2.3522, 35.0, 7.5,
+            observedAtMs - 250, observedAtMs);
+    QVERIFY(valid.valid);
+    QVERIFY(valid.fresh);
+    QCOMPARE(valid.latitude, 48.8566);
+    QCOMPARE(valid.longitude, 2.3522);
+    QCOMPARE(valid.altitude, 35.0);
+    QCOMPARE(valid.accuracy, 7.5);
+    QCOMPARE(valid.source, QStringLiteral("geoclue2"));
+    QCOMPARE(valid.timestampOrigin,
+             QStringLiteral("geoclue2_timestamp"));
+    QCOMPARE(valid.backendGeneration, static_cast<quint64>(3));
+    QVERIFY(valid.sequence > 0);
+
+    const SensorController::SensorReading duplicate =
+        backend.gpsReadingFromValues(
+            48.8566, 2.3522, 35.0, 7.5,
+            observedAtMs - 250, observedAtMs + 1);
+    QVERIFY(duplicate.valid);
+    QVERIFY(!duplicate.fresh);
+    QCOMPARE(duplicate.sequence, valid.sequence);
+
+    const SensorController::SensorReading stale =
+        backend.gpsReadingFromValues(
+            48.8566, 2.3522, 35.0, 7.5,
+            observedAtMs - 11 * 60 * 1000, observedAtMs);
+    QVERIFY(!stale.valid);
+    QCOMPARE(stale.fault, QStringLiteral("stale_location"));
+
+    const SensorController::SensorReading invalid =
+        backend.gpsReadingFromValues(
+            91.0, 2.3522, 35.0, 0.0,
+            observedAtMs - 250, observedAtMs);
+    QVERIFY(!invalid.valid);
+    QCOMPARE(invalid.fault, QStringLiteral("invalid_latitude"));
+}
+
+void TestControllers::testBarometerReadingMapping()
+{
+    SensorFwBackend backend;
+    backend.m_backendGeneration = 5;
+    backend.markBarometerSessionStarted();
+
+    const SensorController::SensorReading valid =
+        backend.barometerReadingFromValues(
+            1234567000ULL, 101325, 1770000000000LL);
+    QVERIFY(valid.valid);
+    QVERIFY(valid.fresh);
+    QCOMPARE(valid.value, 101325.0);
+    QCOMPARE(valid.sourceTimestampMs,
+             static_cast<qint64>(1234567));
+    QCOMPARE(valid.source, QStringLiteral("sensorfw"));
+    QCOMPARE(valid.timestampOrigin,
+             QStringLiteral("sensorfw_monotonic"));
+    QCOMPARE(valid.backendGeneration, static_cast<quint64>(5));
+    QVERIFY(valid.sequence > 0);
+
+    const SensorController::SensorReading duplicate =
+        backend.barometerReadingFromValues(
+            1234567000ULL, 101325, 1770000001000LL);
+    QVERIFY(duplicate.valid);
+    QVERIFY(!duplicate.fresh);
+    QCOMPARE(duplicate.sequence, valid.sequence);
+
+    backend.markBarometerSessionStarted();
+    const SensorController::SensorReading cachedAfterRestart =
+        backend.barometerReadingFromValues(
+            1234567000ULL, 101325, 1770000001500LL);
+    QVERIFY(cachedAfterRestart.valid);
+    QVERIFY(!cachedAfterRestart.fresh);
+    QCOMPARE(cachedAfterRestart.sequence, valid.sequence);
+    QVERIFY(cachedAfterRestart.sessionMarker > valid.sessionMarker);
+
+    const SensorController::SensorReading changed =
+        backend.barometerReadingFromValues(
+            1234568000ULL, 101325, 1770000001750LL);
+    QVERIFY(changed.valid);
+    QVERIFY(changed.fresh);
+    QVERIFY(changed.sequence > valid.sequence);
+
+    const SensorController::SensorReading invalid =
+        backend.barometerReadingFromValues(
+            1234567000ULL, 0, 1770000002000LL);
+    QVERIFY(!invalid.valid);
+    QCOMPARE(invalid.fault, QStringLiteral("invalid_pressure"));
+}
+
+void TestControllers::testSensorFwBackendGenerationReset()
+{
+    SensorFwBackend backend;
+    backend.m_discoveryComplete = true;
+    backend.m_sensorfwAvailable = true;
+    backend.m_backendGeneration = 4;
+    const SensorController::SensorReading first =
+        backend.heartRateReadingFromValues(4, 72, 1000, true);
+    QCOMPARE(first.backendGeneration,
+             static_cast<quint64>(4));
+
+    backend.invalidateSensorFwBackend();
+    QVERIFY(!backend.isReady());
+    QCOMPARE(backend.m_backendGeneration,
+             static_cast<quint64>(5));
+    QCOMPARE(backend.availableSensors(), QStringList());
+}
+
+void TestControllers::testSensorFwOwnerLossInvalidatesLateDiscovery()
+{
+    SensorFwBackend backend;
+    backend.m_discoveryComplete = true;
+    backend.m_sensorfwAvailable = true;
+    backend.m_availableSensors =
+        QStringList{QStringLiteral("heart_rate")};
+    backend.m_backendGeneration = 7;
+    const quint64 discoveryGeneration =
+        backend.m_discoveryGeneration;
+    const SensorController::SensorReading before =
+        backend.heartRateReadingFromValues(4, 72, 1000, true);
+
+    backend.onSensorServiceOwnerChanged(
+        QStringLiteral("com.nokia.SensorService"),
+        QStringLiteral(":1.42"), QString());
+    QVERIFY(!backend.isReady());
+    QCOMPARE(backend.m_backendGeneration,
+             static_cast<quint64>(8));
+    QVERIFY(backend.m_discoveryGeneration > discoveryGeneration);
+    QVERIFY(backend.availableSensors().isEmpty());
+
+    const SensorController::SensorReading after =
+        backend.heartRateReadingFromValues(4, 72, 2000, true);
+    QCOMPARE(after.backendGeneration,
+             static_cast<quint64>(8));
+    QVERIFY(after.sessionMarker > before.sessionMarker);
+    QVERIFY(after.fresh);
+}
+
 void TestControllers::testSensorFwBackendApplyConfig()
 {
     SensorFwBackend backend;
@@ -322,6 +615,90 @@ void TestControllers::testSensorModeToIntervalMapping()
     QCOMPARE(alsHigh, 5000);
 }
 
+void TestControllers::testGpsStopRetriesUntilConfirmed()
+{
+    SensorFwBackend backend;
+    backend.m_geoclueClient =
+        QSharedPointer<QDBusInterface>::create(
+            QStringLiteral("org.example.invalid"),
+            QStringLiteral("/invalid"),
+            QStringLiteral("org.example.Invalid"),
+            QDBusConnection::systemBus());
+    const QDBusInterface *client =
+        backend.m_geoclueClient.data();
+    backend.m_gpsActiveInCycle = true;
+    backend.m_forceGpsStopFailure = true;
+    QVERIFY(!backend.stopGps());
+    QVERIFY(backend.m_gpsStopPending);
+    QVERIFY(backend.m_gpsStopRetryTimer->isActive());
+    QCOMPARE(backend.m_geoclueClient.data(), client);
+    QVERIFY(backend.m_gpsActiveInCycle);
+    QVERIFY(QMetaObject::invokeMethod(
+        &backend, "retryGpsStop", Qt::DirectConnection));
+    QVERIFY(!backend.m_gpsStopPending);
+    QVERIFY(!backend.m_gpsStopRetryTimer->isActive());
+    QVERIFY(!backend.m_gpsActiveInCycle);
+    QVERIFY(!backend.m_geoclueClient);
+}
+
+void TestControllers::testMicrocoreAdvertisingAndSyncCompletion()
+{
+    MicrocoreSync sync(nullptr, nullptr, m_tempDir->path());
+    sync.m_advertising = true;
+    sync.onControllerStateChanged(
+        QLowEnergyController::ConnectedState);
+    QVERIFY(!sync.m_advertising);
+    sync.onControllerStateChanged(
+        QLowEnergyController::AdvertisingState);
+    QVERIFY(sync.m_advertising);
+
+    QSignalSpy completed(&sync, &MicrocoreSync::syncCompleted);
+    sync.handleControlMessage(QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("sync_complete")}});
+    QCOMPARE(completed.count(), 1);
+}
+
+void TestControllers::testMicrocoreAckCommitsOnlyExactRange()
+{
+    HealthStore store(m_tempDir->path() + QStringLiteral("/health.db"));
+    QVERIFY(store.open());
+    HealthStore::Sample sample;
+    sample.ts = QDateTime::currentMSecsSinceEpoch();
+    sample.metric = QStringLiteral("hr");
+    sample.value = 72;
+    sample.quality = 0;
+    sample.source = QStringLiteral("sensorfw");
+    sample.sourceTs = sample.ts;
+    QVERIFY(store.writeSamples({sample}));
+
+    MicrocoreSync sync(&store, nullptr, m_tempDir->path());
+    sync.handleRequestData(QJsonObject{
+        {QStringLiteral("category"), QStringLiteral("hr")},
+        {QStringLiteral("since"), QStringLiteral("1970-01-01T00:00:00Z")}});
+    QVERIFY(!sync.m_pendingSyncRanges.isEmpty());
+    const QString rangeId = sync.m_pendingSyncRanges.firstKey();
+    const MicrocoreSync::SyncRange range =
+        sync.m_pendingSyncRanges.first();
+    QCOMPARE(store.syncWatermark(QStringLiteral("hr")),
+             static_cast<qint64>(0));
+
+    sync.handleAck(QJsonObject{
+        {QStringLiteral("category"), QStringLiteral("hr")},
+        {QStringLiteral("range_id"), rangeId},
+        {QStringLiteral("to_ms"), static_cast<double>(range.toMs)},
+        {QStringLiteral("checksum"), QStringLiteral("wrong")}});
+    QCOMPARE(store.syncWatermark(QStringLiteral("hr")),
+             static_cast<qint64>(0));
+
+    sync.handleAck(QJsonObject{
+        {QStringLiteral("category"), QStringLiteral("hr")},
+        {QStringLiteral("range_id"), rangeId},
+        {QStringLiteral("to_ms"), static_cast<double>(range.toMs)},
+        {QStringLiteral("checksum"), range.checksum}});
+    QCOMPARE(store.syncWatermark(QStringLiteral("hr")), range.toMs);
+    QVERIFY(!sync.m_pendingSyncRanges.contains(rangeId));
+}
+
 // ============================================================================
 // RadioController Tests
 // ============================================================================
@@ -413,32 +790,6 @@ void TestControllers::testRadioConfigApplication()
 // SystemController Tests
 // ============================================================================
 
-void TestControllers::testSystemControllerAlwaysOnDisplay()
-{
-    SystemController controller;
-    
-    // Test AOD enable (will fail if MCE not available, but shouldn't crash)
-    bool result = controller.setAlwaysOnDisplay(true);
-    QVERIFY(result == true || result == false);
-    
-    // Test AOD disable
-    result = controller.setAlwaysOnDisplay(false);
-    QVERIFY(result == true || result == false);
-}
-
-void TestControllers::testSystemControllerTiltToWake()
-{
-    SystemController controller;
-    
-    // Test tilt-to-wake enable
-    bool result = controller.setTiltToWake(true);
-    QVERIFY(result == true || result == false);
-    
-    // Test tilt-to-wake disable
-    result = controller.setTiltToWake(false);
-    QVERIFY(result == true || result == false);
-}
-
 void TestControllers::testSystemControllerBackgroundSync()
 {
     SystemController controller;
@@ -469,9 +820,14 @@ void TestControllers::testSystemConfigApplication()
     // If apply succeeded, current should match
     if (result) {
         QCOMPARE(current.background_sync, config.background_sync);
-        QCOMPARE(current.always_on_display, config.always_on_display);
-        QCOMPARE(current.tilt_to_wake, config.tilt_to_wake);
     }
+
+}
+
+void TestControllers::testScreenBoostDurationPreservesWakeBudget()
+{
+    QCOMPARE(SystemController::SCREEN_BOOST_DURATION_MS, 1000);
+    QVERIFY(SystemController::SCREEN_BOOST_DURATION_MS <= 1000);
 }
 
 // ============================================================================

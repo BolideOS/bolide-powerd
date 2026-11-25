@@ -1,7 +1,7 @@
 [Unit]
 Description=BolideOS Power Manager Daemon
-After=dbus.service bluetooth.service
-Wants=bluetooth.service
+Wants=mce.service
+After=dbus.service mce.service bolide-user-lifecycle-init.service
 
 [Service]
 Type=dbus

@@ -21,6 +21,7 @@ private slots:
     void testSyncModeConversion();
     void testLteStateConversion();
     void testBackgroundSyncModeConversion();
+    void testProfileSamplingModeConversion();
 
     // Struct serialization tests
     void testSensorConfigDefaults();
@@ -48,6 +49,11 @@ private slots:
     void testAutomationConfigDefaults();
     void testAutomationConfigJsonRoundTrip();
     void testAutomationConfigEquality();
+
+    void testProfileSamplingDefaults();
+    void testProfileSamplingJsonRoundTrip();
+    void testProfileSamplingEquality();
+    void testProfileFeaturesDefaultsAndJson();
     
     // PowerProfile tests
     void testPowerProfileDefaults();
@@ -214,6 +220,25 @@ void TestProfileModel::testBackgroundSyncModeConversion()
     QCOMPARE(bgSyncModeFromString(QStringLiteral("off")), BackgroundSyncMode::Off);
     
     QCOMPARE(bgSyncModeFromString(QStringLiteral("invalid")), BackgroundSyncMode::Auto);
+}
+
+void TestProfileModel::testProfileSamplingModeConversion()
+{
+    QCOMPARE(profileSamplingModeToString(
+        ProfileSamplingMode::Profile), QStringLiteral("profile"));
+    QCOMPARE(profileSamplingModeToString(
+        ProfileSamplingMode::TenMinuteBurst),
+        QStringLiteral("ten_minute_burst"));
+    QCOMPARE(profileSamplingModeFromString(
+        QStringLiteral("profile")), ProfileSamplingMode::Profile);
+    QCOMPARE(profileSamplingModeFromString(
+        QStringLiteral("ten_minute_burst")),
+        ProfileSamplingMode::TenMinuteBurst);
+    QCOMPARE(profileSamplingModeFromString(
+        QStringLiteral("10m_burst")),
+        ProfileSamplingMode::TenMinuteBurst);
+    QCOMPARE(profileSamplingModeFromString(
+        QStringLiteral("invalid")), ProfileSamplingMode::Profile);
 }
 
 // ─── SensorConfig Tests ─────────────────────────────────────────────────────
@@ -531,6 +556,99 @@ void TestProfileModel::testAutomationConfigEquality()
     QCOMPARE(c1, c2);
 }
 
+void TestProfileModel::testProfileSamplingDefaults()
+{
+    ProfileSamplingConfig sampling;
+    QCOMPARE(sampling.heart_rate.mode,
+             ProfileSamplingMode::Profile);
+    QCOMPARE(sampling.heart_rate.interval_minutes, 0);
+    QCOMPARE(sampling.heart_rate.interval_ms, 0);
+    QCOMPARE(sampling.step_counter.mode,
+             ProfileSamplingMode::Profile);
+    QCOMPARE(sampling.step_counter.interval_minutes, 0);
+    const QJsonObject json = sampling.toJson();
+    QVERIFY(json.value(QStringLiteral("heart_rate")).toObject()
+                .contains(QStringLiteral("mode")));
+    QVERIFY(!json.value(QStringLiteral("heart_rate")).toObject()
+                 .contains(QStringLiteral("interval_minutes")));
+    QVERIFY(!json.value(QStringLiteral("heart_rate")).toObject()
+                 .contains(QStringLiteral("interval_ms")));
+
+    ProfileFeaturesConfig features;
+    QVERIFY(!features.dedicated_step_counter);
+    QVERIFY(!features.toJson().value(
+        QStringLiteral("dedicated_step_counter")).toBool());
+}
+
+void TestProfileModel::testProfileSamplingJsonRoundTrip()
+{
+    ProfileSamplingConfig original;
+    original.heart_rate.mode =
+        ProfileSamplingMode::TenMinuteBurst;
+    original.heart_rate.interval_minutes = 10;
+    original.step_counter.mode =
+        ProfileSamplingMode::Profile;
+    original.step_counter.interval_ms = 300000;
+
+    const QJsonObject json = original.toJson();
+    const ProfileSamplingConfig restored =
+        ProfileSamplingConfig::fromJson(json);
+    QCOMPARE(restored, original);
+    QCOMPARE(restored.heart_rate.mode,
+             ProfileSamplingMode::TenMinuteBurst);
+    QCOMPARE(restored.heart_rate.interval_minutes, 10);
+    QCOMPARE(restored.heart_rate.interval_ms, 0);
+    QCOMPARE(restored.step_counter.interval_ms, 300000);
+    QCOMPARE(json.value(QStringLiteral("heart_rate")).toObject()
+                 .value(QStringLiteral("mode")).toString(),
+             QStringLiteral("ten_minute_burst"));
+
+    QJsonObject millisecondJson;
+    QJsonObject heartRate;
+    heartRate[QStringLiteral("sampling_mode")] =
+        QStringLiteral("ten_minute_burst");
+    heartRate[QStringLiteral("interval_ms")] = 600000;
+    millisecondJson[QStringLiteral("heart_rate")] = heartRate;
+    const ProfileSamplingConfig milliseconds =
+        ProfileSamplingConfig::fromJson(millisecondJson);
+    QCOMPARE(milliseconds.heart_rate.interval_ms, 600000);
+    QCOMPARE(milliseconds.heart_rate.interval_minutes, 0);
+    QCOMPARE(milliseconds.heart_rate.mode,
+             ProfileSamplingMode::TenMinuteBurst);
+}
+
+void TestProfileModel::testProfileSamplingEquality()
+{
+    ProfileSamplingConfig first;
+    ProfileSamplingConfig second;
+    QCOMPARE(first, second);
+    first.heart_rate.mode =
+        ProfileSamplingMode::TenMinuteBurst;
+    QVERIFY(first != second);
+    second.heart_rate.mode =
+        ProfileSamplingMode::TenMinuteBurst;
+    QCOMPARE(first, second);
+    first.step_counter.interval_minutes = 5;
+    QVERIFY(first != second);
+}
+
+void TestProfileModel::testProfileFeaturesDefaultsAndJson()
+{
+    ProfileFeaturesConfig original;
+    original.dedicated_step_counter = true;
+    const QJsonObject json = original.toJson();
+    QVERIFY(json.value(
+        QStringLiteral("dedicated_step_counter")).toBool());
+    const ProfileFeaturesConfig restored =
+        ProfileFeaturesConfig::fromJson(json);
+    QCOMPARE(restored, original);
+
+    ProfileFeaturesConfig other;
+    QVERIFY(restored != other);
+    other.dedicated_step_counter = true;
+    QCOMPARE(restored, other);
+}
+
 // ─── PowerProfile Tests ─────────────────────────────────────────────────────
 
 void TestProfileModel::testPowerProfileDefaults()
@@ -544,6 +662,21 @@ void TestProfileModel::testPowerProfileDefaults()
     QCOMPARE(p.radios.ble.state, RadioState::Off);
     QCOMPARE(p.system.background_sync, BackgroundSyncMode::Auto);
     QVERIFY(p.automation.battery_rules.isEmpty());
+    QCOMPARE(p.sampling.heart_rate.mode,
+             ProfileSamplingMode::Profile);
+    QCOMPARE(p.sampling.step_counter.interval_minutes, 0);
+    QVERIFY(!p.features.dedicated_step_counter);
+    const QJsonObject json = p.toJson();
+    QCOMPARE(json.value(QStringLiteral("sampling"))
+                 .toObject()
+                 .value(QStringLiteral("heart_rate"))
+                 .toObject()
+                 .value(QStringLiteral("mode")).toString(),
+             QStringLiteral("profile"));
+    QVERIFY(!json.value(QStringLiteral("features"))
+                 .toObject()
+                 .value(QStringLiteral("dedicated_step_counter"))
+                 .toBool());
 }
 
 void TestProfileModel::testPowerProfileJsonRoundTrip()
@@ -574,6 +707,12 @@ void TestProfileModel::testPowerProfileJsonRoundTrip()
     original.processes.pulseaudio = ServiceState::Stopped;
     original.processes.btsyncd = ServiceState::Auto;
     original.processes.mce = ServiceState::Auto;
+
+    original.sampling.heart_rate.mode =
+        ProfileSamplingMode::TenMinuteBurst;
+    original.sampling.heart_rate.interval_minutes = 10;
+    original.sampling.step_counter.interval_minutes = 5;
+    original.features.dedicated_step_counter = true;
     
     BatteryRule br;
     br.threshold = 20;
@@ -599,6 +738,11 @@ void TestProfileModel::testPowerProfileJsonRoundTrip()
     QCOMPARE(restored.cpu.screen_boost, false);
     QCOMPARE(restored.processes.audio_enabled, false);
     QCOMPARE(restored.processes.pulseaudio, ServiceState::Stopped);
+    QCOMPARE(restored.sampling.heart_rate.mode,
+             ProfileSamplingMode::TenMinuteBurst);
+    QCOMPARE(restored.sampling.heart_rate.interval_minutes, 10);
+    QCOMPARE(restored.sampling.step_counter.interval_minutes, 5);
+    QVERIFY(restored.features.dedicated_step_counter);
     QCOMPARE(restored.automation.battery_rules.size(), 1);
     QCOMPARE(restored.automation.battery_rules[0].threshold, 20);
 }
@@ -638,6 +782,13 @@ void TestProfileModel::testPowerProfileEquality()
     p2.name = p1.name;
     p2.sensors.heart_rate = SensorMode::High;
     QVERIFY(p1 != p2);
+    p2 = p1;
+    p2.sampling.heart_rate.mode =
+        ProfileSamplingMode::TenMinuteBurst;
+    QVERIFY(p1 != p2);
+    p2 = p1;
+    p2.features.dedicated_step_counter = true;
+    QVERIFY(p1 != p2);
 }
 
 void TestProfileModel::testPowerProfileComplexJson()
@@ -658,6 +809,19 @@ void TestProfileModel::testPowerProfileComplexJson()
             "compass": "on_demand",
             "ambient_light": "low",
             "gps": "continuous"
+        },
+        "sampling": {
+            "heart_rate": {
+                "mode": "ten_minute_burst",
+                "interval_minutes": 10
+            },
+            "step_counter": {
+                "mode": "profile",
+                "interval_minutes": 5
+            }
+        },
+        "features": {
+            "dedicated_step_counter": true
         },
         "radios": {
             "ble": {
@@ -717,6 +881,11 @@ void TestProfileModel::testPowerProfileComplexJson()
     QCOMPARE(p.sensors.heart_rate, SensorMode::High);
     QCOMPARE(p.sensors.hrv, HrvMode::SleepOnly);
     QCOMPARE(p.sensors.gps, GpsMode::Continuous);
+    QCOMPARE(p.sampling.heart_rate.mode,
+             ProfileSamplingMode::TenMinuteBurst);
+    QCOMPARE(p.sampling.heart_rate.interval_minutes, 10);
+    QCOMPARE(p.sampling.step_counter.interval_minutes, 5);
+    QVERIFY(p.features.dedicated_step_counter);
     QCOMPARE(p.radios.ble.state, RadioState::On);
     QCOMPARE(p.radios.ble.interval_hours, 1);
     QCOMPARE(p.radios.ble.disable_during_sleep, true);
@@ -752,6 +921,9 @@ void TestProfileModel::testUnknownEnumValues()
     QCOMPARE(p.sensors.accelerometer, SensorMode::Off);
     QCOMPARE(p.sensors.heart_rate, SensorMode::Off);
     QCOMPARE(p.sensors.hrv, HrvMode::Off);
+    QCOMPARE(p.sampling.heart_rate.mode,
+             ProfileSamplingMode::Profile);
+    QVERIFY(!p.features.dedicated_step_counter);
 }
 
 void TestProfileModel::testEmptyJsonObjects()
