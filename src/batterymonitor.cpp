@@ -597,6 +597,11 @@ void BatteryMonitor::readBatteryLevel()
     }
 }
 
+void BatteryMonitor::refreshForHealthGate()
+{
+    readBatteryLevel();
+}
+
 int BatteryMonitor::readSysfsInt(const QString &filename) const
 {
     if (m_powerSupplyPath.isEmpty())

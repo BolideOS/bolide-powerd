@@ -58,6 +58,16 @@ bool SensorControllerRouter::activateSensorFw()
         if (candidate == m_activeBackend)
             emit heartRateReadingAvailable(reading);
     });
+    connect(candidate, &SensorController::stepCountReadingAvailable, this,
+            [this, candidate](const SensorReading &reading) {
+        if (candidate == m_activeBackend)
+            emit stepCountReadingAvailable(reading);
+    });
+    connect(candidate, &SensorController::accelerometerReadingAvailable, this,
+            [this, candidate](const SensorReading &reading) {
+        if (candidate == m_activeBackend)
+            emit accelerometerReadingAvailable(reading);
+    });
     connect(candidate, &SensorController::backendChanged, this,
             [this, candidate](const QString &) {
         if (candidate != m_activeBackend &&
@@ -199,6 +209,26 @@ QStringList SensorControllerRouter::availableSensors() const
                            : QStringList();
 }
 
+SensorController::MotionGateCapabilities
+SensorControllerRouter::motionGateCapabilities() const
+{
+    if (m_activeBackend)
+        return m_activeBackend->motionGateCapabilities();
+    MotionGateCapabilities capabilities;
+    capabilities.fault = QStringLiteral("backend_not_ready");
+    return capabilities;
+}
+
+SensorController::MotionGateReading
+SensorControllerRouter::lastMotionGateReading() const
+{
+    if (m_activeBackend)
+        return m_activeBackend->lastMotionGateReading();
+    MotionGateReading reading;
+    reading.fault = QStringLiteral("backend_not_ready");
+    return reading;
+}
+
 bool SensorControllerRouter::isReady() const
 {
     return m_activeBackend && m_activeBackend->isReady();
@@ -250,6 +280,17 @@ SensorControllerRouter::lastStepCountReading() const
 {
     if (m_activeBackend)
         return m_activeBackend->lastStepCountReading();
+    SensorReading reading;
+    reading.source = backendName();
+    reading.fault = QStringLiteral("backend_not_ready");
+    return reading;
+}
+
+SensorController::SensorReading
+SensorControllerRouter::lastAccelerometerReading() const
+{
+    if (m_activeBackend)
+        return m_activeBackend->lastAccelerometerReading();
     SensorReading reading;
     reading.source = backendName();
     reading.fault = QStringLiteral("backend_not_ready");

@@ -5,7 +5,9 @@
 #include <QDBusConnection>
 #include <QDBusInterface>
 #include <QDBusObjectPath>
+#include <QByteArray>
 #include <QMap>
+#include <QList>
 #include <QSet>
 #include <QTimer>
 #include <QSharedPointer>
@@ -18,6 +20,18 @@ struct SensorFwStatus {
 struct SensorFwHeartRate {
     SensorFwStatus status;
     qint32 bpm = 0;
+};
+
+struct SensorFwTimedUnsigned {
+    qulonglong timestamp = 0;
+    quint32 value = 0;
+};
+
+struct SensorFwTimedXyz {
+    qulonglong timestamp = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
 };
 
 class QDBusPendingCallWatcher;
@@ -40,6 +54,8 @@ public:
     SensorConfig currentConfig() const override;
     bool isAvailable(const QString &sensorName) const override;
     QStringList availableSensors() const override;
+    MotionGateCapabilities motionGateCapabilities() const override;
+    MotionGateReading lastMotionGateReading() const override;
     bool isReady() const override;
     QString backendName() const override { return QStringLiteral("sensorfw"); }
     bool setSensorInterval(const QString &sensorName, int intervalMs) override;
@@ -48,6 +64,7 @@ public:
     qint64 lastStepCount() const override;
     SensorReading lastHeartRateReading() const override;
     SensorReading lastStepCountReading() const override;
+    SensorReading lastAccelerometerReading() const override;
     SensorReading lastGpsReading() const override;
     SensorReading lastBarometerReading() const override;
 
@@ -60,6 +77,7 @@ private slots:
     void onLocationUpdated(const QDBusObjectPath &oldLocation,
                            const QDBusObjectPath &newLocation);
     void onHeartRateChanged(const SensorFwHeartRate &value);
+    void onStepCounterChanged(const SensorFwTimedUnsigned &value);
     void onSensorServiceOwnerChanged(
         const QString &service, const QString &oldOwner,
         const QString &newOwner);
@@ -78,6 +96,7 @@ private:
         bool signalsConnected = false;
         bool dataSignalsConnected = false;
         QLocalSocket *dataSocket = nullptr;
+        QByteArray dataRemainder;
     };
 
     // Initialize SensorFW connection
@@ -123,7 +142,13 @@ private:
         int status, int bpm, qint64 observedAtMs,
         bool signalObservation) const;
     SensorReading stepReadingFromValues(
-        quint64 sourceTimestampUs, quint32 count, qint64 observedAtMs) const;
+        quint64 sourceTimestampUs, quint32 count, qint64 observedAtMs,
+        bool signalObservation = false) const;
+    void markAccelerometerSessionStarted();
+    void processAccelerometerSample(
+        quint64 sourceTimestampUs, float x, float y, float z);
+    QList<SensorFwTimedXyz> parseAccelerometerData(
+        QByteArray *remainder, const char *data, int length) const;
     bool connectSensorSignals(
         SensorSession *session, const QString &sensorId);
     void disconnectSensorSignals(const SensorSession &session);
@@ -205,6 +230,15 @@ private:
     mutable qint64 m_lastStepCountValue;
     mutable quint64 m_lastStepCountTimestampUs = 0;
     mutable quint64 m_stepCountSequence;
+
+    mutable bool m_hasAccelerometerFingerprint = false;
+    mutable quint64 m_lastAccelerometerTimestampUs = 0;
+    mutable double m_lastAccelerometerX = 0.0;
+    mutable double m_lastAccelerometerY = 0.0;
+    mutable double m_lastAccelerometerZ = 0.0;
+    mutable quint64 m_accelerometerSequence = 0;
+    quint64 m_accelerometerSessionMarker = 0;
+    mutable SensorReading m_lastAccelerometerReading;
 
     mutable bool m_hasGpsFingerprint;
     mutable double m_lastGpsLatitude;

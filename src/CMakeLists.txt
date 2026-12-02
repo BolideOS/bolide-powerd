@@ -15,6 +15,7 @@ set(POWERD_CORE_SOURCES
     radiocontroller.cpp
     systemcontroller.cpp
     automationengine.cpp
+    activityclassifier.cpp
     healthstore.cpp
     healthmonitor.cpp
     microcoresync.cpp
@@ -43,6 +44,7 @@ set(POWERD_CORE_HEADERS
     radiocontroller.h
     systemcontroller.h
     automationengine.h
+    activityclassifier.h
     healthstore.h
     healthmonitor.h
     microcoresync.h

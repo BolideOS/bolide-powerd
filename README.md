@@ -81,10 +81,27 @@ sensor session; releasing the last lease still restores the base policy.
 
 Background health HR can additionally use `sampling_mode: "ten_minute_burst"`.
 That mode is not a ten-minute poll of a cached value: once every ten minutes it
-acquires `hrmsensor`, reads until a medium/high-quality BPM or 45-second timeout,
-releases the sensor, and retries at most once. The captured source observation
-timestamp, quality, backend and sequence are persisted. A failed window is
+uses an absolute `CLOCK_BOOTTIME_ALARM` wake and a bounded suspend hold,
+acquires `hrmsensor`, reads until a quality-qualified BPM or 45-second timeout,
+and releases the sensor. The captured source observation timestamp, quality,
+backend, sequence, attempts and retries are persisted. A failed window is
 stored as `hr_miss` instead of being reported as a sample.
+
+No-contact, off-wrist, timeout and stale-sample misses are not retried. After
+two consecutive quiet misses, PPG probes back off to once per hour while the
+ten-minute alarm remains active for step recovery. Fresh positive step
+evidence clears the backoff and arms an immediate bounded HR probe. Transient
+backend failures retain one retry, and workout HR is unchanged.
+
+### Adaptive activity-gated health sampling
+
+The optional `activity` policy uses the dedicated hardware step counter as the
+only continuous idle motion source. Strong, fresh step evidence may request
+one-minute bounded HR captures only after a quality-qualified SensorFW contact
+sample. Motion-gate capability must explicitly be hardware-resident,
+low-power qualified and retained while APSS is suspended. AP-delivered raw
+accelerometer capability fails closed to the ordinary ten-minute policy, and
+no raw accelerometer lease is acquired for idle adaptation.
 
 ```json
 {
@@ -144,7 +161,7 @@ for older/custom JSON, while the Week profile is explicit:
     },
     "step_counter": {
       "mode": "profile",
-      "interval_minutes": 5
+      "interval_minutes": 10
     }
   },
   "features": {
@@ -164,13 +181,15 @@ this channel active when the display blanks. It does not keep the CPU awake.
 A deferred read after a normal screen wake drains the cumulative counter
 without adding a wake just to read it. It commits new step deltas and their
 counter baseline immediately rather than waiting for the background flush.
+SensorFW relays real `StepCounterChanged` events, and the Week policy
+coalesces its recovery read with the ten-minute HR wake. The existing step
+lease remains continuously active with a 30-minute bounded TTL.
 The initial zero-count, zero-timestamp
-cache is not a hardware observation. The absolute counter, observation time
-and local day are persisted in the existing health database. On restart, the
-next counter reading is diffed from that baseline. A backwards counter
-movement is retained as a `steps_reset` event. Step deltas and the absolute
-counter state commit together, so a failed baseline write cannot acknowledge
-the delta.
+cache is not a hardware observation. The cumulative counter, raw hardware
+counter, boot identity, observation time and local day are persisted in the
+existing health database. A reboot or backwards hardware movement is retained
+as a reset while positive post-reset steps are carried into the cumulative
+counter. Step deltas and both counter states commit atomically.
 
 ### SensorFW readiness and unsupported capability
 

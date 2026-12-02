@@ -32,7 +32,7 @@
                 },
                 "step_counter": {
                     "mode": "profile",
-                    "interval_minutes": 5
+                    "interval_minutes": 10
                 }
             },
             "features": {

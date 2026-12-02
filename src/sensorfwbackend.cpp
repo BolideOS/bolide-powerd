@@ -14,13 +14,13 @@
 #include <QTime>
 #include <QDebug>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <QtMath>
 #include <sys/socket.h>
 
-struct SensorFwTimedUnsigned {
-    qulonglong timestamp = 0;
-    quint32 value = 0;
-};
+static_assert(sizeof(SensorFwTimedXyz) == 24,
+              "SensorFW TimedXyzData ABI must remain timestamp+3 floats");
 
 Q_DECLARE_METATYPE(SensorFwStatus)
 Q_DECLARE_METATYPE(SensorFwHeartRate)
@@ -312,6 +312,10 @@ SensorFwBackend::SensorFwBackend(
     , m_hasStepCountFingerprint(false)
     , m_lastStepCountValue(-1)
     , m_stepCountSequence(0)
+    , m_hasAccelerometerFingerprint(false)
+    , m_lastAccelerometerTimestampUs(0)
+    , m_accelerometerSequence(0)
+    , m_accelerometerSessionMarker(0)
     , m_hasGpsFingerprint(false)
     , m_lastGpsLatitude(0.0)
     , m_lastGpsLongitude(0.0)
@@ -563,6 +567,10 @@ void SensorFwBackend::invalidateSensorFwBackend()
     m_heartRateSignalPending = false;
     m_hasStepCountFingerprint = false;
     m_lastStepCountTimestampUs = 0;
+    m_hasAccelerometerFingerprint = false;
+    m_lastAccelerometerTimestampUs = 0;
+    ++m_accelerometerSessionMarker;
+    m_lastAccelerometerReading = SensorReading();
     m_hasGpsFingerprint = false;
     m_gpsSequenceAtStart = m_gpsSequence;
     ++m_gpsSessionMarker;
@@ -655,12 +663,47 @@ bool SensorFwBackend::isAvailable(const QString &sensorName) const
         return false;
     }
 
-    return m_availableSensors.contains(sensorName);
+    if (m_availableSensors.contains(sensorName))
+        return true;
+    return isReady() &&
+        (sensorName == QLatin1String("heart_rate") ||
+         sensorName == QLatin1String("step_count"));
 }
 
 QStringList SensorFwBackend::availableSensors() const
 {
-    return isReady() ? m_availableSensors : QStringList();
+    if (!isReady())
+        return {};
+    QStringList result = m_availableSensors;
+    for (const QString &sensor : {
+             QStringLiteral("heart_rate"),
+             QStringLiteral("step_count")}) {
+        if (!result.contains(sensor))
+            result.append(sensor);
+    }
+    return result;
+}
+
+SensorController::MotionGateCapabilities
+SensorFwBackend::motionGateCapabilities() const
+{
+    MotionGateCapabilities capabilities;
+    capabilities.available =
+        isAvailable(QStringLiteral("accelerometer"));
+    capabilities.source = MotionGateSource::ApRaw;
+    capabilities.fault =
+        QStringLiteral("ap_raw_motion_gate_unqualified");
+    return capabilities;
+}
+
+SensorController::MotionGateReading
+SensorFwBackend::lastMotionGateReading() const
+{
+    MotionGateReading reading;
+    reading.source = MotionGateSource::ApRaw;
+    reading.fault =
+        QStringLiteral("ap_raw_motion_gate_unqualified");
+    return reading;
 }
 
 bool SensorFwBackend::isReady() const
@@ -758,7 +801,8 @@ bool SensorFwBackend::setSensorInterval(const QString &sensorName, int intervalM
     if (baseInterval > 0)
         effectiveInterval = qMin(effectiveInterval, baseInterval);
     const bool standbyOverride = sensorName == QLatin1String("step_count") ||
-                                 sensorName == QLatin1String("heart_rate");
+                                 sensorName == QLatin1String("heart_rate") ||
+                                 sensorName == QLatin1String("accelerometer");
     return startSensor(sensorId, effectiveInterval, standbyOverride);
 }
 
@@ -874,6 +918,14 @@ void SensorFwBackend::markHeartRateSessionStarted()
     m_lastHeartRateReading = SensorReading();
 }
 
+void SensorFwBackend::markAccelerometerSessionStarted()
+{
+    ++m_accelerometerSessionMarker;
+    m_hasAccelerometerFingerprint = false;
+    m_lastAccelerometerTimestampUs = 0;
+    m_lastAccelerometerReading = SensorReading();
+}
+
 void SensorFwBackend::onHeartRateChanged(
     const SensorFwHeartRate &value)
 {
@@ -917,8 +969,73 @@ SensorController::SensorReading SensorFwBackend::lastStepCountReading() const
                                  QDateTime::currentMSecsSinceEpoch());
 }
 
+SensorController::SensorReading
+SensorFwBackend::lastAccelerometerReading() const
+{
+    SensorReading reading = m_lastAccelerometerReading;
+    reading.source = QStringLiteral("sensorfw");
+    reading.backendGeneration = m_backendGeneration;
+    if (!reading.valid)
+        reading.fault = QStringLiteral("accelerometer_not_reported");
+    return reading;
+}
+
+void SensorFwBackend::processAccelerometerSample(
+    quint64 sourceTimestampUs, float x, float y, float z)
+{
+    const qint64 observedAtMs = QDateTime::currentMSecsSinceEpoch();
+    const bool finite =
+        std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
+    if (!m_sensorfwAvailable || sourceTimestampUs == 0 || !finite) {
+        return;
+    }
+    if (m_hasAccelerometerFingerprint &&
+        sourceTimestampUs < m_lastAccelerometerTimestampUs) {
+        return;
+    }
+
+    const bool same =
+        m_hasAccelerometerFingerprint &&
+        sourceTimestampUs == m_lastAccelerometerTimestampUs &&
+        qFuzzyCompare(
+            static_cast<double>(x), m_lastAccelerometerX) &&
+        qFuzzyCompare(
+            static_cast<double>(y), m_lastAccelerometerY) &&
+        qFuzzyCompare(
+            static_cast<double>(z), m_lastAccelerometerZ);
+    SensorReading reading;
+    reading.valid = true;
+    reading.fresh = !same;
+    reading.x = x;
+    reading.y = y;
+    reading.z = z;
+    reading.value = qSqrt(x * x + y * y + z * z);
+    reading.quality = 0;
+    reading.source = QStringLiteral("sensorfw");
+    reading.hardwareTimestampUs = sourceTimestampUs;
+    reading.sourceTimestampMs = observedAtMs;
+    reading.observedAtMs = observedAtMs;
+    reading.timestampOrigin =
+        QStringLiteral("sensorfw_socket_observation");
+    reading.backendGeneration = m_backendGeneration;
+    reading.sessionMarker = m_accelerometerSessionMarker;
+    if (reading.fresh) {
+        m_hasAccelerometerFingerprint = true;
+        m_lastAccelerometerTimestampUs = sourceTimestampUs;
+        m_lastAccelerometerX = x;
+        m_lastAccelerometerY = y;
+        m_lastAccelerometerZ = z;
+        ++m_accelerometerSequence;
+    }
+    reading.sequence = m_accelerometerSequence;
+    m_lastAccelerometerReading = reading;
+    if (reading.fresh)
+        emit accelerometerReadingAvailable(reading);
+}
+
 SensorController::SensorReading SensorFwBackend::stepReadingFromValues(
-    quint64 sourceTimestampUs, quint32 count, qint64 observedAtMs) const
+    quint64 sourceTimestampUs, quint32 count, qint64 observedAtMs,
+    bool signalObservation) const
 {
     SensorReading result;
     result.source = backendName();
@@ -946,9 +1063,27 @@ SensorController::SensorReading SensorFwBackend::stepReadingFromValues(
     result.value = count;
     result.quality = 0;
     result.sourceTimestampMs = observedAtMs;
-    result.timestampOrigin = QStringLiteral("sensorfw_observation");
+    result.timestampOrigin = signalObservation
+        ? QStringLiteral("sensorfw_signal_observation")
+        : QStringLiteral("sensorfw_property_observation");
     result.sequence = m_stepCountSequence;
     return result;
+}
+
+void SensorFwBackend::onStepCounterChanged(
+    const SensorFwTimedUnsigned &value)
+{
+    const QString sensorId =
+        sensorIdFor(QStringLiteral("step_count"));
+    const auto it = m_activeSensors.constFind(sensorId);
+    if (it == m_activeSensors.constEnd() || !it->running ||
+        !it->signalsConnected) {
+        return;
+    }
+    const SensorReading reading = stepReadingFromValues(
+        value.timestamp, value.value,
+        QDateTime::currentMSecsSinceEpoch(), true);
+    emit stepCountReadingAvailable(reading);
 }
 
 SensorController::SensorReading SensorFwBackend::lastGpsReading() const
@@ -1473,28 +1608,84 @@ void SensorFwBackend::disconnectSensorDataSocket(
     session->dataSignalsConnected = false;
 }
 
+QList<SensorFwTimedXyz> SensorFwBackend::parseAccelerometerData(
+    QByteArray *remainder, const char *data, int length) const
+{
+    QList<SensorFwTimedXyz> samples;
+    if (!remainder || !data || length <= 0)
+        return samples;
+    remainder->append(data, length);
+    const int headerSize = static_cast<int>(sizeof(quint32));
+    const int recordSize = static_cast<int>(sizeof(SensorFwTimedXyz));
+    while (remainder->size() >= headerSize) {
+        quint32 count = 0;
+        std::memcpy(&count, remainder->constData(), sizeof count);
+        if (count == 0) {
+            remainder->remove(0, headerSize);
+            continue;
+        }
+        if (count > 256 ||
+            count > static_cast<quint32>(
+                (SENSOR_DATA_DRAIN_BYTES * 2) / recordSize)) {
+            remainder->clear();
+            return samples;
+        }
+        const int frameSize =
+            headerSize + static_cast<int>(count) * recordSize;
+        if (remainder->size() < frameSize)
+            break;
+        for (quint32 index = 0; index < count; ++index) {
+            SensorFwTimedXyz sample;
+            std::memcpy(
+                &sample,
+                remainder->constData() +
+                    headerSize + index * recordSize,
+                static_cast<size_t>(recordSize));
+            samples.append(sample);
+        }
+        remainder->remove(0, frameSize);
+    }
+    return samples;
+}
+
 void SensorFwBackend::drainSensorDataSocket(
     const QString &sensorId, int sessionId)
 {
-    const auto it = m_activeSensors.constFind(sensorId);
-    if (it == m_activeSensors.constEnd() ||
+    auto it = m_activeSensors.find(sensorId);
+    if (it == m_activeSensors.end() ||
         it->sessionId != sessionId || !it->dataSocket) {
         return;
     }
     char buffer[SENSOR_DATA_DRAIN_BYTES];
     QLocalSocket *socket = it->dataSocket;
+    const bool accelerometer =
+        sensorId == sensorIdFor(QStringLiteral("accelerometer"));
+    QList<SensorFwTimedXyz> accelerometerSamples;
     for (int chunk = 0;
          chunk < SENSOR_DATA_DRAIN_CHUNKS &&
              socket->bytesAvailable() > 0;
          ++chunk) {
-        if (socket->read(
-                buffer,
-                qMin<qint64>(
-                    static_cast<qint64>(sizeof buffer),
-                    socket->bytesAvailable())) <= 0) {
+        const qint64 bytes = socket->read(
+            buffer,
+            qMin<qint64>(
+                static_cast<qint64>(sizeof buffer),
+                socket->bytesAvailable()));
+        if (bytes <= 0) {
             break;
         }
+        if (!accelerometer)
+            continue;
+        it = m_activeSensors.find(sensorId);
+        if (it == m_activeSensors.end() ||
+            it->sessionId != sessionId || !it->dataSocket) {
+            return;
+        }
+        accelerometerSamples.append(parseAccelerometerData(
+            &it->dataRemainder, buffer, static_cast<int>(bytes)));
     }
+    for (const SensorFwTimedXyz &sample : accelerometerSamples)
+        processAccelerometerSample(
+            sample.timestamp, sample.x, sample.y, sample.z);
 }
 
 bool SensorFwBackend::releaseSensorSession(
@@ -1614,22 +1805,27 @@ bool SensorFwBackend::connectSensorSignals(
     }
     if (session->signalsConnected)
         return true;
-    if (sensorId != sensorIdFor(QStringLiteral("heart_rate"))) {
+    QString signal;
+    const char *slot = nullptr;
+    if (sensorId == sensorIdFor(QStringLiteral("heart_rate"))) {
+        signal = QStringLiteral("HeartRateChanged");
+        slot = SLOT(onHeartRateChanged(SensorFwHeartRate));
+    } else if (sensorId == sensorIdFor(QStringLiteral("step_count"))) {
+        signal = QStringLiteral("StepCounterChanged");
+        slot = SLOT(onStepCounterChanged(SensorFwTimedUnsigned));
+    } else {
         session->signalsConnected = true;
         return true;
     }
 
     const bool connected = session->interface->connection().connect(
-        session->interface->service(),
-        session->interface->path(),
-        session->interface->interface(),
-        QStringLiteral("HeartRateChanged"),
-        this,
-        SLOT(onHeartRateChanged(SensorFwHeartRate)));
+        session->interface->service(), session->interface->path(),
+        session->interface->interface(), signal, this, slot);
     if (!connected) {
         emit sensorError(
-            QStringLiteral("heart_rate"),
-            QStringLiteral("HeartRateChanged subscription failed"));
+            sensorId == sensorIdFor(QStringLiteral("step_count"))
+                ? QStringLiteral("step_count") : QStringLiteral("heart_rate"),
+            signal + QStringLiteral(" subscription failed"));
         return false;
     }
     session->signalsConnected = true;
@@ -1639,17 +1835,20 @@ bool SensorFwBackend::connectSensorSignals(
 void SensorFwBackend::disconnectSensorSignals(
     const SensorSession &session)
 {
-    if (!session.signalsConnected || !session.interface ||
-        session.sensorId != sensorIdFor(QStringLiteral("heart_rate"))) {
+    if (!session.signalsConnected || !session.interface) {
         return;
     }
-    session.interface->connection().disconnect(
-        session.interface->service(),
-        session.interface->path(),
-        session.interface->interface(),
-        QStringLiteral("HeartRateChanged"),
-        this,
-        SLOT(onHeartRateChanged(SensorFwHeartRate)));
+    if (session.sensorId == sensorIdFor(QStringLiteral("heart_rate"))) {
+        session.interface->connection().disconnect(
+            session.interface->service(), session.interface->path(),
+            session.interface->interface(), QStringLiteral("HeartRateChanged"),
+            this, SLOT(onHeartRateChanged(SensorFwHeartRate)));
+    } else if (session.sensorId == sensorIdFor(QStringLiteral("step_count"))) {
+        session.interface->connection().disconnect(
+            session.interface->service(), session.interface->path(),
+            session.interface->interface(), QStringLiteral("StepCounterChanged"),
+            this, SLOT(onStepCounterChanged(SensorFwTimedUnsigned)));
+    }
 }
 
 bool SensorFwBackend::startSensor(const QString &sensorId, int intervalMs,
@@ -1692,6 +1891,8 @@ bool SensorFwBackend::startSensor(const QString &sensorId, int intervalMs,
             markHeartRateSessionStarted();
         else if (sensorId == sensorIdFor(QStringLiteral("barometer")))
             markBarometerSessionStarted();
+        else if (sensorId == sensorIdFor(QStringLiteral("accelerometer")))
+            markAccelerometerSessionStarted();
         QDBusMessage startReply = callSensor(
             session, QStringLiteral("start"), QVariantList{sessionId});
         if (startReply.type() == QDBusMessage::ErrorMessage) {
