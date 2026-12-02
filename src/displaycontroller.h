@@ -1,0 +1,274 @@
+#ifndef DISPLAYCONTROLLER_H
+#define DISPLAYCONTROLLER_H
+
+#include <QHash>
+#include <QJsonObject>
+#include <QList>
+#include <QObject>
+#include <QSet>
+#include <QTimer>
+
+#include "profilemodel.h"
+
+class BatteryMonitor;
+class DisplayBackend;
+class SubsystemController;
+
+class DisplayController : public QObject
+{
+    Q_OBJECT
+
+public:
+    explicit DisplayController(
+        DisplayBackend *backend, SubsystemController *subsystems,
+        BatteryMonitor *battery = nullptr, QObject *parent = nullptr);
+
+    void start();
+    void refresh();
+
+    quint64 applyProfilePolicy(
+        const SystemConfig &config, const QString &profileId);
+    quint64 setPolicy(const QJsonObject &policy);
+    quint64 requestDisplayState(bool on);
+    quint64 acquireInputLease(
+        const QString &owner, const QString &purpose, int ttlMs);
+    quint64 renewInputLease(
+        const QString &owner, const QString &leaseId, int ttlMs);
+    quint64 releaseInputLease(
+        const QString &owner, const QString &leaseId);
+
+    bool available() const;
+    bool displayOn() const;
+    QString displayState() const;
+    QJsonObject state() const;
+    QString stateJson() const;
+    QJsonObject diagnostics() const;
+
+signals:
+    void operationFinished(quint64 operationId,
+                           const QJsonObject &result);
+    void stateChanged(const QJsonObject &state);
+    void displayStateChanged(const QString &state);
+    void displayKnownChanged(bool known);
+
+private slots:
+    void onBackendAvailabilityChanged(bool available);
+    void onBackendOperationFinished(
+        quint64 requestId, bool success, const QVariant &value,
+        const QString &error);
+    void onBackendDisplayStateChanged(const QString &state);
+    void onBackendConfigChanged(const QString &key, const QVariant &value);
+    void onSubsystemStateChanged(
+        const QString &subsystem, const QString &state,
+        const QString &reason);
+    void onSubsystemTransitionChanged(
+        bool transitioning, const QString &reason);
+    void onSubsystemRequirementsApplied(const QString &owner);
+    void onOperationTimeout();
+    void onOperationDeadline(quint64 operationId);
+    void onLeaseExpiryTimer();
+    void onRetryTimer();
+    void onInitialQueryRetry();
+
+private:
+    enum class OperationType {
+        Policy,
+        Display,
+        AcquireLease,
+        RenewLease,
+        ReleaseLease,
+        ExpireLease,
+        Reconcile
+    };
+
+    enum class BackendCallKind {
+        InitialDisplay,
+        InitialConfig,
+        ConfigSet,
+        ConfigReadback,
+        DisplaySet,
+        DisplayReadback,
+        DisplayProbe
+    };
+
+    struct BackendCall {
+        quint64 requestId = 0;
+        BackendCallKind kind = BackendCallKind::InitialDisplay;
+        quint64 serviceGeneration = 0;
+        quint64 snapshotGeneration = 0;
+        quint64 operationId = 0;
+        QString key;
+        QVariant expected;
+        int readbackAttempt = 0;
+    };
+
+    struct Policy {
+        bool aodEnabled = false;
+        bool tiltEnabled = false;
+        bool tapEnabled = false;
+        QString blankPolicy = QStringLiteral("profile");
+    };
+
+    struct PolicyPatch {
+        bool hasAod = false;
+        bool aodEnabled = false;
+        bool hasTilt = false;
+        bool tiltEnabled = false;
+        bool hasTap = false;
+        bool tapEnabled = false;
+        bool hasBlank = false;
+        QString blankPolicy = QStringLiteral("profile");
+    };
+
+    struct Operation {
+        quint64 id = 0;
+        OperationType type = OperationType::Reconcile;
+        PolicyPatch policy;
+        bool displayOn = false;
+        QString owner;
+        QString purpose;
+        QString leaseId;
+        int ttlMs = 0;
+        bool internal = false;
+        qint64 startedAtMs = 0;
+        QString pendingDisplayTarget;
+    };
+
+    struct Lease {
+        QString id;
+        QString owner;
+        QString purpose;
+        int ttlMs = 0;
+        qint64 expiresAtMs = 0;
+        qint64 createdAtMs = 0;
+    };
+
+    struct TouchDiagnostics {
+        QString state = QStringLiteral("unknown");
+        QString reason = QStringLiteral("not-requested");
+        QString hardwareState = QStringLiteral("unknown");
+        QString hardwareReason = QStringLiteral("not-requested");
+        QString sleepStatus = QStringLiteral("unknown");
+        QString gesture = QStringLiteral("unknown");
+        qint64 verifiedAtMs = 0;
+    };
+
+    quint64 enqueueOperation(const Operation &operation);
+    static int operationTimeoutMs(const Operation &operation);
+    quint64 rejectOperation(
+        OperationType type, const QString &owner,
+        const QString &purpose, const QString &error,
+        bool retryable = false);
+    QJsonObject resultBase(
+        const QString &outcome, const QString &error = QString()) const;
+    void beginNextOperation();
+    void continueWork();
+    void continueOperation(const Operation &operation);
+    void completeCurrentOperation(
+        const QJsonObject &extra = QJsonObject());
+    void failCurrentOperation(
+        const QString &error, bool retryable, bool rejected = false);
+    void scheduleRecovery(const QString &reason);
+    void reconcileBackground();
+    void refreshInitialSnapshot();
+    void issueInitialDisplayQuery();
+    void issueInitialConfigQuery(const QString &key);
+    void completeInitialQuery(const BackendCall &call);
+    void finishConfigRead(
+        const BackendCall &call, const QVariant &value);
+    bool applyConfigValue(
+        const QString &key, const QVariant &value,
+        QString *error);
+    bool applyDisplayState(const QString &state, QString *error);
+    void issueConfigWrite(
+        quint64 operationId, const QString &key,
+        const QVariant &value);
+    void issueConfigReadback(
+        const BackendCall &setCall, const QVariant &value);
+    void issueDisplayRequest(
+        quint64 operationId, const QString &state);
+    void issueDisplayReadback(quint64 operationId, const QString &target,
+                              int attempt = 0);
+    void scheduleDisplayReadback(const BackendCall &call);
+    void issueDisplayProbe();
+    bool backendCallInFlight() const;
+    bool supportsInputPolicy() const;
+    bool policySupported(const PolicyPatch &patch) const;
+    QString backendError(const QString &suffix) const;
+    void invalidateDisplayObservation();
+    bool snapshotReady() const;
+    bool policyPatchValid(const QJsonObject &policy,
+                          PolicyPatch *patch, QString *error) const;
+    void applyRequestedPatch(const PolicyPatch &patch);
+    bool policySatisfied(const Operation &operation) const;
+    bool desiredStateApplied() const;
+    QString effectiveBlankPolicy(const Operation &operation) const;
+    bool touchRequired(const Operation &operation) const;
+    bool touchStateApplied(bool active) const;
+    bool ensureTouchState(bool active, const Operation &operation);
+    bool ensureDisplayState(bool on, const Operation &operation);
+    QString targetDisplayState(bool on) const;
+    bool displayStateMatches(bool on) const;
+    bool displayTargetMatches(const QString &target) const;
+    bool currentTouchFaultRetryable(QString *reason) const;
+    void updateTouchDiagnostics();
+    QString leaseId() const;
+    bool validTtl(int ttlMs) const;
+    bool anyLeaseExcept(const QString &leaseId) const;
+    void insertLease(
+        const QString &id, const QString &owner,
+        const QString &purpose, int ttlMs);
+    bool removeLease(const QString &id);
+    void refreshLeaseExpiryTimer();
+    void queueExpiredLeases();
+    QJsonArray leaseDiagnostics() const;
+    QJsonObject policyDiagnostics(
+        const Policy &policy) const;
+    QJsonObject touchDiagnosticsJson() const;
+    QString status() const;
+    void publishState(bool force = false);
+    void markStateUnknown(const QString &reason);
+    void markStateFault(const QString &reason, bool retryable);
+    void clearFaultIfApplied();
+
+    DisplayBackend *m_backend;
+    SubsystemController *m_subsystems;
+    BatteryMonitor *m_battery;
+    Policy m_appliedPolicy;
+    Policy m_requestedPolicy;
+    bool m_policyAodKnown;
+    bool m_policyTiltKnown;
+    bool m_policyTapKnown;
+    bool m_policyBlankKnown;
+    QString m_rawDisplayState;
+    QString m_appliedDisplayState;
+    bool m_displayKnown;
+    bool m_backendAvailable;
+    bool m_started;
+    quint64 m_serviceGeneration;
+    quint64 m_snapshotGeneration;
+    int m_initialQueriesPending;
+    bool m_initialQueryFailed;
+    int m_refreshAttempts;
+    quint64 m_nextOperationId;
+    quint64 m_currentOperationId;
+    QHash<quint64, BackendCall> m_backendCalls;
+    QHash<quint64, Operation> m_operations;
+    QList<quint64> m_operationQueue;
+    QHash<QString, Lease> m_leases;
+    TouchDiagnostics m_touchDiagnostics;
+    QString m_fault;
+    QString m_unknownReason;
+    bool m_faultRetryable;
+    bool m_requestedPolicyKnown;
+    QString m_lastPublishedJson;
+    qint64 m_generation;
+    QTimer m_operationTimer;
+    QTimer m_leaseExpiryTimer;
+    QTimer m_retryTimer;
+    QTimer m_initialQueryRetryTimer;
+    bool m_recoveryQueued;
+    friend class TestDisplayController;
+};
+
+#endif // DISPLAYCONTROLLER_H

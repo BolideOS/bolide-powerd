@@ -38,8 +38,10 @@ void AutomationEngine::start()
     // Battery rules are event-driven via onBatteryLevelChanged.
     // m_timeCheckTimer->start();
     
-    // Perform initial evaluation (battery rules only)
-    evaluateRules();
+    // Time rules remain event-driven. Startup must not switch profiles merely
+    // because the daemon restarted inside a configured sleep window.
+    if (!m_batteryMonitor->charging())
+        evaluateBatteryRules(m_lastBatteryLevel);
 }
 
 void AutomationEngine::stop()
@@ -132,13 +134,20 @@ bool AutomationEngine::stopWorkout()
     }
     
     m_preWorkoutProfileId.clear();
-    
-    // Re-evaluate rules now that workout is over
-    evaluateRules();
-    
+
     emit workoutStopped();
     
     return true;
+}
+
+void AutomationEngine::setExternalWorkoutState(
+    bool active, const QString &workoutType)
+{
+    m_workoutActive = active;
+    m_workoutType = active ? workoutType : QString();
+    m_currentSource = active ? SourceWorkout : SourceManual;
+    if (active)
+        m_preWorkoutProfileId.clear();
 }
 
 bool AutomationEngine::isSleepTime() const

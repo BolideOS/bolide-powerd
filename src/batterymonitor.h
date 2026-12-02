@@ -8,11 +8,14 @@
 #include <QJsonObject>
 #include <QJsonArray>
 
+class PowerSupplyObserver;
+
 class BatteryMonitor : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(int level READ level NOTIFY levelChanged)
     Q_PROPERTY(bool charging READ charging NOTIFY chargingChanged)
+    Q_PROPERTY(bool chargerConnected READ chargerConnected NOTIFY chargerConnectedChanged)
     Q_PROPERTY(int healthPercent READ healthPercent NOTIFY healthChanged)
     Q_PROPERTY(int learnedCapacityMah READ learnedCapacityMah NOTIFY healthChanged)
     Q_PROPERTY(int designCapacityMah READ designCapacityMah NOTIFY healthChanged)
@@ -23,15 +26,22 @@ class BatteryMonitor : public QObject
     friend class TestBatteryMonitor;
     friend class TestDBusInterface;
     friend class TestAutomationEngine;
+    friend class TestDisplayController;
 
 public:
     explicit BatteryMonitor(const QString &configDir, QObject *parent = nullptr);
+    explicit BatteryMonitor(
+        const QString &configDir, const QString &powerSupplyRoot,
+        QObject *parent = nullptr);
 
     void start();
     void stop();
+    void startChargerObserver();
+    QJsonObject chargerObservationDiagnostics() const;
 
     int level() const;
     bool charging() const;
+    bool chargerConnected() const;
     int healthPercent() const;
     int learnedCapacityMah() const;
     int designCapacityMah() const;
@@ -39,8 +49,14 @@ public:
     int voltageNowMv() const;
     int currentNowMa() const;
     int temperatureDeci() const;
+    QString hardwareRevision() const;
+    QString capacitySource() const;
     QString healthConfidence() const;
     QJsonObject healthInfo() const;
+
+    static QString normalizeHardwareRevision(const QByteArray &deviceTreeValue);
+    static QString normalizeHardwareRevisionName(const QString &revision);
+    static int designCapacityForBelugaRevision(const QString &hardwareRevision);
 
     // Charge limit (battery protection)
     bool chargeLimitEnabled() const;
@@ -52,15 +68,21 @@ public:
         qint64 timestamp;
         int level;
         bool charging;
+        bool chargerConnected;
         QString activeProfile;
         bool screenOn;
         bool workoutActive;
 
         BatteryEntry()
-            : timestamp(0), level(0), charging(false), screenOn(false), workoutActive(false) {}
+            : timestamp(0), level(0), charging(false),
+              chargerConnected(false), screenOn(false),
+              workoutActive(false) {}
 
-        BatteryEntry(qint64 ts, int lvl, bool chrg, const QString &profile, bool screen, bool workout)
-            : timestamp(ts), level(lvl), charging(chrg), activeProfile(profile),
+        BatteryEntry(qint64 ts, int lvl, bool chrg,
+                     const QString &profile, bool screen, bool workout,
+                     bool connected = false)
+            : timestamp(ts), level(lvl), charging(chrg),
+              chargerConnected(connected), activeProfile(profile),
               screenOn(screen), workoutActive(workout) {}
     };
 
@@ -73,6 +95,7 @@ public:
 signals:
     void levelChanged(int level);
     void chargingChanged(bool charging);
+    void chargerConnectedChanged(bool connected);
     void significantChange(int level, bool charging);
     void healthChanged();
     void chargeLimitChanged(bool enabled, int percent);
@@ -90,7 +113,10 @@ private slots:
 private:
     void readBatteryLevel();
     void readBatteryHealth();
+    bool needsHeartbeat() const;
+    void updateHeartbeatSchedule();
     void recordEntry();
+    bool persistCurrentEntry(qint64 observedAtMs = 0, bool force = false);
     void loadHistory();
     void saveHistory();
     void loadHealthData();
@@ -100,6 +126,8 @@ private:
     int readSysfsInt(const QString &filename) const;
     int readSysfsIntFrom(const QString &basePath, const QString &filename) const;
     void discoverPowerSupplySources();
+    bool readChargerConnected() const;
+    void discoverHardwareRevision();
     int readBestSource(const QString &filename, bool allowNegative = false) const;
     int knownDesignCapacityUah() const;
 
@@ -110,12 +138,19 @@ private:
     bool m_chargeFullAvailable;
 
     QString m_configDir;
+    QString m_powerSupplyRoot;
     QString m_powerSupplyPath;          // Primary node for level/status (type=Battery)
+    QStringList m_chargerPaths;         // USB/Mains/Wireless supply nodes
+    PowerSupplyObserver *m_chargerObserver = nullptr;
     QStringList m_healthSourcePaths;    // Ranked list of nodes to try for health data
     QString m_hostname;                 // Device codename for known-capacity fallback
+    QString m_hardwareRevision;         // Oppo DT property, e.g. "3" or "A"
+    QString m_capacitySource;           // fuel_gauge_design / beluga_hardware_revision / unavailable
     int m_level;
     bool m_charging;
+    bool m_chargerConnected;
     int m_lastRecordedLevel;
+    qint64 m_lastInteractionRecordMs;
     QString m_activeProfile;
     bool m_workoutActive;
     int m_historyDays;
@@ -123,6 +158,7 @@ private:
     QVector<BatteryEntry> m_history;
     QTimer *m_pollTimer;
     QTimer *m_heartbeatTimer;
+    bool m_running = false;
 
     // Battery health tracking
     int m_designCapacityUah;     // charge_full_design in µAh (0 = unavailable)
@@ -138,6 +174,7 @@ private:
     QVector<qint64> m_healthTimestamps; // timestamps of health samples
     QVector<int> m_healthSamples;       // charge_full values (µAh) at those times
     static const int MAX_HEALTH_SAMPLES = 200; // ~400 days of 2/day samples
+    static const int INTERACTION_RECORD_DEBOUNCE_MS = 5000;
 
     // Software coulomb counting fallback (active when charge_full unavailable)
     double m_coulombAccUah;      // accumulated discharge in µAh (positive = discharged)

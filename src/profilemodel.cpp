@@ -329,6 +329,100 @@ bool AutomationConfig::operator==(const AutomationConfig &o) const
         && workout_profiles  == o.workout_profiles;
 }
 
+// ─── Profile sampling and feature contracts ────────────────────────────────
+
+QJsonObject ProfileMetricSampling::toJson() const
+{
+    QJsonObject object;
+    object[QStringLiteral("mode")] =
+        profileSamplingModeToString(mode);
+    if (interval_minutes > 0)
+        object[QStringLiteral("interval_minutes")] =
+            interval_minutes;
+    if (interval_ms > 0)
+        object[QStringLiteral("interval_ms")] = interval_ms;
+    return object;
+}
+
+ProfileMetricSampling ProfileMetricSampling::fromJson(
+    const QJsonObject &obj)
+{
+    ProfileMetricSampling sampling;
+    QString mode =
+        obj.value(QStringLiteral("mode")).toString();
+    if (mode.isEmpty()) {
+        mode = obj.value(
+            QStringLiteral("sampling_mode")).toString();
+    }
+    sampling.mode = profileSamplingModeFromString(
+        mode.isEmpty() ? QStringLiteral("profile") : mode);
+    const int intervalMinutes =
+        obj.value(QStringLiteral("interval_minutes")).toInt(0);
+    const int intervalMs =
+        obj.value(QStringLiteral("interval_ms")).toInt(0);
+    sampling.interval_minutes =
+        intervalMinutes > 0 ? intervalMinutes : 0;
+    sampling.interval_ms = intervalMs > 0 ? intervalMs : 0;
+    return sampling;
+}
+
+bool ProfileMetricSampling::operator==(
+    const ProfileMetricSampling &o) const
+{
+    return mode == o.mode
+        && interval_minutes == o.interval_minutes
+        && interval_ms == o.interval_ms;
+}
+
+QJsonObject ProfileSamplingConfig::toJson() const
+{
+    QJsonObject object;
+    object[QStringLiteral("heart_rate")] = heart_rate.toJson();
+    object[QStringLiteral("step_counter")] = step_counter.toJson();
+    return object;
+}
+
+ProfileSamplingConfig ProfileSamplingConfig::fromJson(
+    const QJsonObject &obj)
+{
+    ProfileSamplingConfig sampling;
+    sampling.heart_rate = ProfileMetricSampling::fromJson(
+        obj.value(QStringLiteral("heart_rate")).toObject());
+    sampling.step_counter = ProfileMetricSampling::fromJson(
+        obj.value(QStringLiteral("step_counter")).toObject());
+    return sampling;
+}
+
+bool ProfileSamplingConfig::operator==(
+    const ProfileSamplingConfig &o) const
+{
+    return heart_rate == o.heart_rate
+        && step_counter == o.step_counter;
+}
+
+QJsonObject ProfileFeaturesConfig::toJson() const
+{
+    QJsonObject object;
+    object[QStringLiteral("dedicated_step_counter")] =
+        dedicated_step_counter;
+    return object;
+}
+
+ProfileFeaturesConfig ProfileFeaturesConfig::fromJson(
+    const QJsonObject &obj)
+{
+    ProfileFeaturesConfig features;
+    features.dedicated_step_counter =
+        obj.value(QStringLiteral("dedicated_step_counter")).toBool(false);
+    return features;
+}
+
+bool ProfileFeaturesConfig::operator==(
+    const ProfileFeaturesConfig &o) const
+{
+    return dedicated_step_counter == o.dedicated_step_counter;
+}
+
 // ─── PowerProfile ───────────────────────────────────────────────────────────
 
 QJsonObject PowerProfile::toJson() const
@@ -341,6 +435,8 @@ QJsonObject PowerProfile::toJson() const
     if (builtin)
         o[QStringLiteral("builtin")] = true;
     o[QStringLiteral("sensors")]    = sensors.toJson();
+    o[QStringLiteral("sampling")]  = sampling.toJson();
+    o[QStringLiteral("features")]  = features.toJson();
     o[QStringLiteral("radios")]     = radios.toJson();
     o[QStringLiteral("system")]     = system.toJson();
     o[QStringLiteral("cpu")]        = cpu.toJson();
@@ -358,6 +454,10 @@ PowerProfile PowerProfile::fromJson(const QJsonObject &obj)
     p.color      = obj.value(QStringLiteral("color")).toString();
     p.builtin    = obj.value(QStringLiteral("builtin")).toBool(false);
     p.sensors    = SensorConfig::fromJson(obj.value(QStringLiteral("sensors")).toObject());
+    p.sampling   = ProfileSamplingConfig::fromJson(
+        obj.value(QStringLiteral("sampling")).toObject());
+    p.features   = ProfileFeaturesConfig::fromJson(
+        obj.value(QStringLiteral("features")).toObject());
     p.radios     = RadioConfig::fromJson(obj.value(QStringLiteral("radios")).toObject());
     p.system     = SystemConfig::fromJson(obj.value(QStringLiteral("system")).toObject());
     p.cpu        = CpuConfig::fromJson(obj.value(QStringLiteral("cpu")).toObject());
@@ -379,6 +479,8 @@ bool PowerProfile::operator==(const PowerProfile &o) const
         && color      == o.color
         && builtin    == o.builtin
         && sensors    == o.sensors
+        && sampling   == o.sampling
+        && features   == o.features
         && radios     == o.radios
         && system     == o.system
         && cpu        == o.cpu

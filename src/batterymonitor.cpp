@@ -1,4 +1,5 @@
 #include "batterymonitor.h"
+#include "powersupplyobserver.h"
 #include "common.h"
 #include <QFile>
 #include <QSaveFile>
@@ -11,14 +12,26 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QtEndian>
+#include <QProcess>
 #include <cmath>
 
 BatteryMonitor::BatteryMonitor(const QString &configDir, QObject *parent)
+    : BatteryMonitor(
+          configDir, QStringLiteral("/sys/class/power_supply"), parent)
+{
+}
+
+BatteryMonitor::BatteryMonitor(
+    const QString &configDir, const QString &powerSupplyRoot,
+    QObject *parent)
     : QObject(parent)
     , m_configDir(configDir)
+    , m_powerSupplyRoot(powerSupplyRoot)
     , m_level(100)
     , m_charging(false)
+    , m_chargerConnected(false)
     , m_lastRecordedLevel(100)
+    , m_lastInteractionRecordMs(0)
     , m_workoutActive(false)
     , m_historyDays(DEFAULT_BATTERY_HISTORY_DAYS)
     , m_pollTimer(new QTimer(this))
@@ -77,18 +90,37 @@ BatteryMonitor::BatteryMonitor(const QString &configDir, QObject *parent)
 
 void BatteryMonitor::start()
 {
+    if (m_running)
+        return;
+    m_running = true;
     readBatteryLevel();
     readBatteryHealth();
     m_lastRecordedLevel = m_level;
-    recordEntry();
+    persistCurrentEntry();
 
     // Use adaptive poll interval: slower during idle, faster during workouts
     m_pollTimer->start(m_workoutActive ? BATTERY_POLL_ACTIVE_MS : BATTERY_POLL_IDLE_MS);
-    m_heartbeatTimer->start(BATTERY_HEARTBEAT_MINUTES * 60 * 1000);
+    updateHeartbeatSchedule();
+}
+
+void BatteryMonitor::startChargerObserver()
+{
+    if (m_chargerObserver)
+        return;
+    m_chargerObserver = new PowerSupplyObserver(this);
+    m_chargerObserver->start(m_chargerPaths);
+}
+
+QJsonObject BatteryMonitor::chargerObservationDiagnostics() const
+{
+    return m_chargerObserver ? m_chargerObserver->diagnostics() : QJsonObject();
 }
 
 void BatteryMonitor::stop()
 {
+    m_running = false;
+    delete m_chargerObserver;
+    m_chargerObserver = nullptr;
     m_pollTimer->stop();
     m_heartbeatTimer->stop();
     m_usbUnplugTimer->stop();
@@ -117,6 +149,11 @@ int BatteryMonitor::level() const
 bool BatteryMonitor::charging() const
 {
     return m_charging;
+}
+
+bool BatteryMonitor::chargerConnected() const
+{
+    return m_chargerConnected;
 }
 
 int BatteryMonitor::healthPercent() const
@@ -169,8 +206,22 @@ int BatteryMonitor::temperatureDeci() const
     return m_temperatureDeci;
 }
 
+QString BatteryMonitor::hardwareRevision() const
+{
+    return m_hardwareRevision;
+}
+
+QString BatteryMonitor::capacitySource() const
+{
+    return m_capacitySource;
+}
+
 QString BatteryMonitor::healthConfidence() const
 {
+    if (m_designCapacityUah <= 0)
+        return m_learnedCapacityUah > 0
+            ? QStringLiteral("low") : QStringLiteral("unavailable");
+
     if (m_emaSampleCount >= 20)
         return QStringLiteral("high");
     if (m_emaSampleCount >= 5)
@@ -192,6 +243,11 @@ QJsonObject BatteryMonitor::healthInfo() const
     obj[QLatin1String("temperature_deci")] = m_temperatureDeci;
     obj[QLatin1String("confidence")] = healthConfidence();
     obj[QLatin1String("sample_count")] = m_emaSampleCount;
+    obj[QLatin1String("hardware_revision")] = m_hardwareRevision;
+    obj[QLatin1String("capacity_source")] =
+        m_capacitySource.isEmpty() ? QStringLiteral("unavailable") : m_capacitySource;
+    obj[QLatin1String("charge_full_available")] = m_chargeFullAvailable;
+    obj[QLatin1String("charger_connected")] = m_chargerConnected;
 
     // Include raw history for trend analysis on the UI side
     QJsonArray samplesArr;
@@ -342,12 +398,14 @@ void BatteryMonitor::setWorkoutActive(bool active)
     if (m_pollTimer->isActive()) {
         m_pollTimer->setInterval(active ? BATTERY_POLL_ACTIVE_MS : BATTERY_POLL_IDLE_MS);
     }
+    updateHeartbeatSchedule();
 }
 
 void BatteryMonitor::pollBattery()
 {
     int prevLevel = m_level;
     bool prevCharging = m_charging;
+    const bool prevConnected = m_chargerConnected;
 
     readBatteryLevel();
 
@@ -368,10 +426,13 @@ void BatteryMonitor::pollBattery()
 
     if (m_charging != prevCharging) {
         emit chargingChanged(m_charging);
+    }
 
+    if (m_chargerConnected != prevConnected) {
+        emit chargerConnectedChanged(m_chargerConnected);
         // USB wakeup control: when cable is unplugged, start timer to disable
         // the USB controller wakelock. When plugged back in, cancel and re-enable.
-        if (!m_charging) {
+        if (!m_chargerConnected) {
             // Unplugged — start countdown to disable USB wakeup
             if (!m_usbUnplugTimer->isActive()) {
                 qDebug() << "BatteryMonitor: USB unplugged, will disable wakeup in 15s";
@@ -386,29 +447,43 @@ void BatteryMonitor::pollBattery()
         }
     }
 
-    if (qAbs(m_level - m_lastRecordedLevel) >= BATTERY_CHANGE_THRESHOLD) {
-        recordEntry();
+    const bool connectionBoundary =
+        m_charging != prevCharging ||
+        m_chargerConnected != prevConnected;
+    if (connectionBoundary ||
+        qAbs(m_level - m_lastRecordedLevel) >= BATTERY_CHANGE_THRESHOLD) {
+        persistCurrentEntry();
         m_lastRecordedLevel = m_level;
     }
 
-    if (m_level != prevLevel || m_charging != prevCharging) {
+    if (m_level != prevLevel || m_charging != prevCharging ||
+        m_chargerConnected != prevConnected) {
         emit significantChange(m_level, m_charging);
     }
 
     // Enforce charge limit after level/charging updates
     enforceChargeLimit();
+    updateHeartbeatSchedule();
+}
+
+bool BatteryMonitor::needsHeartbeat() const
+{
+    return m_screenOn || m_chargerConnected || m_workoutActive;
+}
+
+void BatteryMonitor::updateHeartbeatSchedule()
+{
+    if (!m_running || !needsHeartbeat()) {
+        m_heartbeatTimer->stop();
+    } else if (!m_heartbeatTimer->isActive()) {
+        m_heartbeatTimer->start(BATTERY_HEARTBEAT_MINUTES * 60 * 1000);
+    }
 }
 
 void BatteryMonitor::heartbeat()
 {
-    // Skip the heartbeat entirely if screen is off, not charging, and not
-    // in a workout. The next screen-on or charge-plug event will trigger
-    // a full poll + record anyway, so we lose at most one 2-hour data
-    // point — acceptable to let the CPU stay in deep sleep.
-    if (!m_screenOn && !m_charging && !m_workoutActive) {
-        qDebug() << "BatteryMonitor: Heartbeat skipped (screen off, idle)";
+    if (!needsHeartbeat())
         return;
-    }
 
     readBatteryHealth();
     recordEntry();
@@ -427,31 +502,58 @@ void BatteryMonitor::onDisplayStateChanged(const QString &state)
     if (m_screenOn && !wasOn) {
         // Screen just turned on — do an immediate poll so UI has fresh data,
         // then resume the timer
+        const int historySizeBeforePoll = m_history.size();
         pollBattery();
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (m_lastInteractionRecordMs == 0 ||
+            nowMs - m_lastInteractionRecordMs >=
+                INTERACTION_RECORD_DEBOUNCE_MS) {
+            if (m_history.size() == historySizeBeforePoll)
+                persistCurrentEntry(nowMs, true);
+            m_lastRecordedLevel = m_level;
+            m_lastInteractionRecordMs = nowMs;
+        }
         if (!m_pollTimer->isActive()) {
             int interval = m_workoutActive ? BATTERY_POLL_ACTIVE_MS : BATTERY_POLL_IDLE_MS;
             m_pollTimer->start(interval);
             qDebug() << "BatteryMonitor: Screen on — resumed polling at" << interval << "ms";
         }
-    } else if (!m_screenOn && wasOn && !m_workoutActive && !m_charging) {
+    } else if (!m_screenOn && wasOn && !m_workoutActive &&
+               !m_chargerConnected) {
         // Screen off, not in workout, not charging — stop polling to let CPU suspend.
         // Charge limit enforcement is not needed when not charging.
-        // Heartbeat timer (2h) still runs for history recording.
         m_pollTimer->stop();
-        qDebug() << "BatteryMonitor: Screen off — stopped polling (heartbeat continues)";
+        qDebug() << "BatteryMonitor: Screen off — stopped polling";
     }
     // If charging or workout active, keep polling even with screen off
     // so charge limit and coulomb counting continue working.
+    updateHeartbeatSchedule();
 }
 
 // ─── USB wakeup control ────────────────────────────────────────────────────
 
 void BatteryMonitor::onUsbUnplugTimeout()
 {
-    // Double-check we're still unplugged before disabling
-    if (!m_charging) {
-        setUsbWakeup(false);
+    const bool previousCharging = m_charging;
+    const bool previousConnected = m_chargerConnected;
+    const int previousLevel = m_level;
+    readBatteryLevel();
+    if (m_level != previousLevel)
+        emit levelChanged(m_level);
+    if (m_charging != previousCharging)
+        emit chargingChanged(m_charging);
+    if (m_chargerConnected != previousConnected) {
+        emit chargerConnectedChanged(m_chargerConnected);
     }
+    if (m_level != previousLevel || m_charging != previousCharging ||
+        m_chargerConnected != previousConnected) {
+        persistCurrentEntry();
+        m_lastRecordedLevel = m_level;
+        emit significantChange(m_level, m_charging);
+    }
+    if (!m_chargerConnected)
+        setUsbWakeup(false);
+    updateHeartbeatSchedule();
 }
 
 void BatteryMonitor::setUsbWakeup(bool enabled)
@@ -468,6 +570,7 @@ void BatteryMonitor::setUsbWakeup(bool enabled)
 
 void BatteryMonitor::readBatteryLevel()
 {
+    m_chargerConnected = readChargerConnected();
     if (m_powerSupplyPath.isEmpty()) {
         m_level = 100;
         m_charging = false;
@@ -551,8 +654,27 @@ void BatteryMonitor::readBatteryHealth()
 
     int knownUah = knownDesignCapacityUah();
     int designUah = 0;
+    QString designSource;
+    bool unverifiedBelugaEcho = false;
 
-    if (hwDesignUah > 100000) {
+    if (m_hostname == QLatin1String("beluga") && knownUah > 0) {
+        designUah = knownUah;
+        designSource = QStringLiteral("beluga_hardware_revision");
+        if (hwDesignUah > 100000 && qAbs(hwDesignUah - knownUah) > 20000) {
+            qInfo() << "BatteryMonitor: Beluga HW revision" << m_hardwareRevision
+                    << "selects" << (knownUah / 1000)
+                    << "mAh despite fuel-gauge design"
+                    << (hwDesignUah / 1000) << "mAh";
+        }
+    } else if (m_hostname == QLatin1String("beluga") &&
+               hwDesignUah > 100000 &&
+               hwDesignUah == readBestSource("charge_full")) {
+        unverifiedBelugaEcho = true;
+        designSource = QStringLiteral("fuel_gauge_echo_unverified");
+        qInfo() << "BatteryMonitor: Beluga revision unknown and fuel gauge"
+                << "design equals learned full;"
+                << "design capacity remains unverified";
+    } else if (hwDesignUah > 100000) {
         // Hardware provides a value.  Check if it's just echoing charge_full.
         int chargeFullSniff = readBestSource("charge_full");
         bool likelyEcho = (chargeFullSniff > 0 && hwDesignUah == chargeFullSniff);
@@ -568,18 +690,33 @@ void BatteryMonitor::readBatteryHealth()
             double ratio = (double)knownUah / hwDesignUah;
             if (ratio >= 0.8 && ratio <= 1.2) {
                 designUah = knownUah;
+                designSource = (m_hostname == QLatin1String("beluga"))
+                    ? QStringLiteral("beluga_hardware_revision")
+                    : QStringLiteral("known_device_capacity");
             } else {
                 designUah = hwDesignUah;
+                designSource = QStringLiteral("fuel_gauge_design");
             }
         } else {
             // Hardware charge_full_design looks real — trust it
             designUah = hwDesignUah;
+            designSource = QStringLiteral("fuel_gauge_design");
         }
     } else if (knownUah > 0) {
         designUah = knownUah;
+        designSource = (m_hostname == QLatin1String("beluga"))
+            ? QStringLiteral("beluga_hardware_revision")
+            : QStringLiteral("known_device_capacity");
     }
-    if (designUah > 0)
+    if (designUah > 0) {
         m_designCapacityUah = designUah;
+        m_capacitySource = designSource;
+    } else if (unverifiedBelugaEcho) {
+        m_designCapacityUah = 0;
+        m_capacitySource = designSource;
+    } else if (m_designCapacityUah <= 0) {
+        m_capacitySource = QStringLiteral("unavailable");
+    }
 
     // Read current learned/full capacity — scan all source nodes
     int chargeFullUah = readBestSource("charge_full");
@@ -758,6 +895,7 @@ void BatteryMonitor::loadHealthData()
 
     QJsonObject obj = doc.object();
     m_designCapacityUah = obj.value(QLatin1String("design_uah")).toInt(0);
+    m_capacitySource = obj.value(QLatin1String("capacity_source")).toString();
     m_emaCapacityUah = obj.value(QLatin1String("ema_uah")).toDouble(0.0);
     m_emaSampleCount = obj.value(QLatin1String("ema_count")).toInt(0);
 
@@ -776,6 +914,23 @@ void BatteryMonitor::loadHealthData()
     if (m_emaCapacityUah > 0 && m_emaSampleCount > 0)
         m_learnedCapacityUah = qRound(m_emaCapacityUah);
 
+    if (m_hostname == QLatin1String("beluga")) {
+        const int revisionCapacity =
+            designCapacityForBelugaRevision(m_hardwareRevision);
+        if (revisionCapacity > 0) {
+            m_designCapacityUah = revisionCapacity;
+            m_capacitySource = QStringLiteral("beluga_hardware_revision");
+        } else if (m_capacitySource !=
+                       QLatin1String("beluga_hardware_revision") &&
+                   m_capacitySource !=
+                       QLatin1String("fuel_gauge_design")) {
+            // Old BolideOS builds persisted a blanket 430 mAh Beluga value.
+            // Do not reuse it without a verified HW revision or provenance.
+            m_designCapacityUah = 0;
+            m_capacitySource = QStringLiteral("unavailable");
+        }
+    }
+
     // Restore coulomb counting fallback state
     m_coulombAccUah = obj.value(QLatin1String("coulomb_acc_uah")).toDouble(0.0);
     m_coulombStartSoc = obj.value(QLatin1String("coulomb_start_soc")).toInt(-1);
@@ -791,6 +946,7 @@ void BatteryMonitor::saveHealthData()
 
     QJsonObject obj;
     obj[QLatin1String("design_uah")] = m_designCapacityUah;
+    obj[QLatin1String("capacity_source")] = m_capacitySource;
     obj[QLatin1String("ema_uah")] = m_emaCapacityUah;
     obj[QLatin1String("ema_count")] = m_emaSampleCount;
 
@@ -825,17 +981,42 @@ void BatteryMonitor::saveHealthData()
 
 void BatteryMonitor::recordEntry()
 {
+    const qint64 observedAt = QDateTime::currentSecsSinceEpoch();
     BatteryEntry entry(
-        QDateTime::currentSecsSinceEpoch(),
+        observedAt,
         m_level,
         m_charging,
         m_activeProfile,
-        false,
-        m_workoutActive
+        m_screenOn,
+        m_workoutActive,
+        m_chargerConnected
     );
 
     m_history.append(entry);
     trimHistory();
+}
+
+bool BatteryMonitor::persistCurrentEntry(qint64 observedAtMs, bool force)
+{
+    if (observedAtMs <= 0)
+        observedAtMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 observedAt = observedAtMs / 1000;
+    if (!force && !m_history.isEmpty()) {
+        const BatteryEntry &last = m_history.last();
+        if (last.timestamp == observedAt &&
+            last.level == m_level &&
+            last.charging == m_charging &&
+            last.chargerConnected == m_chargerConnected &&
+            last.screenOn == m_screenOn &&
+            last.workoutActive == m_workoutActive &&
+            last.activeProfile == m_activeProfile) {
+            saveHistory();
+            return false;
+        }
+    }
+    recordEntry();
+    saveHistory();
+    return true;
 }
 
 void BatteryMonitor::loadHistory()
@@ -865,7 +1046,7 @@ void BatteryMonitor::loadHistory()
     quint16 version;
     stream >> version;
 
-    if (version != 1) {
+    if (version != 1 && version != 2) {
         qWarning() << "Unsupported battery history version:" << version;
         file.close();
         return;
@@ -884,9 +1065,17 @@ void BatteryMonitor::loadHistory()
         quint8 charging;
         quint8 screenOn;
         quint8 workoutActive;
+        quint8 chargerConnected = 0;
         quint32 profileLen;
 
-        stream >> timestamp >> level >> charging >> screenOn >> workoutActive >> profileLen;
+        if (version == 2) {
+            stream >> timestamp >> level >> charging >> chargerConnected >>
+                screenOn >> workoutActive >> profileLen;
+        } else {
+            stream >> timestamp >> level >> charging >> screenOn >>
+                workoutActive >> profileLen;
+            chargerConnected = charging;
+        }
 
         QByteArray profileData(profileLen, '\0');
         if (profileLen > 0) {
@@ -897,6 +1086,7 @@ void BatteryMonitor::loadHistory()
         entry.timestamp = timestamp;
         entry.level = level;
         entry.charging = (charging != 0);
+        entry.chargerConnected = (chargerConnected != 0);
         entry.screenOn = (screenOn != 0);
         entry.workoutActive = (workoutActive != 0);
         entry.activeProfile = QString::fromUtf8(profileData);
@@ -922,7 +1112,7 @@ void BatteryMonitor::saveHistory()
     stream.setByteOrder(QDataStream::LittleEndian);
 
     stream.writeRawData("BATT", 4);
-    stream << quint16(1);
+    stream << quint16(2);
     stream << quint32(m_history.size());
     stream << quint32(m_history.size());
 
@@ -932,6 +1122,7 @@ void BatteryMonitor::saveHistory()
         stream << qint64(entry.timestamp);
         stream << qint32(entry.level);
         stream << quint8(entry.charging ? 1 : 0);
+        stream << quint8(entry.chargerConnected ? 1 : 0);
         stream << quint8(entry.screenOn ? 1 : 0);
         stream << quint8(entry.workoutActive ? 1 : 0);
         stream << quint32(profileUtf8.size());
@@ -964,7 +1155,7 @@ void BatteryMonitor::trimHistory()
 // Priority: Battery > BMS > any other type that has charge_full_design.
 void BatteryMonitor::discoverPowerSupplySources()
 {
-    QDir powerSupplyDir(QStringLiteral("/sys/class/power_supply"));
+    QDir powerSupplyDir(m_powerSupplyRoot);
     if (!powerSupplyDir.exists())
         return;
 
@@ -977,8 +1168,11 @@ void BatteryMonitor::discoverPowerSupplySources()
         hostnameFile.close();
     }
 
+    discoverHardwareRevision();
+
     // Categorize nodes by type
     QStringList batteryNodes, bmsNodes, otherNodes;
+    m_chargerPaths.clear();
 
     for (const QString &candidate : candidates) {
         QString path = powerSupplyDir.absoluteFilePath(candidate);
@@ -990,13 +1184,29 @@ void BatteryMonitor::discoverPowerSupplySources()
         QString type = QString::fromLatin1(typeFile.readAll().trimmed());
         typeFile.close();
 
+        const QString name = QFileInfo(path).fileName().toLower();
+        const bool chargerLike =
+            type.compare(QLatin1String("USB"),
+                         Qt::CaseInsensitive) == 0 ||
+            type.compare(QLatin1String("USB_PD"),
+                         Qt::CaseInsensitive) == 0 ||
+            type.compare(QLatin1String("Wireless"),
+                         Qt::CaseInsensitive) == 0 ||
+            type.compare(QLatin1String("Mains"),
+                         Qt::CaseInsensitive) == 0 ||
+            type.compare(QLatin1String("Main"),
+                         Qt::CaseInsensitive) == 0 ||
+            name == QLatin1String("pc_port") ||
+            name == QLatin1String("dc") ||
+            name.startsWith(QLatin1String("usb"));
+        if (chargerLike)
+            m_chargerPaths.append(path);
+
         if (type.compare(QLatin1String("Battery"), Qt::CaseInsensitive) == 0) {
             batteryNodes.append(path);
         } else if (type.compare(QLatin1String("BMS"), Qt::CaseInsensitive) == 0) {
             bmsNodes.append(path);
-        } else if (type.compare(QLatin1String("USB"), Qt::CaseInsensitive) != 0 &&
-                   type.compare(QLatin1String("Mains"), Qt::CaseInsensitive) != 0) {
-            // Skip USB/Mains charger nodes, keep everything else (fuel gauges, etc.)
+        } else if (!chargerLike) {
             otherNodes.append(path);
         }
     }
@@ -1040,6 +1250,148 @@ void BatteryMonitor::discoverPowerSupplySources()
     qInfo() << "BatteryMonitor: Health sources:" << m_healthSourcePaths;
     if (!m_hostname.isEmpty())
         qInfo() << "BatteryMonitor: Device hostname:" << m_hostname;
+    if (!m_hardwareRevision.isEmpty())
+        qInfo() << "BatteryMonitor: Hardware revision:" << m_hardwareRevision;
+}
+
+bool BatteryMonitor::readChargerConnected() const
+{
+    for (const QString &path : m_chargerPaths) {
+        for (const QString &fileName :
+             {QStringLiteral("online"), QStringLiteral("present")}) {
+            QFile file(path + QLatin1Char('/') + fileName);
+            if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+                continue;
+            const QString value =
+                QString::fromLatin1(file.readAll().trimmed());
+            file.close();
+            if (value == QLatin1String("1"))
+                return true;
+        }
+    }
+    return false;
+}
+
+QString BatteryMonitor::normalizeHardwareRevision(const QByteArray &deviceTreeValue)
+{
+    if (deviceTreeValue.size() < 4)
+        return QString();
+
+    QByteArray firstCell = deviceTreeValue.left(4);
+    QDataStream stream(firstCell);
+    stream.setByteOrder(QDataStream::BigEndian);
+    quint32 revision = 0;
+    stream >> revision;
+
+    switch (revision) {
+    case 3:
+    case 4:
+    case 5:
+        return QString::number(revision);
+    case 10:
+        return QStringLiteral("A");
+    case 11:
+        return QStringLiteral("B");
+    default:
+        return QString();
+    }
+}
+
+QString BatteryMonitor::normalizeHardwareRevisionName(const QString &revision)
+{
+    const QString text = revision.trimmed().toUpper();
+    if (text == QLatin1String("3") ||
+        text == QLatin1String("4") ||
+        text == QLatin1String("5") ||
+        text == QLatin1String("A") ||
+        text == QLatin1String("B") ||
+        text == QLatin1String("0A") ||
+        text == QLatin1String("0B")) {
+        if (text == QLatin1String("0A"))
+            return QStringLiteral("A");
+        if (text == QLatin1String("0B"))
+            return QStringLiteral("B");
+        return text;
+    }
+
+    bool ok = false;
+    const int value = text.startsWith(QLatin1String("0X"))
+        ? text.mid(2).toInt(&ok, 16) : text.toInt(&ok, 10);
+    if (!ok)
+        return QString();
+    if (value == 3 || value == 4 || value == 5)
+        return QString::number(value);
+    if (value == 10)
+        return QStringLiteral("A");
+    if (value == 11)
+        return QStringLiteral("B");
+    return QString();
+}
+
+int BatteryMonitor::designCapacityForBelugaRevision(const QString &hardwareRevision)
+{
+    const QString revision = normalizeHardwareRevisionName(hardwareRevision);
+    if (revision == QLatin1String("3") ||
+        revision == QLatin1String("4") ||
+        revision == QLatin1String("5")) {
+        return 435000;
+    }
+    if (revision == QLatin1String("A") ||
+        revision == QLatin1String("B") ||
+        revision == QLatin1String("0A") ||
+        revision == QLatin1String("0B") ||
+        revision == QLatin1String("10") ||
+        revision == QLatin1String("11")) {
+        return 300000;
+    }
+    return 0;
+}
+
+void BatteryMonitor::discoverHardwareRevision()
+{
+    if (m_hostname != QLatin1String("beluga"))
+        return;
+
+    const QStringList revisionPaths = {
+        QStringLiteral("/proc/device-tree/oppo,hw-id"),
+        QStringLiteral("/sys/firmware/devicetree/base/oppo,hw-id")
+    };
+
+    for (const QString &path : revisionPaths) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+
+        m_hardwareRevision = normalizeHardwareRevision(file.readAll());
+        file.close();
+        if (!m_hardwareRevision.isEmpty())
+            return;
+    }
+
+    const QStringList propertyNames = {
+        QStringLiteral("oppo.hw_id"),
+        QStringLiteral("ro.oppo.hw_id"),
+        QStringLiteral("ro.vendor.oppo.hw_id"),
+        QStringLiteral("vendor.oppo.hw_id")
+    };
+    for (const QString &propertyName : propertyNames) {
+        QProcess property;
+        property.start(QStringLiteral("/usr/bin/getprop"), {propertyName});
+        if (!property.waitForStarted(250) || !property.waitForFinished(500)) {
+            property.kill();
+            property.waitForFinished(250);
+            continue;
+        }
+        const QString value = normalizeHardwareRevisionName(
+            QString::fromLocal8Bit(property.readAllStandardOutput()).trimmed());
+        if (!value.isEmpty()) {
+            m_hardwareRevision = value;
+            return;
+        }
+    }
+
+    qWarning() << "BatteryMonitor: Beluga hardware revision unavailable;"
+                  " nominal capacity fallback requires fuel-gauge design data";
 }
 
 // Try reading a sysfs integer file from the ranked health source list.
@@ -1089,11 +1441,13 @@ int BatteryMonitor::knownDesignCapacityUah() const
     if (m_hostname.isEmpty())
         return 0;
 
+    if (m_hostname == QLatin1String("beluga"))
+        return designCapacityForBelugaRevision(m_hardwareRevision);
+
     // Map of device codename → design capacity in µAh
     // Qualcomm Snapdragon Wear 2100 / 3100 devices
     static const struct { const char *host; int capacityUah; } knownDevices[] = {
         // --- Qualcomm SDW2100 (msm8909w) ---
-        { "beluga",     430000 },  // Oppo Watch (46mm) — 430mAh
         { "skipjack",   370000 },  // Mobvoi TicWatch Pro 2020 — 415mAh (conservative)
         { "ray",        300000 },  // Mobvoi TicWatch S/E — 300mAh
         { "firefish",   415000 },  // Mobvoi TicWatch Pro 3 — 577mAh (conservative)
@@ -1180,7 +1534,8 @@ void BatteryMonitor::enforceChargeLimit()
 {
     if (!m_chargeLimitEnabled || m_inputSuspendPath.isEmpty()) return;
 
-    if (m_level >= m_chargeLimitPercent && !m_chargingSuspended) {
+    if (m_chargerConnected &&
+        m_level >= m_chargeLimitPercent && !m_chargingSuspended) {
         // Battery at or above limit — suspend charging
         if (writeInputSuspend(true)) {
             m_chargingSuspended = true;

@@ -46,6 +46,7 @@
 #include <QVector>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QLowEnergyController>
 #include <QLowEnergyServiceData>
 #include <QLowEnergyAdvertisingData>
@@ -85,6 +86,7 @@ public:
 signals:
     void clientConnected();
     void clientDisconnected();
+    void syncCompleted();
     void inboxMessageReceived(const QString &category);
 
 private slots:
@@ -118,15 +120,19 @@ private:
 
     void handleRequestData(const QJsonObject &msg);
     void handleAck(const QJsonObject &msg);
+    QString registerSyncRange(
+        const QString &category, qint64 fromMs, qint64 toMs,
+        const QJsonObject &response);
 
     void persistInbox(const QString &category, const QJsonObject &msg);
 
     // ── Responses (DB-backed, no sensor side-effects) ────────────────────
-    QJsonObject buildHrResponse(qint64 sinceMs) const;
-    QJsonObject buildStepsResponse(qint64 sinceMs) const;
-    QJsonObject buildSleepResponse(qint64 sinceMs) const;
-    QJsonObject buildMeasurementsResponse(qint64 sinceMs) const;
-    QJsonObject buildWorkoutSessionsResponse(qint64 sinceMs) const;
+    QJsonObject buildHrResponse(qint64 sinceMs, qint64 toMs) const;
+    QJsonObject buildStepsResponse(qint64 sinceMs, qint64 toMs) const;
+    QJsonObject buildSleepResponse(qint64 sinceMs, qint64 toMs) const;
+    QJsonObject buildMeasurementsResponse(qint64 sinceMs, qint64 toMs) const;
+    QJsonObject buildWorkoutSessionsResponse(
+        qint64 sinceMs, qint64 toMs) const;
 
     // WatchState characteristic payload (quick-read summary).
     QByteArray buildWatchStateBlob() const;
@@ -154,10 +160,19 @@ private:
 
     int  m_pendingItems = 0;
     qint64 m_lastClientAckMs = 0;
+    struct SyncRange {
+        QString category;
+        qint64 fromMs = 0;
+        qint64 toMs = 0;
+        QString checksum;
+        qint64 issuedAtMs = 0;
+    };
+    QMap<QString, SyncRange> m_pendingSyncRanges;
 
-    // Effective ATT MTU − 3 (opcode + handle) − 1 (our frame header).
-    // Default to a conservative value; will be updated on MTU negotiation.
-    int m_effectivePayload = 182; // 185 default MTU on many stacks.
+    // Qt 5 exposes no negotiated MTU; allow for ATT (3) and framing (1)
+    // overhead within the minimum MTU of 23 bytes.
+    const int m_effectivePayload = 19;
+    friend class TestControllers;
 };
 
 #endif // MICROCORESYNC_H

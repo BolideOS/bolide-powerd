@@ -1,13 +1,118 @@
 {
-    "active_profile": "smartwatch_indoor",
+    "active_profile": "week",
     "workout_profiles": {
         "treadmill": "health_indoor",
         "outdoor_run": "health_outdoor",
         "cycling": "performance_outdoor",
-        "hiking": "health_outdoor",
+        "hike": "hike_balanced",
         "ultra_hike": "ultra_saver_outdoor"
     },
     "profiles": [
+        {
+            "id": "week",
+            "name": "Week",
+            "icon": "ios-calendar",
+            "color": "#4CAF50",
+            "builtin": true,
+            "sensors": {
+                "accelerometer": "off",
+                "gyroscope": "off",
+                "heart_rate": "off",
+                "hrv": "off",
+                "spo2": "off",
+                "barometer": "off",
+                "compass": "off",
+                "ambient_light": "off",
+                "gps": "off"
+            },
+            "sampling": {
+                "heart_rate": {
+                    "mode": "ten_minute_burst",
+                    "interval_minutes": 10
+                },
+                "step_counter": {
+                    "mode": "profile",
+                    "interval_minutes": 5
+                }
+            },
+            "features": {
+                "dedicated_step_counter": true
+            },
+            "radios": {
+                "ble": { "state": "off" },
+                "wifi": { "state": "off" },
+                "lte": { "state": "off" },
+                "nfc": { "state": "off" }
+            },
+            "system": {
+                "background_sync": "off",
+                "always_on_display": false,
+                "tilt_to_wake": false
+            },
+            "cpu": {
+                "governor": "schedutil",
+                "max_cores": 1,
+                "screen_boost": true
+            },
+            "processes": {
+                "audio_enabled": false,
+                "pulseaudio": "stopped",
+                "btsyncd": "stopped",
+                "sensorfwd": "auto",
+                "mce": "auto"
+            },
+            "automation": {
+                "battery_rules": [],
+                "time_rules": [],
+                "workout_profiles": {}
+            }
+        },
+        {
+            "id": "hike_balanced",
+            "name": "Hike Balanced",
+            "icon": "ios-hiking",
+            "color": "#2E7D32",
+            "builtin": true,
+            "sensors": {
+                "accelerometer": "off",
+                "gyroscope": "off",
+                "heart_rate": "off",
+                "hrv": "off",
+                "spo2": "off",
+                "barometer": "off",
+                "compass": "off",
+                "ambient_light": "off",
+                "gps": "off"
+            },
+            "radios": {
+                "ble": { "state": "off" },
+                "wifi": { "state": "off" },
+                "lte": { "state": "off" },
+                "nfc": { "state": "off" }
+            },
+            "system": {
+                "background_sync": "off",
+                "always_on_display": false,
+                "tilt_to_wake": false
+            },
+            "cpu": {
+                "governor": "schedutil",
+                "max_cores": 1,
+                "screen_boost": false
+            },
+            "processes": {
+                "audio_enabled": false,
+                "pulseaudio": "stopped",
+                "btsyncd": "stopped",
+                "sensorfwd": "auto",
+                "mce": "auto"
+            },
+            "automation": {
+                "battery_rules": [],
+                "time_rules": [],
+                "workout_profiles": {}
+            }
+        },
         {
             "id": "max_battery",
             "name": "Maximum Battery",

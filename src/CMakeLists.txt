@@ -2,7 +2,14 @@ set(POWERD_CORE_SOURCES
     profilemodel.cpp
     profilemanager.cpp
     batterymonitor.cpp
+    powersupplyobserver.cpp
+    subsystemcontroller.cpp
+    subsystempolicy.cpp
+    workoutcontroller.cpp
+    userlifecyclecontroller.cpp
     sensorcontroller.cpp
+    sensorcontrollerrouter.cpp
+    sensorleasemanager.cpp
     sensorfwbackend.cpp
     sysfsbackend.cpp
     radiocontroller.cpp
@@ -11,6 +18,11 @@ set(POWERD_CORE_SOURCES
     healthstore.cpp
     healthmonitor.cpp
     microcoresync.cpp
+    mcedisplayadapter.cpp
+    renderdisplaybackend.cpp
+    belugapanelstate.cpp
+    displaycontroller.cpp
+    unixsignalnotifier.cpp
 )
 
 set(POWERD_CORE_HEADERS
@@ -18,7 +30,14 @@ set(POWERD_CORE_HEADERS
     profilemodel.h
     profilemanager.h
     batterymonitor.h
+    powersupplyobserver.h
+    subsystemcontroller.h
+    subsystempolicy.h
+    workoutcontroller.h
+    userlifecyclecontroller.h
     sensorcontroller.h
+    sensorcontrollerrouter.h
+    sensorleasemanager.h
     sensorfwbackend.h
     sysfsbackend.h
     radiocontroller.h
@@ -27,15 +46,24 @@ set(POWERD_CORE_HEADERS
     healthstore.h
     healthmonitor.h
     microcoresync.h
+    mcedisplayadapter.h
+    displaybackend.h
+    renderdisplaybackend.h
+    belugapanelstate.h
+    displaycontroller.h
+    unixsignalnotifier.h
 )
 
 # Qt5Bluetooth is required for the phone-companion GATT peripheral. It is a
 # stock Qt 5 module shipped in meta-qt5 (qtconnectivity). Keep it in the core
 # library so unit tests can exercise the sync code without the daemon.
 find_package(Qt5Bluetooth REQUIRED)
+find_package(Threads REQUIRED)
 
 add_library(powerd-core STATIC ${POWERD_CORE_SOURCES} ${POWERD_CORE_HEADERS})
-target_link_libraries(powerd-core PUBLIC Qt5::Core Qt5::DBus Qt5::Bluetooth ${SQLITE3_LIBRARIES})
+target_link_libraries(powerd-core PUBLIC
+    Qt5::Core Qt5::DBus Qt5::Network Qt5::Bluetooth Threads::Threads
+    ${SQLITE3_LIBRARIES})
 target_include_directories(powerd-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${SQLITE3_INCLUDE_DIRS})
 
 # Daemon executable

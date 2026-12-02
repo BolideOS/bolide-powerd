@@ -1,0 +1,1421 @@
+#include <QtTest/QtTest>
+
+#include "fakesensorcontroller.h"
+#include "radiocontroller.h"
+#include "sensorcontrollerrouter.h"
+#include "sensorleasemanager.h"
+#include "subsystemcontroller.h"
+#include "subsystempolicy.h"
+
+class FakeSubsystemRunner : public SubsystemCommandRunner
+{
+public:
+    Result run(const QString &program, const QStringList &arguments,
+               int) override
+    {
+        commands.append(qMakePair(program, arguments));
+        Result result;
+        result.success = true;
+        result.exitCode = 0;
+
+        if (program == QLatin1String("/usr/libexec/bolide-subsystemctl") &&
+            arguments.value(0) == QLatin1String("status")) {
+            const QString subsystem = arguments.value(1);
+            if (pendingStarts.contains(subsystem)) {
+                int &remaining = pendingStarts[subsystem];
+                if (--remaining > 0) {
+                    result.output = subsystem +
+                        QStringLiteral(" starting job-active\n") +
+                        QStringLiteral("hardware-") + subsystem +
+                        QStringLiteral(" transitioning job-active");
+                    return result;
+                }
+                pendingStarts.remove(subsystem);
+                states[subsystem] = QStringLiteral("active");
+                hardwareStates[subsystem] = QStringLiteral("active");
+                hardwareReasons.remove(subsystem);
+            }
+            if (pendingStops.contains(subsystem)) {
+                int &remaining = pendingStops[subsystem];
+                if (--remaining > 0) {
+                    result.output = subsystem +
+                        QStringLiteral(" stopping job-active\n") +
+                        QStringLiteral("hardware-") + subsystem +
+                        QStringLiteral(" transitioning job-active");
+                    return result;
+                }
+                pendingStops.remove(subsystem);
+                states[subsystem] = QStringLiteral("inactive");
+            }
+            QString state = states.value(subsystem,
+                QStringLiteral("unknown"));
+            QString reason = state == QLatin1String("active")
+                ? QStringLiteral("ready")
+                : reasons.value(subsystem, QStringLiteral("not-active"));
+            QString hardwareState =
+                hardwareStates.value(subsystem, state);
+            QString hardwareReason =
+                hardwareReasons.value(subsystem, reason);
+            if (subsystem == QLatin1String("touch")) {
+                if (state == QLatin1String("active")) {
+                    reason = QStringLiteral("easy-wake-ready");
+                    hardwareState = QStringLiteral("active");
+                    hardwareReason =
+                        QStringLiteral("easy-wake-enabled");
+                } else {
+                    state = QStringLiteral("inactive");
+                    reason = QStringLiteral(
+                        "consumers-stopped-hardware-stopped");
+                    hardwareState = QStringLiteral("inactive");
+                    hardwareReason = QStringLiteral("stopped");
+                }
+            }
+            result.output = subsystem + QLatin1Char(' ') + state +
+                QLatin1Char(' ') + reason + QLatin1Char('\n') +
+                QStringLiteral("hardware-") + subsystem +
+                QLatin1Char(' ') + hardwareState +
+                QLatin1Char(' ') + hardwareReason;
+            return result;
+        }
+
+        if (program == QLatin1String("/usr/libexec/bolide-subsystemctl") &&
+            arguments.value(0) == QLatin1String("stop")) {
+            const QString subsystem = arguments.value(1);
+            if (failStops == subsystem) {
+                result.success = false;
+                result.exitCode = 1;
+                result.error = QStringLiteral("stop failed");
+                return result;
+            }
+            if (terminalAudioStop && subsystem == QLatin1String("audio")) {
+                states[subsystem] = QStringLiteral("degraded");
+                hardwareStates[subsystem] = QStringLiteral("degraded");
+                hardwareReasons[subsystem] =
+                    terminalAudioStopReason.isEmpty()
+                        ? QStringLiteral("audio-collapse-offline-verified")
+                        : terminalAudioStopReason;
+                reasons[subsystem] =
+                    QStringLiteral("consumers-stopped;hardware-degraded:") +
+                        hardwareReasons[subsystem];
+            } else {
+                states[subsystem] = QStringLiteral("inactive");
+                hardwareStates[subsystem] = QStringLiteral("inactive");
+                hardwareReasons[subsystem] =
+                    subsystem == QLatin1String("touch")
+                        ? QStringLiteral("stopped")
+                        : QStringLiteral("terminal");
+                reasons.remove(subsystem);
+            }
+            if (terminalModemStop &&
+                subsystem == QLatin1String("modem")) {
+                states[subsystem] = QStringLiteral("degraded");
+                hardwareStates[subsystem] = QStringLiteral("degraded");
+                hardwareReasons[subsystem] =
+                    terminalModemStopReason.isEmpty()
+                        ? QStringLiteral(
+                              "modem-collapse-offlining-verified")
+                        : terminalModemStopReason;
+                reasons[subsystem] =
+                    QStringLiteral("consumers-stopped;hardware-degraded:") +
+                        hardwareReasons[subsystem];
+            }
+            return result;
+        }
+
+        if (program == QLatin1String("/bin/systemctl") &&
+            arguments.size() >= 2) {
+            const QString action =
+                arguments.contains(QStringLiteral("start"))
+                    ? QStringLiteral("start")
+                    : arguments.contains(QStringLiteral("stop"))
+                        ? QStringLiteral("stop")
+                        : arguments.contains(QStringLiteral("restart"))
+                            ? QStringLiteral("restart")
+                            : arguments.at(0);
+            QString subsystem = arguments.last();
+            subsystem.replace(QStringLiteral("bolide-subsystem@"), QString());
+            subsystem.replace(QStringLiteral(".service"), QString());
+            if (action == QLatin1String("is-active")) {
+                result.success =
+                    states.value(
+                        subsystem, QStringLiteral("inactive")) ==
+                            QLatin1String("active");
+                result.exitCode = result.success ? 0 : 3;
+                return result;
+            } else if (action == QLatin1String("start") ||
+                       action == QLatin1String("restart")) {
+                if (failStarts == subsystem) {
+                    result.success = false;
+                    result.exitCode = 1;
+                    result.error = QStringLiteral("start failed");
+                    return result;
+                }
+                if (delayedStart == subsystem ||
+                    neverCompletes == subsystem) {
+                    pendingStarts[subsystem] =
+                        neverCompletes == subsystem
+                            ? 100000000
+                            : delayedStartPolls;
+                    return result;
+                }
+                states[subsystem] = degraded == subsystem
+                    ? QStringLiteral("degraded")
+                    : QStringLiteral("active");
+                if (subsystem == QLatin1String("touch")) {
+                    hardwareStates[subsystem] =
+                        QStringLiteral("active");
+                    reasons[subsystem] =
+                        QStringLiteral("easy-wake-ready");
+                    hardwareReasons[subsystem] =
+                        QStringLiteral("easy-wake-enabled");
+                } else if (action == QLatin1String("restart")) {
+                    hardwareStates[subsystem] =
+                        QStringLiteral("active");
+                    hardwareReasons.remove(subsystem);
+                } else {
+                    hardwareStates.remove(subsystem);
+                    hardwareReasons.remove(subsystem);
+                }
+            } else if (action == QLatin1String("stop")) {
+                if (failStops == subsystem) {
+                    result.success = false;
+                    result.exitCode = 1;
+                    result.error = QStringLiteral("stop failed");
+                    return result;
+                }
+                if (delayedStop == subsystem ||
+                    neverCompletes == subsystem) {
+                    pendingStops[subsystem] =
+                        neverCompletes == subsystem
+                            ? 100000000
+                            : delayedStopPolls;
+                    return result;
+                }
+                if (terminalAudioStop && subsystem ==
+                    QLatin1String("audio")) {
+                    states[subsystem] = QStringLiteral("degraded");
+                    hardwareStates[subsystem] =
+                        QStringLiteral("degraded");
+                    hardwareReasons[subsystem] =
+                        terminalAudioStopReason.isEmpty()
+                            ? QStringLiteral(
+                                  "audio-collapse-offline-verified")
+                            : terminalAudioStopReason;
+                    reasons[subsystem] =
+                        QStringLiteral(
+                            "consumers-stopped;hardware-degraded:"
+                        ) + hardwareReasons[subsystem];
+                } else if (terminalWifiStop && subsystem ==
+                           QLatin1String("wifi")) {
+                    states[subsystem] = QStringLiteral("degraded");
+                    hardwareStates[subsystem] =
+                        QStringLiteral("degraded");
+                    hardwareReasons[subsystem] =
+                        terminalWifiStopReason.isEmpty()
+                            ? QStringLiteral(
+                                  "wifi-collapse-offline-verified")
+                            : terminalWifiStopReason;
+                    reasons[subsystem] =
+                        QStringLiteral(
+                            "consumers-stopped;hardware-degraded:"
+                        ) + hardwareReasons[subsystem];
+                } else if (terminalModemStop &&
+                           subsystem == QLatin1String("modem")) {
+                    states[subsystem] = QStringLiteral("degraded");
+                    hardwareStates[subsystem] =
+                        QStringLiteral("degraded");
+                    hardwareReasons[subsystem] =
+                        terminalModemStopReason.isEmpty()
+                            ? QStringLiteral(
+                                  "modem-collapse-offlining-verified")
+                            : terminalModemStopReason;
+                    reasons[subsystem] =
+                        QStringLiteral(
+                            "consumers-stopped;hardware-degraded:"
+                        ) + hardwareReasons[subsystem];
+                } else if (!terminalStopMismatch.isEmpty() &&
+                           subsystem == terminalStopMismatch) {
+                    states[subsystem] = QStringLiteral("degraded");
+                    hardwareStates[subsystem] =
+                        QStringLiteral("degraded");
+                    hardwareReasons[subsystem] =
+                        QStringLiteral("actual-hardware-reason");
+                    reasons[subsystem] =
+                        QStringLiteral(
+                            "consumers-stopped;hardware-degraded:"
+                            "different-hardware-reason");
+                } else {
+                    states[subsystem] = QStringLiteral("inactive");
+                    if (subsystem == QLatin1String("touch")) {
+                        reasons[subsystem] = QStringLiteral(
+                            "consumers-stopped-hardware-stopped");
+                        hardwareStates[subsystem] =
+                            QStringLiteral("inactive");
+                        hardwareReasons[subsystem] =
+                            QStringLiteral("stopped");
+                    } else {
+                        hardwareStates.remove(subsystem);
+                        hardwareReasons.remove(subsystem);
+                        reasons.remove(subsystem);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    int jobPollIntervalMs() const override { return pollIntervalMs; }
+    int jobDeadlineMs() const override { return deadlineMs; }
+
+    QMap<QString, QString> states;
+    QMap<QString, QString> hardwareStates;
+    QMap<QString, QString> hardwareReasons;
+    QString failStarts;
+    QString failStops;
+    QString degraded;
+    bool terminalAudioStop = false;
+    bool terminalWifiStop = false;
+    bool terminalModemStop = false;
+    QString terminalAudioStopReason;
+    QString terminalWifiStopReason;
+    QString terminalModemStopReason;
+    QString terminalStopMismatch;
+    QMap<QString, QString> reasons;
+    QString delayedStart;
+    QString delayedStop;
+    QString neverCompletes;
+    int delayedStartPolls = 1;
+    int delayedStopPolls = 1;
+    int pollIntervalMs = 0;
+    int deadlineMs = 1000;
+    QMap<QString, int> pendingStarts;
+    QMap<QString, int> pendingStops;
+    QList<QPair<QString, QStringList>> commands;
+};
+
+class DelayedSensorController : public FakeSensorController
+{
+public:
+    explicit DelayedSensorController(QObject *parent = nullptr)
+        : FakeSensorController(parent)
+    {
+        ready = false;
+        available << QStringLiteral("heart_rate");
+    }
+
+    bool discoveryComplete() const override
+    {
+        return m_discoveryComplete;
+    }
+
+    void finishDiscovery()
+    {
+        m_discoveryComplete = true;
+        ready = true;
+        emit discoveryFinished(true);
+    }
+
+private:
+    bool m_discoveryComplete = false;
+};
+
+class PreActiveSensorController : public FakeSensorController
+{
+public:
+    explicit PreActiveSensorController(QObject *parent = nullptr)
+        : FakeSensorController(parent)
+    {
+        available << QStringLiteral("heart_rate");
+        appliedIntervals[QStringLiteral("heart_rate")] = 1000;
+    }
+
+    bool applyConfig(const SensorConfig &config,
+                     const QSet<QString> &leasedSensors = {}) override
+    {
+        const bool applied = FakeSensorController::applyConfig(config, leasedSensors);
+        if (config != SensorConfig())
+            return applied;
+        ++quiesceCount;
+        for (auto it = appliedIntervals.begin();
+             it != appliedIntervals.end(); ++it) {
+            if (it.value() <= 0 || leasedSensors.contains(it.key()))
+                continue;
+            it.value() = 0;
+            intervalRequests.append(qMakePair(it.key(), 0));
+        }
+        return applied;
+    }
+
+    int quiesceCount = 0;
+};
+
+class ReplayFailSensorController : public PreActiveSensorController
+{
+public:
+    explicit ReplayFailSensorController(QObject *parent = nullptr)
+        : PreActiveSensorController(parent)
+    {
+        ready = false;
+    }
+
+    bool discoveryComplete() const override
+    {
+        return m_discoveryComplete;
+    }
+
+    void finishDiscovery()
+    {
+        m_discoveryComplete = true;
+        ready = true;
+        emit discoveryFinished(true);
+    }
+
+    bool applyConfig(const SensorConfig &config,
+                     const QSet<QString> &leasedSensors = {}) override
+    {
+        if (config != SensorConfig() &&
+            config.heart_rate != SensorMode::Off) {
+            return false;
+        }
+        return PreActiveSensorController::applyConfig(config, leasedSensors);
+    }
+
+private:
+    bool m_discoveryComplete = false;
+};
+
+class TestSubsystems : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void testSuccessfulBundleCommands();
+    void testStartupPublishesQueuedTransitionBeforeLocalApply();
+    void testStartFailureRollsBack();
+    void testLastReferenceStopsBundle();
+    void testDegradedStateIsFailure();
+    void testPendingTransactionRetry();
+    void testLongAsyncJobCompletesWithoutRollback();
+    void testSettledTouchChangeDoesNotProbeOrRestartOtherBundles();
+    void testTimedOutJobDoesNotRollbackConcurrently();
+    void testRuntimeReconciliationStopsUnownedBundles();
+    void testInactiveBundleRunsDirectHardwareTeardown();
+    void testUnownedHardwareFaultSettlesRequirements();
+    void testUnownedHardwareNearMatchRequiresTeardown();
+    void testActiveBundleHardwareFaultRejectsSettlement();
+    void testLifecycleDemandsRequireVerifiedBundles();
+    void testDisplayTransitionDoesNotLeaseUserManager();
+    void testAudioStopAcceptsOnlyTerminalDegradedState();
+    void testWifiStopAcceptsOnlyMatchingTerminalPair();
+    void testModemStopAcceptsOnlyTerminalDegradedState();
+    void testMismatchedDegradedStopRemainsFailure();
+    void testDegradedStopAllowlistRejectsPreOfflineFaults();
+    void testFaultedHardwareRejectsRemainAfterExit();
+    void testStaleActiveUnitUsesRestart();
+    void testStartupClearsPreexistingSensorActivityBeforeDemand();
+    void testPolicyDemandGatesBundles();
+    void testLeaseOwnsSubsystemUntilRelease();
+    void testRejectedLeaseCancelsSubsystemIntent();
+    void testSensorRouterClearsPreexistingStateBeforeLeases();
+    void testProfileReapplyKeepsActiveSensorLeases();
+    void testSensorRouterRejectsFailedReplay();
+    void testSensorRouterAcceptsLateDiscovery();
+    void testRadioSyncWindowIsBoundedAndRetryable();
+};
+
+void TestSubsystems::testSuccessfulBundleCommands()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("profile"),
+        {QStringLiteral("wifi"), QStringLiteral("bluetooth")},
+        QStringLiteral("test")));
+    QVERIFY(controller.isActive(QStringLiteral("wifi")));
+    QVERIFY(controller.isActive(QStringLiteral("bluetooth")));
+    QVERIFY(!runner.commands.isEmpty());
+
+    bool sawStatus = false;
+    for (const auto &command : runner.commands) {
+        if (command.first ==
+                QLatin1String("/usr/libexec/bolide-subsystemctl") &&
+            command.second.value(0) == QLatin1String("status")) {
+            sawStatus = true;
+        }
+        if (command.first == QLatin1String("/bin/systemctl")) {
+            QVERIFY(command.second.value(1).startsWith(
+                QStringLiteral("bolide-subsystem@")));
+        }
+    }
+    QVERIFY(sawStatus);
+}
+
+void TestSubsystems::testStartupPublishesQueuedTransitionBeforeLocalApply()
+{
+    QFile source(QStringLiteral(CMAKE_SOURCE_DIR "/src/main.cpp"));
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    const QString main = QString::fromUtf8(source.readAll());
+    const int queueIndex = main.indexOf(
+        QStringLiteral("QStringLiteral(\"initial profile\")"));
+    const int registerIndex = main.indexOf(
+        QStringLiteral("bus.registerService"),
+        queueIndex);
+    const int localApplyIndex = main.indexOf(
+        QStringLiteral("Apply only non-subsystem controller state"),
+        registerIndex);
+    QVERIFY(queueIndex >= 0);
+    QVERIFY(registerIndex > queueIndex);
+    QVERIFY(localApplyIndex > registerIndex);
+}
+
+void TestSubsystems::testStartFailureRollsBack()
+{
+    FakeSubsystemRunner runner;
+    runner.failStarts = QStringLiteral("bluetooth");
+    SubsystemController controller(&runner);
+
+    QVERIFY(!controller.setRequirements(
+        QStringLiteral("profile"),
+        {QStringLiteral("wifi"), QStringLiteral("bluetooth")},
+        QStringLiteral("rollback")));
+    QCOMPARE(controller.isApplied(
+        QStringLiteral("profile"), QStringLiteral("wifi")), false);
+    QCOMPARE(runner.states.value(QStringLiteral("wifi")),
+             QStringLiteral("inactive"));
+    QVERIFY(!controller.diagnostics()
+                 .value(QStringLiteral("last_error")).toString().isEmpty());
+}
+
+void TestSubsystems::testLastReferenceStopsBundle()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("profile"), {QStringLiteral("sensors")},
+        QStringLiteral("profile")));
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("health"), {QStringLiteral("sensors")},
+        QStringLiteral("health")));
+
+    QVERIFY(controller.clearRequirements(
+        QStringLiteral("profile"), QStringLiteral("profile off")));
+    QVERIFY(controller.isActive(QStringLiteral("sensors")));
+    QVERIFY(controller.clearRequirements(
+        QStringLiteral("health"), QStringLiteral("health off")));
+    QVERIFY(!controller.isActive(QStringLiteral("sensors")));
+    QCOMPARE(runner.states.value(QStringLiteral("sensors")),
+             QStringLiteral("inactive"));
+}
+
+void TestSubsystems::testDegradedStateIsFailure()
+{
+    FakeSubsystemRunner runner;
+    runner.degraded = QStringLiteral("gnss");
+    SubsystemController controller(&runner);
+    QVERIFY(!controller.setRequirements(
+        QStringLiteral("profile"), {QStringLiteral("gnss")},
+        QStringLiteral("gps")));
+    QVERIFY(!controller.isActive(QStringLiteral("gnss")));
+    QVERIFY(!controller.isApplied(
+        QStringLiteral("profile"), QStringLiteral("gnss")));
+}
+
+void TestSubsystems::testPendingTransactionRetry()
+{
+    FakeSubsystemRunner runner;
+    runner.failStarts = QStringLiteral("sensors");
+    SubsystemController controller(&runner);
+    QVERIFY(!controller.setRequirements(
+        QStringLiteral("health"), {QStringLiteral("sensors")},
+        QStringLiteral("health")));
+    QVERIFY(controller.diagnostics()
+                .value(QStringLiteral("retry_pending")).toBool());
+
+    runner.failStarts.clear();
+    QVERIFY(controller.retryPending());
+    QVERIFY(controller.isActive(QStringLiteral("sensors")));
+    QVERIFY(controller.isApplied(
+        QStringLiteral("health"), QStringLiteral("sensors")));
+    QVERIFY(!controller.diagnostics()
+                 .value(QStringLiteral("retry_pending")).toBool());
+}
+
+void TestSubsystems::testLongAsyncJobCompletesWithoutRollback()
+{
+    FakeSubsystemRunner runner;
+    runner.delayedStart = QStringLiteral("sensors");
+    runner.delayedStartPolls = 4;
+    runner.pollIntervalMs = 250;
+    runner.deadlineMs = 10000;
+    SubsystemController controller(&runner);
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("health"), {QStringLiteral("sensors")},
+        QStringLiteral("late sensor job")));
+    QTRY_VERIFY_WITH_TIMEOUT(controller.isInitialized(), 10000);
+    QVERIFY(controller.isActive(QStringLiteral("sensors")));
+    QVERIFY(controller.isApplied(
+        QStringLiteral("health"), QStringLiteral("sensors")));
+    bool sawNoBlockSubmission = false;
+    for (const auto &command : runner.commands) {
+        if (command.first == QLatin1String("/bin/systemctl") &&
+            command.second.contains(QStringLiteral("--no-block"))) {
+            sawNoBlockSubmission = true;
+        }
+        if (command.first == QLatin1String("/bin/systemctl") &&
+            command.second.contains(QStringLiteral("stop"))) {
+            QVERIFY(command.second.last() !=
+                    QStringLiteral("bolide-subsystem@sensors.service"));
+        }
+    }
+    QVERIFY(sawNoBlockSubmission);
+}
+
+void TestSubsystems::testSettledTouchChangeDoesNotProbeOrRestartOtherBundles()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    const auto health = QStringLiteral("health");
+    const auto sensors = QStringLiteral("sensors");
+    const auto display = QStringLiteral("display-input");
+    const auto touch = QStringLiteral("touch");
+    QVERIFY(controller.requestRequirements(health, {sensors}, QStringLiteral("steps")));
+    QTRY_VERIFY(controller.isInitialized());
+    const auto initialSensorState = controller.state(sensors);
+
+    for (bool enabled : {true, false}) {
+        runner.commands.clear();
+        const auto target = enabled ? QSet<QString>{touch} : QSet<QString>{};
+        QVERIFY(controller.requestRequirements(display, target, QStringLiteral("touch demand")));
+        QTRY_VERIFY(controller.isRequirementsApplied(display, target));
+        QTRY_COMPARE(controller.isActive(touch), enabled);
+        QVERIFY(controller.isApplied(health, sensors));
+        QCOMPARE(controller.state(sensors).verifiedAtMs, initialSensorState.verifiedAtMs);
+        QVERIFY(!runner.commands.isEmpty());
+        for (const auto &command : runner.commands) {
+            QCOMPARE(command.second.last(),
+                     command.first == QLatin1String("/bin/systemctl")
+                         ? QStringLiteral("bolide-subsystem@touch.service") : touch);
+        }
+    }
+
+    runner.commands.clear();
+    const auto wifi = QStringLiteral("wifi");
+    QVERIFY(controller.requestRequirements(display, {touch}, QStringLiteral("touch demand")));
+    QVERIFY(controller.requestRequirements(QStringLiteral("network"), {wifi}, QStringLiteral("Wi-Fi demand")));
+    QTRY_VERIFY(controller.isActive(touch) && controller.isActive(wifi));
+    QVERIFY(controller.isApplied(health, sensors));
+}
+
+void TestSubsystems::testTimedOutJobDoesNotRollbackConcurrently()
+{
+    FakeSubsystemRunner runner;
+    runner.neverCompletes = QStringLiteral("bluetooth");
+    runner.deadlineMs = 25;
+    SubsystemController controller(&runner);
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("profile"),
+        {QStringLiteral("sensors"), QStringLiteral("bluetooth")},
+        QStringLiteral("timeout")));
+    QTRY_VERIFY(controller.diagnostics()
+        .value(QStringLiteral("last_error")).toString()
+        .contains(QStringLiteral("start-verification-timeout")));
+    QCOMPARE(runner.states.value(QStringLiteral("sensors")),
+             QStringLiteral("active"));
+    QVERIFY(controller.diagnostics()
+                .value(QStringLiteral("async_retry_pending")).toBool());
+    for (const auto &command : runner.commands) {
+        if (command.first == QLatin1String("/bin/systemctl") &&
+            command.second.contains(QStringLiteral("stop"))) {
+            QVERIFY(command.second.last() !=
+                    QStringLiteral("bolide-subsystem@sensors.service"));
+        }
+    }
+}
+
+void TestSubsystems::testRuntimeReconciliationStopsUnownedBundles()
+{
+    FakeSubsystemRunner runner;
+    runner.states[QStringLiteral("wifi")] = QStringLiteral("active");
+    runner.states[QStringLiteral("bluetooth")] = QStringLiteral("degraded");
+    runner.states[QStringLiteral("sensors")] = QStringLiteral("active");
+    runner.states[QStringLiteral("audio")] = QStringLiteral("degraded");
+    runner.hardwareStates[QStringLiteral("audio")] =
+        QStringLiteral("degraded");
+    runner.hardwareReasons[QStringLiteral("audio")] =
+        QStringLiteral("audio-collapse-offline-verified");
+    runner.reasons[QStringLiteral("audio")] =
+        QStringLiteral(
+            "consumers-stopped;hardware-degraded:"
+            "audio-collapse-offline-verified");
+    SubsystemController controller(&runner);
+
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("profile"), QSet<QString>(),
+        QStringLiteral("week")));
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("health"), {QStringLiteral("sensors")},
+        QStringLiteral("health")));
+    QVERIFY(controller.isTransitioning());
+    QVERIFY(!controller.setRequirements(
+        QStringLiteral("profile"), {QStringLiteral("wifi")},
+        QStringLiteral("late request")));
+    QTRY_VERIFY(controller.isInitialized());
+
+    QVERIFY(!controller.isActive(QStringLiteral("wifi")));
+    QVERIFY(!controller.isActive(QStringLiteral("bluetooth")));
+    QVERIFY(controller.isActive(QStringLiteral("sensors")));
+    QCOMPARE(runner.states.value(QStringLiteral("wifi")),
+             QStringLiteral("inactive"));
+    QCOMPARE(runner.states.value(QStringLiteral("bluetooth")),
+             QStringLiteral("inactive"));
+    QCOMPARE(controller.state(QStringLiteral("audio")).value,
+             QStringLiteral("degraded"));
+    QCOMPARE(controller.state(QStringLiteral("audio")).reason,
+             QStringLiteral(
+                 "consumers-stopped;hardware-degraded:"
+                 "audio-collapse-offline-verified"));
+}
+
+void TestSubsystems::testInactiveBundleRunsDirectHardwareTeardown()
+{
+    FakeSubsystemRunner runner;
+    runner.states[QStringLiteral("audio")] = QStringLiteral("unknown");
+    runner.hardwareStates[QStringLiteral("audio")] =
+        QStringLiteral("faulted");
+    runner.hardwareReasons[QStringLiteral("audio")] =
+        QStringLiteral("modules-without-active-unit:inactive");
+    runner.terminalAudioStop = true;
+    SubsystemController controller(&runner);
+
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("profile"), QSet<QString>(),
+        QStringLiteral("week boot-owned reconciliation")));
+    QTRY_VERIFY_WITH_TIMEOUT(controller.isInitialized(), 5000);
+
+    bool directStop = false;
+    bool inactiveUnitStop = false;
+    for (const auto &command : runner.commands) {
+        if (command.first ==
+                QLatin1String("/usr/libexec/bolide-subsystemctl") &&
+            command.second == QStringList(
+                {QStringLiteral("stop"), QStringLiteral("audio")})) {
+            directStop = true;
+        }
+        if (command.first == QLatin1String("/bin/systemctl") &&
+            command.second.contains(QStringLiteral("stop")) &&
+            command.second.last() ==
+                QStringLiteral("bolide-subsystem@audio.service")) {
+            inactiveUnitStop = true;
+        }
+    }
+    QVERIFY(directStop);
+    QVERIFY(!inactiveUnitStop);
+    QCOMPARE(controller.state(QStringLiteral("audio")).value,
+             QStringLiteral("degraded"));
+}
+
+void TestSubsystems::testUnownedHardwareFaultSettlesRequirements()
+{
+    const QList<QPair<QString, QString>> terminalReasons = {
+        {QStringLiteral("wifi"),
+         QStringLiteral("wcnss-state-not-offline:OFFLINING")},
+        {QStringLiteral("audio"),
+         QStringLiteral("adsp-state-not-offline:OFFLINING")},
+        {QStringLiteral("audio"),
+         QStringLiteral("audio-modem-state-not-offline:OFFLINING")},
+        {QStringLiteral("modem"),
+         QStringLiteral("modem-state-not-offline:OFFLINING")}};
+    for (const auto &terminalReason : terminalReasons) {
+        const QString subsystem = terminalReason.first;
+        const QString reason = terminalReason.second;
+        FakeSubsystemRunner runner;
+        runner.states[subsystem] = QStringLiteral("stopping");
+        runner.hardwareStates[subsystem] = QStringLiteral("faulted");
+        runner.hardwareReasons[subsystem] = reason;
+        runner.failStops = subsystem;
+        runner.deadlineMs = 120000;
+        SubsystemController controller(&runner);
+
+        QVERIFY(controller.requestRequirements(
+            QStringLiteral("profile"), QSet<QString>(),
+            QStringLiteral("week")));
+        QVERIFY(controller.requestRequirements(
+            QStringLiteral("health"), {QStringLiteral("sensors")},
+            QStringLiteral("health")));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.isInitialized(), 5000);
+
+        QVERIFY(controller.isActive(QStringLiteral("sensors")));
+        QVERIFY(!controller.isActive(subsystem));
+        QCOMPARE(controller.state(subsystem).hardwareValue,
+                 QStringLiteral("faulted"));
+        QCOMPARE(controller.state(subsystem).hardwareReason, reason);
+        int statusReads = 0;
+        bool directStop = false;
+        for (const auto &command : runner.commands) {
+            if (command.first ==
+                    QLatin1String("/usr/libexec/bolide-subsystemctl") &&
+                command.second ==
+                    QStringList({QStringLiteral("status"), subsystem})) {
+                ++statusReads;
+            }
+            if (command.first ==
+                    QLatin1String("/usr/libexec/bolide-subsystemctl") &&
+                command.second ==
+                    QStringList({QStringLiteral("stop"), subsystem})) {
+                directStop = true;
+            }
+        }
+        QVERIFY(!directStop);
+        QVERIFY(!controller.diagnostics()
+                     .value(QStringLiteral("transitioning")).toBool());
+        QCOMPARE(statusReads, 1);
+        QVERIFY(!controller.diagnostics()
+                     .value(QStringLiteral("retry_pending")).toBool());
+        QVERIFY(!controller.diagnostics()
+                     .value(QStringLiteral("async_retry_pending")).toBool());
+        QCOMPARE(controller.diagnostics()
+                     .value(QStringLiteral("async_attempts")).toInt(), 0);
+    }
+}
+
+void TestSubsystems::testUnownedHardwareNearMatchRequiresTeardown()
+{
+    const QList<QPair<QString, QString>> nearMatches = {
+        {QStringLiteral("wifi"),
+         QStringLiteral("wcnss-state-not-offline")},
+        {QStringLiteral("wifi"),
+         QStringLiteral("wcnss-state-not-offline:ONLINE")},
+        {QStringLiteral("audio"),
+         QStringLiteral("adsp-state-not-offline:ONLINE")},
+        {QStringLiteral("audio"),
+         QStringLiteral("audio-modem-state-not-offline:ONLINE")},
+        {QStringLiteral("modem"),
+         QStringLiteral("modem-state-not-offline")},
+        {QStringLiteral("modem"),
+         QStringLiteral("modem-state-not-offline:ONLINE")}};
+    for (const auto &nearMatch : nearMatches) {
+        const QString subsystem = nearMatch.first;
+        const QString reason = nearMatch.second;
+        FakeSubsystemRunner runner;
+        runner.states[subsystem] = QStringLiteral("stopping");
+        runner.hardwareStates[subsystem] =
+            QStringLiteral("faulted");
+        runner.hardwareReasons[subsystem] = reason;
+        runner.failStops = subsystem;
+        SubsystemController controller(&runner);
+
+        QVERIFY(controller.requestRequirements(
+            QStringLiteral("profile"), QSet<QString>(),
+            QStringLiteral("week")));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            !controller.diagnostics()
+                 .value(QStringLiteral("last_error")).toString().isEmpty(),
+            1000);
+
+        QVERIFY(!controller.diagnostics()
+                     .value(QStringLiteral("initialized")).toBool());
+        bool directStop = false;
+        for (const auto &command : runner.commands) {
+            if (command.first ==
+                    QLatin1String("/usr/libexec/bolide-subsystemctl") &&
+                command.second ==
+                    QStringList({QStringLiteral("stop"),
+                                 subsystem})) {
+                directStop = true;
+                break;
+            }
+        }
+        QVERIFY(directStop);
+    }
+}
+
+void TestSubsystems::testActiveBundleHardwareFaultRejectsSettlement()
+{
+    const QList<QPair<QString, QString>> terminalReasons = {
+        {QStringLiteral("wifi"),
+         QStringLiteral("wcnss-state-not-offline:OFFLINING")},
+        {QStringLiteral("audio"),
+         QStringLiteral("audio-modem-state-not-offline:OFFLINING")},
+        {QStringLiteral("modem"),
+         QStringLiteral("modem-state-not-offline:OFFLINING")}};
+    for (const auto &terminalReason : terminalReasons) {
+        const QString subsystem = terminalReason.first;
+        FakeSubsystemRunner runner;
+        runner.states[subsystem] = QStringLiteral("active");
+        runner.hardwareStates[subsystem] =
+            QStringLiteral("faulted");
+        runner.hardwareReasons[subsystem] = terminalReason.second;
+        runner.failStops = subsystem;
+        SubsystemController controller(&runner);
+
+        QVERIFY(controller.requestRequirements(
+            QStringLiteral("profile"), QSet<QString>(),
+            QStringLiteral("week")));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            !controller.diagnostics()
+                 .value(QStringLiteral("last_error")).toString().isEmpty(),
+            1000);
+
+        QVERIFY(controller.diagnostics()
+                    .value(QStringLiteral("last_error")).toString()
+                    .contains(QStringLiteral("stop failed")));
+        QVERIFY(!controller.diagnostics()
+                     .value(QStringLiteral("initialized")).toBool());
+        QVERIFY(controller.diagnostics()
+                    .value(QStringLiteral("async_retry_pending")).toBool());
+        QCOMPARE(controller.state(subsystem).hardwareValue,
+                 QStringLiteral("faulted"));
+
+        bool attemptedActiveStop = false;
+        const QString unit =
+            QStringLiteral("bolide-subsystem@%1.service").arg(subsystem);
+        for (const auto &command : runner.commands) {
+            if (command.first == QLatin1String("/bin/systemctl") &&
+                command.second.contains(QStringLiteral("--no-block")) &&
+                command.second.contains(QStringLiteral("stop")) &&
+                command.second.last() == unit) {
+                attemptedActiveStop = true;
+                break;
+            }
+        }
+        QVERIFY(attemptedActiveStop);
+    }
+}
+
+void TestSubsystems::testLifecycleDemandsRequireVerifiedBundles()
+{
+    QFile source(QStringLiteral(CMAKE_SOURCE_DIR "/src/main.cpp"));
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    const QString main = QString::fromUtf8(source.readAll());
+    const int begin = main.indexOf(
+        QStringLiteral("auto updateLifecycleSubsystemDemands"));
+    const int end = main.indexOf(
+        QStringLiteral("QObject::connect("), begin + 1);
+    QVERIFY(begin >= 0);
+    QVERIFY(end > begin);
+    const QString update = main.mid(begin, end - begin);
+    QVERIFY(!update.contains(QStringLiteral("isTransitioning")));
+    QVERIFY(update.contains(QStringLiteral("subsystems.isActive")));
+}
+
+void TestSubsystems::testDisplayTransitionDoesNotLeaseUserManager()
+{
+    QFile source(QStringLiteral(CMAKE_SOURCE_DIR "/src/main.cpp"));
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    const QString main = QString::fromUtf8(source.readAll());
+    const int begin = main.indexOf(
+        QStringLiteral("&displayController, &DisplayController::stateChanged,"));
+    const int end = main.indexOf(
+        QStringLiteral("displayController.start()"), begin);
+    QVERIFY(begin >= 0);
+    QVERIFY(end > begin);
+    const QString demand = main.mid(begin, end - begin);
+    QVERIFY(demand.contains(QStringLiteral("interactive_display_demand")));
+    QVERIFY(!demand.contains(QStringLiteral("state_status")));
+    QVERIFY(main.contains(QStringLiteral("glob(\"/dev/input/event*\"")));
+    QVERIFY(main.contains(QStringLiteral("EVIOCGBIT(0, sizeof(types))")));
+    QVERIFY(main.contains(QStringLiteral("EV_ABS")));
+    QVERIFY(main.contains(QStringLiteral("EV_REL")));
+    QVERIFY(main.contains(QStringLiteral("handleSystemWake")));
+}
+
+void TestSubsystems::testAudioStopAcceptsOnlyTerminalDegradedState()
+{
+    FakeSubsystemRunner runner;
+    runner.terminalAudioStop = true;
+    SubsystemController controller(&runner);
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("profile"), {QStringLiteral("audio")},
+        QStringLiteral("audio")));
+    QVERIFY(controller.clearRequirements(
+        QStringLiteral("profile"), QStringLiteral("week")));
+    QCOMPARE(controller.state(QStringLiteral("audio")).value,
+             QStringLiteral("degraded"));
+    QCOMPARE(controller.state(QStringLiteral("audio")).reason,
+             QStringLiteral(
+                 "consumers-stopped;hardware-degraded:"
+                 "audio-collapse-offline-verified"));
+}
+
+void TestSubsystems::testWifiStopAcceptsOnlyMatchingTerminalPair()
+{
+    FakeSubsystemRunner runner;
+    runner.terminalWifiStop = true;
+    SubsystemController controller(&runner);
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("profile"), {QStringLiteral("wifi")},
+        QStringLiteral("wifi")));
+    QVERIFY(controller.clearRequirements(
+        QStringLiteral("profile"), QStringLiteral("week")));
+    QCOMPARE(controller.state(QStringLiteral("wifi")).value,
+             QStringLiteral("degraded"));
+    QCOMPARE(controller.state(QStringLiteral("wifi")).reason,
+             QStringLiteral(
+                 "consumers-stopped;hardware-degraded:"
+                 "wifi-collapse-offline-verified"));
+    QCOMPARE(controller.state(QStringLiteral("wifi")).hardwareReason,
+             QStringLiteral("wifi-collapse-offline-verified"));
+}
+
+void TestSubsystems::testModemStopAcceptsOnlyTerminalDegradedState()
+{
+    FakeSubsystemRunner runner;
+    runner.terminalModemStop = true;
+    SubsystemController controller(&runner);
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("profile"), {QStringLiteral("modem")},
+        QStringLiteral("lte")));
+    QVERIFY(controller.clearRequirements(
+        QStringLiteral("profile"), QStringLiteral("week")));
+    QCOMPARE(controller.state(QStringLiteral("modem")).value,
+             QStringLiteral("degraded"));
+    QCOMPARE(controller.state(QStringLiteral("modem")).reason,
+             QStringLiteral(
+                 "consumers-stopped;hardware-degraded:"
+                 "modem-collapse-offlining-verified"));
+}
+
+void TestSubsystems::testMismatchedDegradedStopRemainsFailure()
+{
+    FakeSubsystemRunner runner;
+    runner.terminalStopMismatch = QStringLiteral("audio");
+    SubsystemController controller(&runner);
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("profile"), {QStringLiteral("audio")},
+        QStringLiteral("audio")));
+    QVERIFY(!controller.clearRequirements(
+        QStringLiteral("profile"), QStringLiteral("week")));
+    QVERIFY(!controller.isActive(QStringLiteral("audio")));
+    QVERIFY(controller.isApplied(
+        QStringLiteral("profile"), QStringLiteral("audio")));
+    QVERIFY(!controller.diagnostics()
+                 .value(QStringLiteral("last_error")).toString()
+                 .isEmpty());
+}
+
+void TestSubsystems::testDegradedStopAllowlistRejectsPreOfflineFaults()
+{
+    const QMap<QString, QStringList> rejected = {
+        {QStringLiteral("wifi"), QStringList{
+            QStringLiteral("wcnss-state-not-offline"),
+            QStringLiteral("wlan-module-retained"),
+            QStringLiteral("wcnss-pil-release-unconfirmed"),
+            QStringLiteral("wcnss-pil-state-missing"),
+            QStringLiteral("wcnss-pil-reference-retained"),
+            QStringLiteral("missing"),
+            QStringLiteral("unknown")}},
+        {QStringLiteral("audio"), QStringList{
+            QStringLiteral("adsp-state-not-offline"),
+            QStringLiteral("audio-module-retained"),
+            QStringLiteral("adsp-pil-release-unconfirmed"),
+            QStringLiteral("adsp-pil-reference-retained"),
+            QStringLiteral("missing"),
+            QStringLiteral("unknown")}},
+        {QStringLiteral("modem"), QStringList{
+            QStringLiteral("modem-state-not-offline"),
+            QStringLiteral("modem-holder-retained"),
+            QStringLiteral("modem-pil-release-unconfirmed"),
+            QStringLiteral("missing"),
+            QStringLiteral("unknown")}}};
+    for (auto it = rejected.constBegin();
+         it != rejected.constEnd(); ++it) {
+        for (const QString &reason : it.value()) {
+            FakeSubsystemRunner runner;
+            if (it.key() == QLatin1String("wifi")) {
+                runner.terminalWifiStop = true;
+                runner.terminalWifiStopReason = reason;
+            } else if (it.key() == QLatin1String("audio")) {
+                runner.terminalAudioStop = true;
+                runner.terminalAudioStopReason = reason;
+            } else {
+                runner.terminalModemStop = true;
+                runner.terminalModemStopReason = reason;
+            }
+            SubsystemController controller(&runner);
+            QVERIFY(controller.setRequirements(
+                QStringLiteral("profile"), {it.key()},
+                QStringLiteral("terminal stop")));
+            QVERIFY(!controller.clearRequirements(
+                QStringLiteral("profile"),
+                QStringLiteral("reject pre-offline degraded")));
+            QVERIFY(controller.isApplied(
+                QStringLiteral("profile"), it.key()));
+            QCOMPARE(controller.state(it.key()).hardwareReason,
+                     reason);
+        }
+    }
+}
+
+void TestSubsystems::testFaultedHardwareRejectsRemainAfterExit()
+{
+    FakeSubsystemRunner runner;
+    runner.states[QStringLiteral("wifi")] = QStringLiteral("active");
+    runner.hardwareStates[QStringLiteral("wifi")] =
+        QStringLiteral("faulted");
+    runner.hardwareReasons[QStringLiteral("wifi")] =
+        QStringLiteral("stale-remain-after-exit");
+    runner.neverCompletes = QStringLiteral("wifi");
+    runner.deadlineMs = 25;
+    SubsystemController controller(&runner);
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("profile"), {QStringLiteral("wifi")},
+        QStringLiteral("wifi liveness")));
+    QTRY_VERIFY(controller.diagnostics()
+        .value(QStringLiteral("last_error")).toString()
+        .contains(QStringLiteral("start-verification-timeout")));
+    QVERIFY(!controller.isActive(QStringLiteral("wifi")));
+    QCOMPARE(controller.state(QStringLiteral("wifi")).value,
+             QStringLiteral("starting"));
+    QCOMPARE(controller.state(QStringLiteral("wifi")).hardwareValue,
+             QStringLiteral("transitioning"));
+}
+
+void TestSubsystems::testStaleActiveUnitUsesRestart()
+{
+    FakeSubsystemRunner runner;
+    runner.states[QStringLiteral("wifi")] = QStringLiteral("active");
+    runner.reasons[QStringLiteral("wifi")] =
+        QStringLiteral("stale-top-level");
+    runner.hardwareStates[QStringLiteral("wifi")] =
+        QStringLiteral("faulted");
+    runner.hardwareReasons[QStringLiteral("wifi")] =
+        QStringLiteral("stale-remain-after-exit");
+    SubsystemController controller(&runner);
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("profile"), {QStringLiteral("wifi")},
+        QStringLiteral("replace stale active unit")));
+    QTRY_VERIFY(controller.isApplied(
+        QStringLiteral("profile"), QStringLiteral("wifi")));
+    bool restarted = false;
+    for (const auto &command : runner.commands) {
+        if (command.first == QLatin1String("/bin/systemctl") &&
+            command.second.contains(QStringLiteral("--no-block")) &&
+            command.second.contains(QStringLiteral("restart")) &&
+            command.second.last() ==
+                QLatin1String("bolide-subsystem@wifi.service")) {
+            restarted = true;
+            break;
+        }
+    }
+    QVERIFY(restarted);
+
+    QFile source(QStringLiteral(
+        CMAKE_SOURCE_DIR "/src/subsystemcontroller.cpp"));
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    const QString contents =
+        QString::fromUtf8(source.readAll());
+    QVERIFY(contents.contains(
+        QStringLiteral(
+            "arguments.contains(QStringLiteral(\"restart\"))")));
+    QVERIFY(contents.contains(QStringLiteral("startDetached")));
+    QVERIFY(contents.contains(
+        QStringLiteral("constexpr int kStatusTimeoutMs = 5000")));
+}
+
+void TestSubsystems::testStartupClearsPreexistingSensorActivityBeforeDemand()
+{
+    FakeSubsystemRunner runner;
+    runner.states[QStringLiteral("sensors")] = QStringLiteral("active");
+    SubsystemController controller(&runner);
+
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("health"), {QStringLiteral("sensors")},
+        QStringLiteral("startup health demand")));
+    QTRY_VERIFY_WITH_TIMEOUT(controller.isInitialized(), 5000);
+    QVERIFY(controller.isApplied(
+        QStringLiteral("health"), QStringLiteral("sensors")));
+
+    const QString unit =
+        QStringLiteral("bolide-subsystem@sensors.service");
+    int stopIndex = -1;
+    int startIndex = -1;
+    for (int i = 0; i < runner.commands.size(); ++i) {
+        const auto &command = runner.commands.at(i);
+        if (command.first != QLatin1String("/bin/systemctl") ||
+            command.second.last() != unit) {
+            continue;
+        }
+        if (command.second.contains(QStringLiteral("stop")))
+            stopIndex = i;
+        if (command.second.contains(QStringLiteral("start")))
+            startIndex = i;
+    }
+    QVERIFY(stopIndex >= 0);
+    QVERIFY(startIndex > stopIndex);
+    QVERIFY(controller.isActive(QStringLiteral("sensors")));
+    QVERIFY(controller.diagnostics()
+                .value(QStringLiteral("sensor_startup_reset_complete"))
+                .toBool());
+}
+
+void TestSubsystems::testPolicyDemandGatesBundles()
+{
+    PowerProfile profile;
+    profile.processes.audio_enabled = false;
+    profile.processes.pulseaudio = ServiceState::Stopped;
+    QVERIFY(profileSubsystemRequirements(profile).isEmpty());
+
+    profile.radios.ble.state = RadioState::On;
+    profile.radios.ble.sync_mode = SyncMode::Interval;
+    QVERIFY(profileSubsystemRequirements(profile).isEmpty());
+
+    profile.radios.ble.sync_mode = SyncMode::Manual;
+    QVERIFY(profileSubsystemRequirements(profile).contains(
+        QStringLiteral("bluetooth")));
+
+    profile.radios.lte.state = LteState::CallsOnly;
+    QVERIFY(profileSubsystemRequirements(profile).contains(
+        QStringLiteral("modem")));
+
+    profile.sensors.gps = GpsMode::Periodic;
+    const QSet<QString> gpsRequirements =
+        profileSubsystemRequirements(profile);
+    QVERIFY(gpsRequirements.contains(QStringLiteral("gnss")));
+    QVERIFY(gpsRequirements.contains(QStringLiteral("sensors")));
+
+    HealthSettings health;
+    QVERIFY(healthSubsystemRequirements(health).contains(
+        QStringLiteral("sensors")));
+    health.enabled = false;
+    QVERIFY(healthSubsystemRequirements(health).isEmpty());
+}
+
+void TestSubsystems::testLeaseOwnsSubsystemUntilRelease()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    FakeSensorController sensor;
+    sensor.available << QStringLiteral("heart_rate");
+    SensorLeaseManager leases(&sensor);
+    leases.setSubsystemController(&controller);
+
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("health"), {QStringLiteral("sensors")},
+        QStringLiteral("health")));
+    const QString leaseId = leases.acquireLease(
+        QStringLiteral("client"), QStringLiteral("test"),
+        QStringLiteral("heart_rate"), 1000, 60000);
+    QVERIFY(!leaseId.isEmpty());
+
+    QVERIFY(controller.clearRequirements(
+        QStringLiteral("health"), QStringLiteral("health off")));
+    QVERIFY(controller.isActive(QStringLiteral("sensors")));
+    QVERIFY(leases.releaseLease(leaseId, QStringLiteral("client")));
+    QTRY_VERIFY(!controller.isActive(QStringLiteral("sensors")));
+    QCOMPARE(runner.states.value(QStringLiteral("sensors")),
+             QStringLiteral("inactive"));
+}
+
+void TestSubsystems::testRejectedLeaseCancelsSubsystemIntent()
+{
+    FakeSubsystemRunner runner;
+    runner.failStarts = QStringLiteral("sensors");
+    SubsystemController controller(&runner);
+    FakeSensorController sensor;
+    sensor.available << QStringLiteral("heart_rate");
+    SensorLeaseManager leases(&sensor);
+    leases.setSubsystemController(&controller);
+
+    const QString leaseId = leases.acquireLease(
+        QStringLiteral("client"), QStringLiteral("rejected"),
+        QStringLiteral("heart_rate"), 1000, 60000);
+    QVERIFY(leaseId.isEmpty());
+    QVERIFY(!controller.isActive(QStringLiteral("sensors")));
+    QVERIFY(controller.diagnostics()
+                .value(QStringLiteral("intended")).toObject().isEmpty());
+}
+
+void TestSubsystems::testSensorRouterClearsPreexistingStateBeforeLeases()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("health"), {QStringLiteral("sensors")},
+        QStringLiteral("health")));
+
+    PreActiveSensorController *created = nullptr;
+    SensorControllerRouter router(
+        &controller,
+        [&created](QObject *parent) -> SensorController * {
+            created = new PreActiveSensorController(parent);
+            return created;
+        },
+        0);
+    QVERIFY(created);
+    QVERIFY(router.isReady());
+    QVERIFY(created->quiesceCount > 0);
+    QCOMPARE(created->appliedIntervalMs(QStringLiteral("heart_rate")), 0);
+    QVERIFY(!created->intervalRequests.isEmpty());
+    QCOMPARE(created->intervalRequests.constFirst().second, 0);
+
+    SensorLeaseManager leases(&router);
+    leases.setSubsystemController(&controller);
+    const QString leaseId = leases.acquireLease(
+        QStringLiteral("client"), QStringLiteral("validated demand"),
+        QStringLiteral("heart_rate"), 5000, 60000);
+    QVERIFY(!leaseId.isEmpty());
+    QCOMPARE(created->appliedIntervalMs(QStringLiteral("heart_rate")), 5000);
+    QVERIFY(leases.releaseLease(leaseId, QStringLiteral("client")));
+    QCOMPARE(created->appliedIntervalMs(QStringLiteral("heart_rate")), 0);
+}
+
+void TestSubsystems::testSensorRouterRejectsFailedReplay()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("health"), {QStringLiteral("sensors")},
+        QStringLiteral("health")));
+    ReplayFailSensorController *created = nullptr;
+    SensorControllerRouter router(
+        &controller,
+        [&created](QObject *parent) -> SensorController * {
+            created = new ReplayFailSensorController(parent);
+            return created;
+        },
+        0);
+    QVERIFY(created);
+    QVERIFY(!router.isReady());
+    SensorConfig active;
+    active.heart_rate = SensorMode::High;
+    QVERIFY(!router.applyConfig(active));
+    created->finishDiscovery();
+    QVERIFY(!router.isReady());
+    QVERIFY(created->quiesceCount > 0);
+    QCOMPARE(created->appliedIntervalMs(QStringLiteral("heart_rate")), 0);
+}
+
+void TestSubsystems::testProfileReapplyKeepsActiveSensorLeases()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    QVERIFY(controller.setRequirements(QStringLiteral("health"),
+                                      {QStringLiteral("sensors")}, QStringLiteral("test")));
+    PreActiveSensorController *backend = nullptr;
+    SensorControllerRouter router(&controller, [&](QObject *parent) {
+        backend = new PreActiveSensorController(parent);
+        backend->available << QStringLiteral("step_count");
+        return backend;
+    }, 0);
+    QVERIFY(router.isReady());
+    SensorLeaseManager leases(&router);
+    leases.setSubsystemController(&controller);
+    const QString hr = leases.acquireLease(QStringLiteral("health"), QStringLiteral("burst"),
+                                           QStringLiteral("heart_rate"), 1000, 35000);
+    const QString steps = leases.acquireLease(QStringLiteral("health"), QStringLiteral("steps"),
+                                              QStringLiteral("step_count"), 300000, 600000);
+    QVERIFY(!hr.isEmpty());
+    QVERIFY(!steps.isEmpty());
+    backend->intervalRequests.clear();
+
+    // A docked display setting can reapply Week's all-off base sensor config.
+    QVERIFY(leases.applyProfileConfig(SensorConfig()));
+    for (const auto &request : backend->intervalRequests)
+        QVERIFY(request.second > 0);
+    QCOMPARE(router.appliedIntervalMs(QStringLiteral("heart_rate")), 1000);
+    QCOMPARE(router.appliedIntervalMs(QStringLiteral("step_count")), 300000);
+
+    QVERIFY(leases.releaseLease(hr));
+    QCOMPARE(router.appliedIntervalMs(QStringLiteral("heart_rate")), 0);
+    QCOMPARE(router.appliedIntervalMs(QStringLiteral("step_count")), 300000);
+}
+
+void TestSubsystems::testSensorRouterAcceptsLateDiscovery()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    DelayedSensorController *created = nullptr;
+    SensorControllerRouter router(
+        &controller,
+        [&created](QObject *parent) -> SensorController * {
+            created = new DelayedSensorController(parent);
+            return created;
+        },
+        0);
+
+    QCOMPARE(router.backendName(), QStringLiteral("backend_not_ready"));
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("health"), {QStringLiteral("sensors")},
+        QStringLiteral("health")));
+    QVERIFY(created);
+    QVERIFY(!router.isReady());
+    QCOMPARE(router.backendName(), QStringLiteral("backend_not_ready"));
+
+    created->finishDiscovery();
+    QVERIFY(router.isReady());
+    QCOMPARE(router.backendName(), QStringLiteral("fake"));
+    QVERIFY(router.isAvailable(QStringLiteral("heart_rate")));
+
+    created->ready = false;
+    created->notifyBackendChanged();
+    QVERIFY(!router.isReady());
+    QCOMPARE(router.backendName(), QStringLiteral("backend_not_ready"));
+    created->ready = true;
+    created->notifyBackendChanged();
+    QVERIFY(router.isReady());
+
+    QVERIFY(controller.clearRequirements(
+        QStringLiteral("health"), QStringLiteral("health off")));
+    QVERIFY(!router.isReady());
+    QCOMPARE(router.backendName(), QStringLiteral("backend_not_ready"));
+}
+
+void TestSubsystems::testRadioSyncWindowIsBoundedAndRetryable()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    RadioController radio(&controller);
+    QSignalSpy triggered(&radio, &RadioController::syncTriggered);
+    QSignalSpy windows(&radio, &RadioController::syncWindowChanged);
+
+    RadioConfig config;
+    config.ble.state = RadioState::On;
+    config.ble.sync_mode = SyncMode::Interval;
+    config.ble.interval_hours = 2;
+    config.ble.max_duration_minutes = 5;
+    QVERIFY(radio.applyConfig(config));
+
+    QVERIFY(QMetaObject::invokeMethod(
+        &radio, "onSyncTimer", Qt::DirectConnection));
+    QTRY_COMPARE(triggered.count(), 1);
+    QTRY_VERIFY(controller.isActive(QStringLiteral("bluetooth")));
+    QVERIFY(radio.diagnostics()
+                .value(QStringLiteral("sync_window_active")).toBool());
+    QCOMPARE(windows.last().at(0).toBool(), true);
+
+    radio.syncCompleted();
+    QVERIFY(!radio.diagnostics()
+                 .value(QStringLiteral("sync_requirement_requested"))
+                 .toBool());
+    QTRY_VERIFY(!controller.isActive(QStringLiteral("bluetooth")));
+    QVERIFY(!radio.diagnostics()
+                 .value(QStringLiteral("sync_window_active")).toBool());
+    QCOMPARE(windows.last().at(0).toBool(), false);
+
+    runner.failStarts = QStringLiteral("bluetooth");
+    QVERIFY(QMetaObject::invokeMethod(
+        &radio, "onSyncTimer", Qt::DirectConnection));
+    QCOMPARE(triggered.count(), 1);
+    QVERIFY(!controller.isActive(QStringLiteral("bluetooth")));
+    QVERIFY(!radio.diagnostics()
+                 .value(QStringLiteral("sync_window_active")).toBool());
+    QTRY_VERIFY(!radio.diagnostics()
+                 .value(QStringLiteral("last_error")).toString().isEmpty());
+
+    runner.failStarts.clear();
+    QVERIFY(controller.retryPending());
+    QCOMPARE(triggered.count(), 2);
+    QVERIFY(controller.isActive(QStringLiteral("bluetooth")));
+    QVERIFY(radio.diagnostics()
+                .value(QStringLiteral("sync_window_active")).toBool());
+
+    config.ble.state = RadioState::Off;
+    QVERIFY(radio.applyConfig(config));
+    QVERIFY(!controller.diagnostics()
+                 .value(QStringLiteral("retry_pending")).toBool());
+    QVERIFY(radio.diagnostics()
+                .value(QStringLiteral("sync_subsystem")).toString().isEmpty());
+}
+
+QTEST_MAIN(TestSubsystems)
+#include "tst_subsystems.moc"

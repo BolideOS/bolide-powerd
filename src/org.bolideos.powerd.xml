@@ -46,8 +46,46 @@
       <arg name="success" type="b" direction="out"/>
     </method>
 
+    <method name="PauseWorkout">
+      <arg name="success" type="b" direction="out"/>
+    </method>
+
+    <method name="ResumeWorkout">
+      <arg name="success" type="b" direction="out"/>
+    </method>
+
     <method name="StopWorkout">
       <arg name="success" type="b" direction="out"/>
+    </method>
+
+    <method name="GetWorkoutState">
+      <arg name="state" type="s" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QString"/>
+    </method>
+
+    <method name="GetRecentWorkouts">
+      <arg name="limit" type="i" direction="in"/>
+      <arg name="workouts" type="s" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QString"/>
+    </method>
+
+    <method name="GetWorkout">
+      <arg name="sessionId" type="s" direction="in"/>
+      <arg name="workout" type="s" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QString"/>
+    </method>
+
+    <method name="GetWorkoutSamples">
+      <arg name="sessionId" type="s" direction="in"/>
+      <arg name="offset" type="i" direction="in"/>
+      <arg name="limit" type="i" direction="in"/>
+      <arg name="replyJson" type="s" direction="out"/>
+    </method>
+
+    <method name="ImportWorkout">
+      <arg name="envelopeJson" type="s" direction="in"/>
+      <arg name="replyJson" type="s" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QString"/>
     </method>
 
     <method name="GetWorkoutProfiles">
@@ -94,6 +132,22 @@
       <arg name="sensorName" type="s" direction="in"/>
       <arg name="success" type="b" direction="out"/>
     </method>
+    <method name="AcquireSensorLease">
+      <arg name="sensorName" type="s" direction="in"/>
+      <arg name="minIntervalMs" type="i" direction="in"/>
+      <arg name="purpose" type="s" direction="in"/>
+      <arg name="ttlMs" type="i" direction="in"/>
+      <arg name="leaseId" type="s" direction="out"/>
+    </method>
+    <method name="RenewSensorLease">
+      <arg name="leaseId" type="s" direction="in"/>
+      <arg name="ttlMs" type="i" direction="in"/>
+      <arg name="success" type="b" direction="out"/>
+    </method>
+    <method name="ReleaseSensorLease">
+      <arg name="leaseId" type="s" direction="in"/>
+      <arg name="success" type="b" direction="out"/>
+    </method>
 
     <method name="GetAvailableSensors">
       <arg name="sensors" type="s" direction="out"/>
@@ -103,6 +157,55 @@
     <method name="GetActiveSensorGrants">
       <arg name="grants" type="s" direction="out"/>
       <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QString"/>
+    </method>
+    <method name="GetSensorDiagnostics">
+      <arg name="diagnostics" type="s" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QString"/>
+    </method>
+
+    <method name="ImportLegacyHealthBatch">
+      <arg name="batchJson" type="s" direction="in"/>
+      <arg name="replyJson" type="s" direction="out"/>
+    </method>
+    <method name="GetImportedHealthRecord">
+      <arg name="destinationId" type="s" direction="in"/>
+      <arg name="replyJson" type="s" direction="out"/>
+    </method>
+    <method name="GetImportedHealthRecords">
+      <arg name="kind" type="s" direction="in"/>
+      <arg name="offset" type="i" direction="in"/>
+      <arg name="limit" type="i" direction="in"/>
+      <arg name="replyJson" type="s" direction="out"/>
+    </method>
+
+    <method name="GetDisplayState">
+      <arg name="state" type="s" direction="out"/>
+    </method>
+    <method name="SetDisplayPolicy">
+      <arg name="policyJson" type="s" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="RequestDisplayState">
+      <arg name="on" type="b" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="AcquireDisplayInputLease">
+      <arg name="purpose" type="s" direction="in"/>
+      <arg name="ttlMs" type="i" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="RenewDisplayInputLease">
+      <arg name="leaseId" type="s" direction="in"/>
+      <arg name="ttlMs" type="i" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="ReleaseDisplayInputLease">
+      <arg name="leaseId" type="s" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="RequestInteractionBoost">
+      <arg name="durationMs" type="i" direction="in"/>
+      <arg name="accepted" type="b" direction="out"/>
     </method>
 
     <!-- Signals -->
@@ -119,6 +222,10 @@
     </signal>
 
     <signal name="WorkoutStopped"/>
+
+    <signal name="WorkoutStateChanged">
+      <arg name="stateJson" type="s"/>
+    </signal>
 
     <signal name="BatteryLevelChanged">
       <arg name="level" type="i"/>
@@ -138,6 +245,9 @@
 
     <signal name="SensorAccessReleased">
       <arg name="sensorName" type="s"/>
+    </signal>
+    <signal name="DisplayStateChanged">
+      <arg name="stateJson" type="s"/>
     </signal>
   </interface>
 </node>

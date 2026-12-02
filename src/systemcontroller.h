@@ -20,20 +20,18 @@ public:
     bool applyProcessConfig(const ProcessConfig &config);
     SystemConfig currentConfig() const;
 
-    bool setAlwaysOnDisplay(bool enabled);
-    bool setTiltToWake(bool enabled);
     bool setBackgroundSync(BackgroundSyncMode mode);
 
     // CPU control
     bool setCpuGovernor(CpuGovernor governor);
     bool setCpuMaxCores(int maxCores);
+    bool requestInteractionBoost(int durationMs);
     void triggerScreenBoost();
 
     // Process/service control
     bool setAudioModules(bool enabled);
 
     // Query availability
-    bool isMceAvailable() const;
     bool isSystemdAvailable() const;
 
     // Called by RadioController when radio state changes
@@ -50,16 +48,9 @@ signals:
     void processConfigApplied(const ProcessConfig &config);
 
 private:
-    bool setMceConfig(const QString &path, bool value);
-    bool controlSystemdService(const QString &service, bool start);
-    bool controlUserService(const QString &service, bool start);
-    bool callUserSystemd(const QString &method, const QString &unit, const QString &mode);
     bool writeSysfs(const QString &path, const QString &value);
     QString readSysfs(const QString &path);
     QString detectBestGovernor();
-
-    // MCE D-Bus interface for display control
-    QDBusInterface *m_mceRequest;
 
     // systemd D-Bus for system service control
     QDBusInterface *m_systemd;
@@ -69,7 +60,6 @@ private:
     ProcessConfig m_currentProcessConfig;
     
     // State tracking
-    bool m_mceAvailable;
     bool m_systemdAvailable;
     bool m_radiosEnabled;
 
@@ -78,6 +68,9 @@ private:
     CpuGovernor m_preBoostGovernor;
     int m_preBoostCores;
     bool m_boosting;
+    static constexpr int SCREEN_BOOST_DURATION_MS = 1000;
+
+    friend class TestControllers;
 };
 
 #endif // SYSTEMCONTROLLER_H

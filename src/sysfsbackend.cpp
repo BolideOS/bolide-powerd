@@ -64,26 +64,36 @@ void SysfsBackend::discoverSensors()
         }
     }
     
-    // Check for heart rate sensor (device-specific paths)
-    QStringList hrPaths = {
-        "/sys/class/misc/heartrate",
-        "/sys/devices/virtual/misc/heartrate",
-        "/sys/class/heart_rate/device"
-    };
-    
-    for (const QString &hrPath : hrPaths) {
-        if (QFile::exists(hrPath)) {
-            SysfsNode node;
-            node.path = hrPath;
-            node.available = true;
-            
-            if (QFile::exists(hrPath + "/enable")) {
-                node.enablePath = hrPath + "/enable";
+    QString hostname;
+    QFile hostnameFile(QStringLiteral("/etc/hostname"));
+    if (hostnameFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        hostname = QString::fromLocal8Bit(hostnameFile.readAll().trimmed());
+        hostnameFile.close();
+    }
+
+    // Beluga PPG is SensorFW/vendor-HAL backed. Do not reinterpret any
+    // unrelated sysfs value as heart rate on that platform.
+    if (hostname != QLatin1String("beluga")) {
+        QStringList hrPaths = {
+            "/sys/class/misc/heartrate",
+            "/sys/devices/virtual/misc/heartrate",
+            "/sys/class/heart_rate/device"
+        };
+
+        for (const QString &hrPath : hrPaths) {
+            if (QFile::exists(hrPath)) {
+                SysfsNode node;
+                node.path = hrPath;
+                node.available = true;
+
+                if (QFile::exists(hrPath + "/enable")) {
+                    node.enablePath = hrPath + "/enable";
+                }
+
+                m_sensors["heart_rate"] = node;
+                qDebug() << "SysfsBackend: Found heart rate sensor at" << hrPath;
+                break;
             }
-            
-            m_sensors["heart_rate"] = node;
-            qDebug() << "SysfsBackend: Found heart rate sensor at" << hrPath;
-            break;
         }
     }
     
@@ -156,53 +166,22 @@ QString SysfsBackend::findIioDeviceByName(const QString &name)
     return QString();
 }
 
-bool SysfsBackend::applyConfig(const SensorConfig &config)
+bool SysfsBackend::applyConfig(const SensorConfig &config,
+                              const QSet<QString> &leasedSensors)
 {
     qDebug() << "SysfsBackend: Applying sensor configuration";
     
     bool success = true;
     
-    // Accelerometer
-    if (config.accelerometer == SensorMode::Off) {
-        success &= enableSensor("accelerometer", false);
-    } else {
-        success &= enableSensor("accelerometer", true);
-    }
-    
-    // Gyroscope
-    if (config.gyroscope == SensorMode::Off) {
-        success &= enableSensor("gyroscope", false);
-    } else {
-        success &= enableSensor("gyroscope", true);
-    }
-    
-    // Heart rate
-    if (config.heart_rate == SensorMode::Off) {
-        success &= enableSensor("heart_rate", false);
-    } else {
-        success &= enableSensor("heart_rate", true);
-    }
-    
-    // Barometer
-    if (config.barometer == BaroMode::Off) {
-        success &= enableSensor("barometer", false);
-    } else {
-        success &= enableSensor("barometer", true);
-    }
-    
-    // Compass
-    if (config.compass == CompassMode::Off) {
-        success &= enableSensor("compass", false);
-    } else {
-        success &= enableSensor("compass", true);
-    }
-    
-    // Ambient light
-    if (config.ambient_light == AmbientLightMode::Off) {
-        success &= enableSensor("ambient_light", false);
-    } else {
-        success &= enableSensor("ambient_light", true);
-    }
+    const auto apply = [this, &leasedSensors](const QString &sensor, bool enable) {
+        return leasedSensors.contains(sensor) || enableSensor(sensor, enable);
+    };
+    success &= apply(QStringLiteral("accelerometer"), config.accelerometer != SensorMode::Off);
+    success &= apply(QStringLiteral("gyroscope"), config.gyroscope != SensorMode::Off);
+    success &= apply(QStringLiteral("heart_rate"), config.heart_rate != SensorMode::Off);
+    success &= apply(QStringLiteral("barometer"), config.barometer != BaroMode::Off);
+    success &= apply(QStringLiteral("compass"), config.compass != CompassMode::Off);
+    success &= apply(QStringLiteral("ambient_light"), config.ambient_light != AmbientLightMode::Off);
     
     // GPS - just log, can't control easily via sysfs
     if (config.gps != GpsMode::Off) {
@@ -332,12 +311,70 @@ QStringList SysfsBackend::availableSensors() const
 
 int SysfsBackend::lastHeartRate() const
 {
-    // Sysfs backend has no HR sensor paths on beluga (HR is via SensorFW only)
+    // Beluga HR is SensorFW/binder backed. Sysfs does not expose a value here.
     return -1;
 }
 
 qint64 SysfsBackend::lastStepCount() const
 {
-    // Sysfs backend has no step counter paths on beluga (steps via SensorFW only)
+    // Beluga's cumulative step counter is SensorFW/binder backed.
     return -1;
+}
+
+bool SysfsBackend::setSensorInterval(const QString &sensorName, int intervalMs)
+{
+    if (!m_sensors.contains(sensorName)) {
+        qWarning() << "SysfsBackend: no exact-interval support for" << sensorName;
+        return false;
+    }
+
+    if (intervalMs == 0) {
+        bool profileEnabled = false;
+        if (sensorName == QLatin1String("accelerometer"))
+            profileEnabled = m_currentConfig.accelerometer != SensorMode::Off;
+        else if (sensorName == QLatin1String("gyroscope"))
+            profileEnabled = m_currentConfig.gyroscope != SensorMode::Off;
+        else if (sensorName == QLatin1String("heart_rate"))
+            profileEnabled = m_currentConfig.heart_rate != SensorMode::Off;
+        else if (sensorName == QLatin1String("barometer"))
+            profileEnabled = m_currentConfig.barometer != BaroMode::Off;
+        else if (sensorName == QLatin1String("compass"))
+            profileEnabled = m_currentConfig.compass != CompassMode::Off;
+        else if (sensorName == QLatin1String("ambient_light"))
+            profileEnabled =
+                m_currentConfig.ambient_light != AmbientLightMode::Off;
+        return enableSensor(sensorName, profileEnabled);
+    }
+
+    // IIO interval tuning is not implemented for this fallback. Leaving an
+    // already-profile-enabled raw sensor running is safe, but claiming a new
+    // exact interval would be false.
+    if (intervalMs > 0) {
+        qWarning() << "SysfsBackend: exact interval" << intervalMs
+                   << "ms is unsupported for" << sensorName;
+        return false;
+    }
+    return false;
+}
+
+int SysfsBackend::appliedIntervalMs(const QString &sensorName) const
+{
+    Q_UNUSED(sensorName);
+    return 0;
+}
+
+SensorController::SensorReading SysfsBackend::lastHeartRateReading() const
+{
+    SensorReading result;
+    result.source = backendName();
+    result.fault = QStringLiteral("unsupported_on_beluga");
+    return result;
+}
+
+SensorController::SensorReading SysfsBackend::lastStepCountReading() const
+{
+    SensorReading result;
+    result.source = backendName();
+    result.fault = QStringLiteral("unsupported_on_beluga");
+    return result;
 }

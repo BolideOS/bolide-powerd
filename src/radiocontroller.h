@@ -5,7 +5,10 @@
 #include <QTimer>
 #include <QDBusInterface>
 #include <QTime>
+#include <QJsonObject>
 #include "profilemodel.h"
+
+class SubsystemController;
 
 class RadioController : public QObject
 {
@@ -14,6 +17,8 @@ class RadioController : public QObject
 
 public:
     explicit RadioController(QObject *parent = nullptr);
+    explicit RadioController(SubsystemController *subsystems,
+                             QObject *parent = nullptr);
     ~RadioController() override;
 
     bool applyConfig(const RadioConfig &config);
@@ -27,25 +32,37 @@ public:
 
     // Sync control
     void triggerSync();
+    QJsonObject diagnostics() const;
     bool isBleAvailable() const;
     bool isWifiAvailable() const;
     
     // Sleep mode (set by automation engine)
     void setSleepMode(bool sleeping);
+    void syncCompleted();
 
 signals:
     void radioError(const QString &radio, const QString &error);
     void syncTriggered();
+    void syncWindowChanged(bool active);
 
 private slots:
     void onSyncTimer();
+    void endSyncWindow();
+    void onSubsystemStateChanged(const QString &subsystem,
+                                 const QString &state,
+                                 const QString &reason);
 
 private:
     void setupSyncSchedule(const RadioEntry &bleConfig, const RadioEntry &wifiConfig);
     void stopSyncSchedule();
     QTime calculateNextWindowStart(const QString &startTime);
     int calculateIntervalMs(int hours);
+    QString syncSubsystem() const;
+    bool beginSyncWindow();
+    void startSyncWindow();
+    void stopSyncBundle();
 
+    SubsystemController *m_subsystems;
     QDBusInterface *m_bluezAdapter;
     QDBusInterface *m_bluezProperties;
     QDBusInterface *m_connmanManager;
@@ -54,6 +71,7 @@ private:
     QDBusInterface *m_neardManager;
     
     QTimer *m_syncTimer;
+    QTimer *m_syncWindowTimer;
     RadioConfig m_currentConfig;
     bool m_sleepMode;
     
@@ -61,6 +79,12 @@ private:
     bool m_bluezAvailable;
     bool m_connmanAvailable;
     bool m_neardAvailable;
+    bool m_manualBleRequested;
+    bool m_manualWifiRequested;
+    bool m_syncRequirementRequested;
+    bool m_syncWindowActive;
+    QString m_syncSubsystem;
+    QString m_lastSyncError;
 };
 
 #endif // RADIOCONTROLLER_H

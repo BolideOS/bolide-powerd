@@ -16,13 +16,20 @@ public:
     ~SysfsBackend() override;
 
     // SensorController interface
-    bool applyConfig(const SensorConfig &config) override;
+    bool applyConfig(const SensorConfig &config,
+                     const QSet<QString> &leasedSensors = {}) override;
     bool setSensorMode(const QString &sensorName, const QString &mode) override;
     SensorConfig currentConfig() const override;
     bool isAvailable(const QString &sensorName) const override;
     QStringList availableSensors() const override;
+    bool isReady() const override { return true; }
+    QString backendName() const override { return QStringLiteral("sysfs"); }
+    bool setSensorInterval(const QString &sensorName, int intervalMs) override;
+    int appliedIntervalMs(const QString &sensorName) const override;
     int lastHeartRate() const override;
     qint64 lastStepCount() const override;
+    SensorReading lastHeartRateReading() const override;
+    SensorReading lastStepCountReading() const override;
 
 private:
     struct SysfsNode {

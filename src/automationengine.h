@@ -25,6 +25,8 @@ public:
     // Workout control (called from D-Bus interface)
     bool startWorkout(const QString &workoutType);
     bool stopWorkout();
+    void setExternalWorkoutState(
+        bool active, const QString &workoutType = QString());
 
     // Sleep mode (used by RadioController)
     bool isSleepTime() const;

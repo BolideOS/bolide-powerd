@@ -5,6 +5,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QSet>
 
 class TestProfileManager : public QObject
 {
@@ -52,6 +53,11 @@ private slots:
     void testSaveAndLoadProfiles();
     void testSavePreservesActiveProfile();
     void testSavePreservesWorkoutProfiles();
+    void testLegacyDefaultActiveMigratesToWeek();
+    void testModifiedLegacyActiveIsPreserved();
+    void testMissingBuiltinsMergeWithoutDuplicates();
+    void testMissingWeekIsMerged();
+    void testLegacyWeekSamplingContractIsMerged();
     void testLoadFromNonExistentFile();
     void testLoadInvalidJson();
     void testLoadWithMissingActiveProfile();
@@ -120,7 +126,7 @@ void TestProfileManager::testLoadDefaultProfiles()
 void TestProfileManager::testDefaultProfileCount()
 {
     m_manager->loadDefaultProfiles();
-    QCOMPARE(m_manager->profiles().size(), 8);
+    QCOMPARE(m_manager->profiles().size(), 10);
 }
 
 void TestProfileManager::testDefaultProfileIds()
@@ -128,6 +134,9 @@ void TestProfileManager::testDefaultProfileIds()
     m_manager->loadDefaultProfiles();
     
     QStringList expectedIds = {
+        QStringLiteral("week"),
+        QStringLiteral("hike_balanced"),
+        QStringLiteral("max_battery"),
         QStringLiteral("ultra_saver_indoor"),
         QStringLiteral("ultra_saver_outdoor"),
         QStringLiteral("health_indoor"),
@@ -148,11 +157,35 @@ void TestProfileManager::testDefaultProfileIds()
 void TestProfileManager::testDefaultActiveProfile()
 {
     m_manager->loadDefaultProfiles();
-    QCOMPARE(m_manager->activeProfileId(), QStringLiteral("smartwatch_indoor"));
+    QCOMPARE(m_manager->activeProfileId(), QStringLiteral("week"));
     
     PowerProfile active = m_manager->activeProfile();
     QVERIFY(active.isValid());
-    QCOMPARE(active.id, QStringLiteral("smartwatch_indoor"));
+    QCOMPARE(active.id, QStringLiteral("week"));
+
+    QCOMPARE(active.sensors.accelerometer, SensorMode::Off);
+    QCOMPARE(active.sensors.gyroscope, SensorMode::Off);
+    QCOMPARE(active.sensors.heart_rate, SensorMode::Off);
+    QCOMPARE(active.sensors.gps, GpsMode::Off);
+    QCOMPARE(active.sensors.barometer, BaroMode::Off);
+    QCOMPARE(active.sensors.compass, CompassMode::Off);
+    QCOMPARE(active.sensors.ambient_light, AmbientLightMode::Off);
+    QCOMPARE(active.sampling.heart_rate.mode,
+             ProfileSamplingMode::TenMinuteBurst);
+    QCOMPARE(active.sampling.heart_rate.interval_minutes, 10);
+    QCOMPARE(active.sampling.heart_rate.interval_ms, 0);
+    QCOMPARE(active.sampling.step_counter.interval_minutes, 5);
+    QVERIFY(active.features.dedicated_step_counter);
+    QCOMPARE(active.radios.ble.state, RadioState::Off);
+    QCOMPARE(active.radios.wifi.state, RadioState::Off);
+    QVERIFY(!active.system.always_on_display);
+    QCOMPARE(active.system.background_sync, BackgroundSyncMode::Off);
+    QCOMPARE(active.cpu.governor, CpuGovernor::Schedutil);
+    QCOMPARE(active.cpu.max_cores, 1);
+    QVERIFY(active.cpu.screen_boost);
+    QVERIFY(!active.processes.audio_enabled);
+    QCOMPARE(active.processes.pulseaudio, ServiceState::Stopped);
+    QCOMPARE(active.processes.btsyncd, ServiceState::Stopped);
 }
 
 void TestProfileManager::testDefaultWorkoutProfiles()
@@ -165,7 +198,9 @@ void TestProfileManager::testDefaultWorkoutProfiles()
     QCOMPARE(workouts.value(QStringLiteral("treadmill")), QStringLiteral("health_indoor"));
     QCOMPARE(workouts.value(QStringLiteral("outdoor_run")), QStringLiteral("health_outdoor"));
     QCOMPARE(workouts.value(QStringLiteral("cycling")), QStringLiteral("performance_outdoor"));
-    QCOMPARE(workouts.value(QStringLiteral("hiking")), QStringLiteral("health_outdoor"));
+    QCOMPARE(workouts.value(QStringLiteral("hike")),
+             QStringLiteral("hike_balanced"));
+    QVERIFY(workouts.value(QStringLiteral("hiking")).isEmpty());
     QCOMPARE(workouts.value(QStringLiteral("ultra_hike")), QStringLiteral("ultra_saver_outdoor"));
 }
 
@@ -229,11 +264,21 @@ void TestProfileManager::testUpdateProfile()
     
     p.name = QStringLiteral("Updated");
     p.sensors.heart_rate = SensorMode::High;
+    p.sampling.heart_rate.mode =
+        ProfileSamplingMode::TenMinuteBurst;
+    p.sampling.heart_rate.interval_minutes = 10;
+    p.sampling.step_counter.interval_minutes = 5;
+    p.features.dedicated_step_counter = true;
     QVERIFY(m_manager->updateProfile(p));
     
     PowerProfile retrieved = m_manager->profile(QStringLiteral("test"));
     QCOMPARE(retrieved.name, QStringLiteral("Updated"));
     QCOMPARE(retrieved.sensors.heart_rate, SensorMode::High);
+    QCOMPARE(retrieved.sampling.heart_rate.mode,
+             ProfileSamplingMode::TenMinuteBurst);
+    QCOMPARE(retrieved.sampling.heart_rate.interval_minutes, 10);
+    QCOMPARE(retrieved.sampling.step_counter.interval_minutes, 5);
+    QVERIFY(retrieved.features.dedicated_step_counter);
 }
 
 void TestProfileManager::testUpdateNonExistentProfile()
@@ -404,7 +449,15 @@ void TestProfileManager::testClearWorkoutProfile()
 void TestProfileManager::testSaveAndLoadProfiles()
 {
     // Add some profiles
-    m_manager->addProfile(createTestProfile(QStringLiteral("p1"), QStringLiteral("Profile 1")));
+    PowerProfile p1 =
+        createTestProfile(
+            QStringLiteral("p1"), QStringLiteral("Profile 1"));
+    p1.sampling.heart_rate.mode =
+        ProfileSamplingMode::TenMinuteBurst;
+    p1.sampling.heart_rate.interval_minutes = 10;
+    p1.sampling.step_counter.interval_minutes = 5;
+    p1.features.dedicated_step_counter = true;
+    m_manager->addProfile(p1);
     m_manager->addProfile(createTestProfile(QStringLiteral("p2"), QStringLiteral("Profile 2")));
     m_manager->setActiveProfile(QStringLiteral("p2"));
     
@@ -416,15 +469,196 @@ void TestProfileManager::testSaveAndLoadProfiles()
     QVERIFY(newManager->loadProfiles());
     
     // Verify loaded state
-    QCOMPARE(newManager->profiles().size(), 2);
+    QCOMPARE(newManager->profiles().size(), 12);
     QVERIFY(newManager->hasProfile(QStringLiteral("p1")));
     QVERIFY(newManager->hasProfile(QStringLiteral("p2")));
     QCOMPARE(newManager->activeProfileId(), QStringLiteral("p2"));
     
-    PowerProfile p1 = newManager->profile(QStringLiteral("p1"));
-    QCOMPARE(p1.name, QStringLiteral("Profile 1"));
+    PowerProfile restoredP1 = newManager->profile(QStringLiteral("p1"));
+    QCOMPARE(restoredP1.name, QStringLiteral("Profile 1"));
+    QCOMPARE(restoredP1.sampling.heart_rate.mode,
+             ProfileSamplingMode::TenMinuteBurst);
+    QCOMPARE(restoredP1.sampling.heart_rate.interval_minutes, 10);
+    QCOMPARE(restoredP1.sampling.step_counter.interval_minutes, 5);
+    QVERIFY(restoredP1.features.dedicated_step_counter);
+    const QJsonObject serialized = restoredP1.toJson();
+    QVERIFY(serialized.value(QStringLiteral("sampling"))
+                .toObject().contains(QStringLiteral("heart_rate")));
+    QVERIFY(serialized.value(QStringLiteral("features"))
+                .toObject()
+                .value(QStringLiteral("dedicated_step_counter"))
+                .toBool());
     
     delete newManager;
+}
+
+void TestProfileManager::testLegacyDefaultActiveMigratesToWeek()
+{
+    m_manager->loadDefaultProfiles();
+    QVERIFY(m_manager->setActiveProfile(
+        QStringLiteral("smartwatch_indoor")));
+    QVERIFY(m_manager->saveProfiles());
+
+    ProfileManager reopened(m_tempDir->path());
+    QVERIFY(reopened.loadProfiles());
+    QCOMPARE(reopened.activeProfileId(), QStringLiteral("week"));
+}
+
+void TestProfileManager::testModifiedLegacyActiveIsPreserved()
+{
+    m_manager->loadDefaultProfiles();
+    PowerProfile modified =
+        m_manager->profile(QStringLiteral("smartwatch_indoor"));
+    modified.name = QStringLiteral("My Deliberate Smartwatch Profile");
+    QVERIFY(m_manager->updateProfile(modified));
+    QVERIFY(m_manager->setActiveProfile(
+        QStringLiteral("smartwatch_indoor")));
+    QVERIFY(m_manager->saveProfiles());
+
+    ProfileManager reopened(m_tempDir->path());
+    QVERIFY(reopened.loadProfiles());
+    QCOMPARE(reopened.activeProfileId(),
+             QStringLiteral("smartwatch_indoor"));
+    QCOMPARE(reopened.profile(QStringLiteral("smartwatch_indoor")).name,
+             QStringLiteral("My Deliberate Smartwatch Profile"));
+}
+
+void TestProfileManager::testMissingBuiltinsMergeWithoutDuplicates()
+{
+    m_manager->loadDefaultProfiles();
+    PowerProfile custom =
+        createTestProfile(QStringLiteral("custom"), QStringLiteral("Custom"));
+    QVERIFY(m_manager->addProfile(custom));
+    PowerProfile replacementWeek =
+        m_manager->profile(QStringLiteral("week"));
+    replacementWeek.name = QStringLiteral("Customized Week");
+    QVERIFY(m_manager->updateProfile(replacementWeek));
+    QVERIFY(m_manager->setActiveProfile(QStringLiteral("custom")));
+    QVERIFY(m_manager->saveProfiles());
+
+    QFile file(m_tempDir->filePath(QStringLiteral("profiles.json")));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    file.close();
+    QJsonObject root = document.object();
+    QJsonArray filtered;
+    for (const QJsonValue &value :
+         root.value(QStringLiteral("profiles")).toArray()) {
+        const QJsonObject profile = value.toObject();
+        if (profile.value(QStringLiteral("id")).toString() !=
+            QLatin1String("max_battery")) {
+            filtered.append(profile);
+        }
+    }
+    root[QStringLiteral("profiles")] = filtered;
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    file.close();
+
+    ProfileManager reopened(m_tempDir->path());
+    QVERIFY(reopened.loadProfiles());
+    QCOMPARE(reopened.profiles().size(), 11);
+    QCOMPARE(reopened.profile(QStringLiteral("week")).name,
+             QStringLiteral("Customized Week"));
+    QCOMPARE(reopened.activeProfileId(), QStringLiteral("custom"));
+    QSet<QString> ids;
+    for (const PowerProfile &profile : reopened.profiles()) {
+        QVERIFY2(!ids.contains(profile.id),
+                 qPrintable(QStringLiteral("Duplicate profile ") + profile.id));
+        ids.insert(profile.id);
+    }
+}
+
+void TestProfileManager::testMissingWeekIsMerged()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    ProfileManager defaults(dir.path());
+    defaults.loadDefaultProfiles();
+    QVERIFY(defaults.saveProfiles());
+
+    QFile file(dir.filePath(QStringLiteral("profiles.json")));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QJsonObject root =
+        QJsonDocument::fromJson(file.readAll()).object();
+    file.close();
+    QJsonArray filtered;
+    for (const QJsonValue &value :
+         root.value(QStringLiteral("profiles")).toArray()) {
+        if (value.toObject().value(QStringLiteral("id")).toString() !=
+            QLatin1String("week")) {
+            filtered.append(value);
+        }
+    }
+    root[QStringLiteral("profiles")] = filtered;
+    root[QStringLiteral("active_profile")] =
+        QStringLiteral("max_battery");
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    file.close();
+
+    ProfileManager reopened(dir.path());
+    QVERIFY(reopened.loadProfiles());
+    QVERIFY(reopened.hasProfile(QStringLiteral("week")));
+    QCOMPARE(reopened.activeProfileId(), QStringLiteral("max_battery"));
+}
+
+void TestProfileManager::testLegacyWeekSamplingContractIsMerged()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    ProfileManager defaults(dir.path());
+    defaults.loadDefaultProfiles();
+    QVERIFY(defaults.saveProfiles());
+
+    QFile file(dir.filePath(QStringLiteral("profiles.json")));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QJsonObject root =
+        QJsonDocument::fromJson(file.readAll()).object();
+    file.close();
+    QJsonArray profiles;
+    for (const QJsonValue &value :
+         root.value(QStringLiteral("profiles")).toArray()) {
+        QJsonObject profile = value.toObject();
+        if (profile.value(QStringLiteral("id")).toString() ==
+            QLatin1String("week")) {
+            profile.remove(QStringLiteral("sampling"));
+            profile.remove(QStringLiteral("features"));
+        }
+        profiles.append(profile);
+    }
+    root[QStringLiteral("profiles")] = profiles;
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    file.close();
+
+    ProfileManager reopened(dir.path());
+    QVERIFY(reopened.loadProfiles());
+    const PowerProfile week =
+        reopened.profile(QStringLiteral("week"));
+    QCOMPARE(week.sampling.heart_rate.mode,
+             ProfileSamplingMode::TenMinuteBurst);
+    QCOMPARE(week.sampling.heart_rate.interval_minutes, 10);
+    QCOMPARE(week.sampling.step_counter.interval_minutes, 5);
+    QVERIFY(week.features.dedicated_step_counter);
+    QVERIFY(reopened.saveProfiles());
+
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QJsonObject savedRoot =
+        QJsonDocument::fromJson(file.readAll()).object();
+    file.close();
+    for (const QJsonValue &value :
+         savedRoot.value(QStringLiteral("profiles")).toArray()) {
+        const QJsonObject profile = value.toObject();
+        if (profile.value(QStringLiteral("id")).toString() !=
+            QLatin1String("week")) {
+            continue;
+        }
+        QVERIFY(profile.contains(QStringLiteral("sampling")));
+        QVERIFY(profile.contains(QStringLiteral("features")));
+        return;
+    }
+    QFAIL("Week profile missing after migration save");
 }
 
 void TestProfileManager::testSavePreservesActiveProfile()
@@ -461,8 +695,8 @@ void TestProfileManager::testLoadFromNonExistentFile()
 {
     // Loading from empty directory should fall back to defaults
     QVERIFY(m_manager->loadProfiles());
-    QCOMPARE(m_manager->profiles().size(), 8); // Default profiles
-    QCOMPARE(m_manager->activeProfileId(), QStringLiteral("smartwatch_indoor"));
+    QCOMPARE(m_manager->profiles().size(), 10); // Default profiles
+    QCOMPARE(m_manager->activeProfileId(), QStringLiteral("week"));
 }
 
 void TestProfileManager::testLoadInvalidJson()
@@ -476,7 +710,7 @@ void TestProfileManager::testLoadInvalidJson()
     
     // Should fall back to defaults
     QVERIFY(!m_manager->loadProfiles()); // Returns false but loads defaults
-    QCOMPARE(m_manager->profiles().size(), 8);
+    QCOMPARE(m_manager->profiles().size(), 10);
 }
 
 void TestProfileManager::testLoadWithMissingActiveProfile()
