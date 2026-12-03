@@ -25,6 +25,7 @@ private slots:
     void testStaleHeartRateDeduplication();
     void testTenMinuteBurstReleasesLease();
     void testTenMinuteNoContactKeepsTenMinuteCadence();
+    void testTenMinuteNoContactFinishesAfterConfirmation();
     void testHighHeartRateWaitsForFreshSignalAndLeavesStepsActive();
     void testHighHeartRateTimesOutWithoutRetryAndStopsForWorkout();
     void testHighHeartRateDoesNotStreamWithoutSuspendSupport();
@@ -450,6 +451,42 @@ void TestHealthMonitor::testTenMinuteNoContactKeepsTenMinuteCadence()
                  .value(QStringLiteral("hr_cadence_seconds")).toInt(),
              600);
     QCOMPARE(leases.leaseCount(QStringLiteral("step_count")), 1);
+    monitor.stop();
+}
+
+void TestHealthMonitor::testTenMinuteNoContactFinishesAfterConfirmation()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    HealthStore store(dir.filePath(QStringLiteral("health.db")));
+    FakeSensorController controller;
+    controller.available << QStringLiteral("heart_rate")
+                         << QStringLiteral("step_count");
+    SensorLeaseManager leases(&controller);
+    HealthMonitor monitor(&store, &controller, &leases, dir.path());
+    useTestWakeAlarm(monitor, dir.path());
+    monitor.start();
+
+    monitor.startHeartRateBurst();
+    QCOMPARE(leases.leaseCount(QStringLiteral("heart_rate")), 1);
+    timespec boot{};
+    QVERIFY(::clock_gettime(CLOCK_BOOTTIME, &boot) == 0);
+    monitor.m_minuteHeartRateDeadlineMs =
+        static_cast<qint64>(boot.tv_sec) * 1000 +
+        boot.tv_nsec / 1000000 + 120000;
+    SensorController::SensorReading reading;
+    reading.source = QStringLiteral("sensorfw");
+    reading.timestampOrigin =
+        QStringLiteral("sensorfw_signal_observation");
+    reading.fault = QStringLiteral("no_contact");
+    reading.observedAtMs = QDateTime::currentMSecsSinceEpoch();
+    monitor.onMinuteHeartRateReading(reading);
+    QVERIFY(monitor.m_heartRateBurstActive);
+
+    monitor.m_heartRateAttemptStartedMs -= 5000;
+    monitor.onHeartRatePoll();
+    QVERIFY(!monitor.m_heartRateBurstActive);
+    QCOMPARE(leases.leaseCount(QStringLiteral("heart_rate")), 0);
     monitor.stop();
 }
 

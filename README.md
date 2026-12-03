@@ -82,8 +82,9 @@ sensor session; releasing the last lease still restores the base policy.
 Background health HR can additionally use `sampling_mode: "ten_minute_burst"`.
 That mode is not a ten-minute poll of a cached value: once every ten minutes it
 uses an absolute `CLOCK_BOOTTIME_ALARM` wake and a bounded suspend hold,
-acquires `hrmsensor`, reads until a quality-qualified BPM or 45-second timeout,
-and releases the sensor. The captured source observation timestamp, quality,
+acquires `hrmsensor`, accepts a quality-qualified BPM, stops after a confirmed
+five-second no-contact/off-wrist result, or times out after 45 seconds, then
+releases the sensor. The captured source observation timestamp, quality,
 backend, sequence, attempts and retries are persisted. A failed window is
 stored as `hr_miss` instead of being reported as a sample.
 

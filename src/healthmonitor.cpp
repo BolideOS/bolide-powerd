@@ -531,6 +531,7 @@ static constexpr int MINUTE_HR_LEASE_TTL_MS = MINUTE_HR_CAPTURE_MS + 5 * 1000;
 static constexpr int HR_BURST_POLL_INTERVAL_MS = 1000;
 static constexpr int HR_BURST_ATTEMPT_MS = 45 * 1000;
 static constexpr int HR_BURST_RETRY_DELAY_MS = 15 * 1000;
+static constexpr int HR_NO_CONTACT_CONFIRM_MS = 5 * 1000;
 static constexpr int HR_LEASE_TTL_MS = 60 * 1000;
 static constexpr int STEP_LEASE_TTL_MS = 30 * 60 * 1000;
 static constexpr int ACTIVITY_LEASE_TTL_MARGIN_MS = 5 * 1000;
@@ -543,6 +544,12 @@ static bool isQuietHeartRateMiss(const QString &reason)
         reason == QLatin1String("off_wrist") ||
         reason == QLatin1String("stale_or_duplicate") ||
         reason == QLatin1String("timeout");
+}
+
+static bool isConfirmedContactMiss(const QString &reason)
+{
+    return reason == QLatin1String("no_contact") ||
+        reason == QLatin1String("off_wrist");
 }
 
 static qint64 bootTimeMs()
@@ -1830,6 +1837,12 @@ void HealthMonitor::onMinuteHeartRateReading(
         finishHeartRateAttempt(true, QString());
     } else if (!reading.fault.isEmpty()) {
         m_heartRateLastFault = reading.fault;
+        if (isConfirmedContactMiss(reading.fault) &&
+            QDateTime::currentMSecsSinceEpoch() -
+                    m_heartRateAttemptStartedMs >=
+                HR_NO_CONTACT_CONFIRM_MS) {
+            finishHeartRateAttempt(false, reading.fault);
+        }
     }
 }
 
@@ -2031,8 +2044,11 @@ void HealthMonitor::onHeartRatePoll()
     else if (reading.valid)
         m_heartRateLastFault = QStringLiteral("stale_or_duplicate");
 
-    if (QDateTime::currentMSecsSinceEpoch() - m_heartRateAttemptStartedMs >=
-        currentHeartRateAttemptMs()) {
+    const qint64 elapsedMs =
+        QDateTime::currentMSecsSinceEpoch() - m_heartRateAttemptStartedMs;
+    if ((isConfirmedContactMiss(m_heartRateLastFault) &&
+         elapsedMs >= HR_NO_CONTACT_CONFIRM_MS) ||
+        elapsedMs >= currentHeartRateAttemptMs()) {
         finishHeartRateAttempt(false, m_heartRateLastFault.isEmpty()
             ? QStringLiteral("timeout") : m_heartRateLastFault);
     }
