@@ -192,8 +192,6 @@ private:
     void onMinuteHeartRateAlarm();
     void onMinuteHeartRateReading(const SensorController::SensorReading &reading);
     void recordHeartRateMiss(const QString &reason);
-    bool heartRateProbeAllowed() const;
-    void resumeHeartRateAfterActivity();
     bool acceptHeartRateReading(const SensorController::SensorReading &reading);
     bool ensureStepLease();
     void loadStepCounterState();
@@ -277,8 +275,6 @@ private:
     int m_lastHeartRateQuality;
     int m_heartRateMissCount;
     int m_heartRateDuplicateCount;
-    int m_consecutiveQuietHeartRateMisses;
-    qint64 m_quietHeartRateBackoffUntilMs;
 
     clockid_t m_minuteHeartRateClock = CLOCK_BOOTTIME_ALARM;
     int m_minuteHeartRateFd = -1;

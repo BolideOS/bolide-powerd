@@ -532,8 +532,6 @@ static constexpr int HR_BURST_POLL_INTERVAL_MS = 1000;
 static constexpr int HR_BURST_ATTEMPT_MS = 45 * 1000;
 static constexpr int HR_BURST_RETRY_DELAY_MS = 15 * 1000;
 static constexpr int HR_LEASE_TTL_MS = 60 * 1000;
-static constexpr int HR_QUIET_MISS_BACKOFF_THRESHOLD = 2;
-static constexpr int HR_QUIET_PROBE_INTERVAL_MS = 60 * 60 * 1000;
 static constexpr int STEP_LEASE_TTL_MS = 30 * 60 * 1000;
 static constexpr int ACTIVITY_LEASE_TTL_MARGIN_MS = 5 * 1000;
 static constexpr int TEN_MINUTE_HR_WAKE_TIMEOUT_MS =
@@ -631,8 +629,6 @@ HealthMonitor::HealthMonitor(HealthStore *store, SensorController *sensors,
     , m_lastHeartRateQuality(-1)
     , m_heartRateMissCount(0)
     , m_heartRateDuplicateCount(0)
-    , m_consecutiveQuietHeartRateMisses(0)
-    , m_quietHeartRateBackoffUntilMs(0)
 {
     m_sampleTimer->setTimerType(Qt::CoarseTimer);
     m_stepTimer->setTimerType(Qt::CoarseTimer);
@@ -806,12 +802,6 @@ void HealthMonitor::applySettings(const HealthSettings &settings)
         activityConfigToJson(m_settings.activity) !=
         activityConfigToJson(settings.activity);
     m_settings = settings;
-    if (!settings.enabled || !settings.heartRate.enabled ||
-        settings.heartRate.samplingMode !=
-            QLatin1String("ten_minute_burst")) {
-        m_consecutiveQuietHeartRateMisses = 0;
-        m_quietHeartRateBackoffUntilMs = 0;
-    }
     configureActivityClassifier();
     emit settingsChanged(m_settings);
 
@@ -1542,7 +1532,7 @@ void HealthMonitor::collectHeartRateSample()
 
 void HealthMonitor::startHeartRateBurst()
 {
-    if (m_heartRateBurstActive || !heartRateProbeAllowed())
+    if (m_heartRateBurstActive)
         return;
     m_heartRateAttempt = 0;
     if (!m_sensorLeases) {
@@ -1992,7 +1982,6 @@ void HealthMonitor::acceptStepReading(
         sample.metadata[QStringLiteral("local_day")] = today;
         m_sampleBuffer.append(sample);
         recordActivitySteps(now, delta);
-        resumeHeartRateAfterActivity();
         emit healthDataUpdated(QStringLiteral("steps"));
     }
 
@@ -2175,8 +2164,6 @@ bool HealthMonitor::acceptHeartRateReading(
     m_lastHeartRateSessionMarker = reading.sessionMarker;
     m_lastHeartRateSequence = reading.sequence;
     m_lastHeartRateQuality = reading.quality;
-    m_consecutiveQuietHeartRateMisses = 0;
-    m_quietHeartRateBackoffUntilMs = 0;
 
     HealthStore::Sample sample;
     sample.ts = sourceTs > 0
@@ -2233,25 +2220,6 @@ bool HealthMonitor::acceptHeartRateReading(
 
 void HealthMonitor::recordHeartRateMiss(const QString &reason)
 {
-    const bool tenMinuteBurst =
-        m_settings.heartRate.samplingMode ==
-            QLatin1String("ten_minute_burst");
-    const bool quietMiss = isQuietHeartRateMiss(reason);
-    if (tenMinuteBurst && quietMiss) {
-        ++m_consecutiveQuietHeartRateMisses;
-        if (m_consecutiveQuietHeartRateMisses >=
-            HR_QUIET_MISS_BACKOFF_THRESHOLD) {
-            const qint64 now = bootTimeMs();
-            if (now >= 0) {
-                m_quietHeartRateBackoffUntilMs =
-                    now + HR_QUIET_PROBE_INTERVAL_MS;
-            }
-        }
-    } else {
-        m_consecutiveQuietHeartRateMisses = 0;
-        m_quietHeartRateBackoffUntilMs = 0;
-    }
-
     ++m_heartRateMissCount;
     m_lastHeartRateQuality = 2;
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
@@ -2270,60 +2238,11 @@ void HealthMonitor::recordHeartRateMiss(const QString &reason)
     sample.metadata[QStringLiteral("cadence_ms")] =
         m_settings.usesMinuteHeartRateBurst() ? MINUTE_HR_INTERVAL_MS
                                               : TEN_MINUTE_HR_INTERVAL_MS;
-    sample.metadata[QStringLiteral("quiet_miss")] = quietMiss;
-    sample.metadata[QStringLiteral("consecutive_quiet_misses")] =
-        m_consecutiveQuietHeartRateMisses;
-    sample.metadata[QStringLiteral("quiet_backoff_active")] =
-        m_quietHeartRateBackoffUntilMs > 0;
-    sample.metadata[QStringLiteral("effective_probe_cadence_ms")] =
-        m_quietHeartRateBackoffUntilMs > 0
-            ? HR_QUIET_PROBE_INTERVAL_MS
-            : TEN_MINUTE_HR_INTERVAL_MS;
+    sample.metadata[QStringLiteral("quiet_miss")] =
+        isQuietHeartRateMiss(reason);
     m_sampleBuffer.append(sample);
     ensureFlushTimer();
     emit healthDataUpdated(QStringLiteral("hr_miss"));
-}
-
-bool HealthMonitor::heartRateProbeAllowed() const
-{
-    if (m_settings.heartRate.samplingMode !=
-        QLatin1String("ten_minute_burst") ||
-        m_quietHeartRateBackoffUntilMs <= 0) {
-        return true;
-    }
-    const qint64 now = bootTimeMs();
-    return now < 0 || now >= m_quietHeartRateBackoffUntilMs;
-}
-
-void HealthMonitor::resumeHeartRateAfterActivity()
-{
-    if (m_consecutiveQuietHeartRateMisses == 0 &&
-        m_quietHeartRateBackoffUntilMs == 0) {
-        return;
-    }
-
-    m_consecutiveQuietHeartRateMisses = 0;
-    m_quietHeartRateBackoffUntilMs = 0;
-    if (!m_running || !m_settings.enabled ||
-        !m_settings.heartRate.enabled || m_workoutActive ||
-        m_heartRateBurstActive || m_minuteHeartRateWakeHeld ||
-        m_minuteHeartRateFd < 0) {
-        return;
-    }
-
-    const qint64 now = bootTimeMs();
-    if (now < 0)
-        return;
-    m_nextMinuteHeartRateMs = now;
-    armMinuteHeartRateAlarm(now);
-    if (m_sensorLeases) {
-        QJsonObject details;
-        details[QStringLiteral("reason")] =
-            QStringLiteral("fresh_step_evidence");
-        m_sensorLeases->recordAudit(
-            QStringLiteral("hr_quiet_backoff_resumed"),
-            QStringLiteral("heart_rate"), details);
-    }
 }
 
 bool HealthMonitor::ensureStepLease()
@@ -2476,16 +2395,6 @@ QJsonObject HealthMonitor::diagnostics() const
     result[QStringLiteral("hr_misses")] = m_heartRateMissCount;
     result[QStringLiteral("hr_duplicates_rejected")] =
         m_heartRateDuplicateCount;
-    result[QStringLiteral("hr_consecutive_quiet_misses")] =
-        m_consecutiveQuietHeartRateMisses;
-    result[QStringLiteral("hr_quiet_backoff_active")] =
-        m_quietHeartRateBackoffUntilMs > 0;
-    const qint64 now = bootTimeMs();
-    result[QStringLiteral("hr_next_quiet_probe_in_ms")] =
-        m_quietHeartRateBackoffUntilMs > 0 && now >= 0
-            ? qMax<qint64>(
-                0, m_quietHeartRateBackoffUntilMs - now)
-            : 0;
     result[QStringLiteral("last_hr_source_ts_ms")] =
         m_lastHeartRateSourceTs;
     result[QStringLiteral("last_hr_backend_generation")] =

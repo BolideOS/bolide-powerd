@@ -24,7 +24,7 @@ private slots:
     void testTenMinuteWakeUnavailableIsExplicit();
     void testStaleHeartRateDeduplication();
     void testTenMinuteBurstReleasesLease();
-    void testTenMinuteNoContactBackoffResumesOnSteps();
+    void testTenMinuteNoContactKeepsTenMinuteCadence();
     void testHighHeartRateWaitsForFreshSignalAndLeavesStepsActive();
     void testHighHeartRateTimesOutWithoutRetryAndStopsForWorkout();
     void testHighHeartRateDoesNotStreamWithoutSuspendSupport();
@@ -405,7 +405,7 @@ void TestHealthMonitor::testTenMinuteBurstReleasesLease()
     monitor.stop();
 }
 
-void TestHealthMonitor::testTenMinuteNoContactBackoffResumesOnSteps()
+void TestHealthMonitor::testTenMinuteNoContactKeepsTenMinuteCadence()
 {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -434,26 +434,16 @@ void TestHealthMonitor::testTenMinuteNoContactBackoffResumesOnSteps()
     monitor.finishHeartRateAttempt(false, QStringLiteral("no_contact"));
     QVERIFY(!monitor.m_heartRateBurstActive);
     QVERIFY(!monitor.m_heartRateRetryTimer->isActive());
-    QCOMPARE(monitor.m_consecutiveQuietHeartRateMisses, 1);
-    QCOMPARE(monitor.m_quietHeartRateBackoffUntilMs, qint64(0));
-
     monitor.startHeartRateBurst();
     QCOMPARE(leases.leaseCount(QStringLiteral("heart_rate")), 1);
     monitor.finishHeartRateAttempt(false, QStringLiteral("no_contact"));
-    QVERIFY(monitor.m_quietHeartRateBackoffUntilMs > 0);
-    QCOMPARE(monitor.m_consecutiveQuietHeartRateMisses, 2);
-    QVERIFY(monitor.diagnostics()
-                .value(QStringLiteral("hr_quiet_backoff_active")).toBool());
-    monitor.startHeartRateBurst();
-    QCOMPARE(leases.leaseCount(QStringLiteral("heart_rate")), 0);
+    QVERIFY(!monitor.m_heartRateBurstActive);
 
-    controller.stepCount.value = 26;
-    controller.stepCount.sourceTimestampMs =
-        QDateTime::currentMSecsSinceEpoch() + 1000;
-    monitor.onStepCountReadingAvailable(controller.stepCount);
-    QCOMPARE(monitor.m_consecutiveQuietHeartRateMisses, 0);
-    QCOMPARE(monitor.m_quietHeartRateBackoffUntilMs, qint64(0));
-    QTRY_COMPARE(leases.leaseCount(QStringLiteral("heart_rate")), 1);
+    monitor.startHeartRateBurst();
+    QCOMPARE(leases.leaseCount(QStringLiteral("heart_rate")), 1);
+    QCOMPARE(monitor.diagnostics()
+                 .value(QStringLiteral("hr_cadence_seconds")).toInt(),
+             600);
     QCOMPARE(leases.leaseCount(QStringLiteral("step_count")), 1);
     monitor.stop();
 }

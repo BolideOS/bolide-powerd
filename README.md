@@ -87,11 +87,11 @@ and releases the sensor. The captured source observation timestamp, quality,
 backend, sequence, attempts and retries are persisted. A failed window is
 stored as `hr_miss` instead of being reported as a sample.
 
-No-contact, off-wrist, timeout and stale-sample misses are not retried. After
-two consecutive quiet misses, PPG probes back off to once per hour while the
-ten-minute alarm remains active for step recovery. Fresh positive step
-evidence clears the backoff and arms an immediate bounded HR probe. Transient
-backend failures retain one retry, and workout HR is unchanged.
+No-contact, off-wrist, timeout and stale-sample misses are not retried in the
+same ten-minute window. The next absolute ten-minute alarm remains scheduled,
+so the watch attempts one bounded HR capture every ten minutes and spends the
+remainder in suspend. Transient backend failures retain one retry, and workout
+HR is unchanged.
 
 ### Adaptive activity-gated health sampling
 
