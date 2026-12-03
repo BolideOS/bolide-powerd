@@ -2055,6 +2055,11 @@ void HealthMonitor::finishHeartRateAttempt(bool success, const QString &reason)
         m_adaptiveHrWakeStartedMs = 0;
     }
     const bool minute = m_settings.usesMinuteHeartRateBurst();
+    const bool preserveScheduledCadence =
+        !minute && !isFastHeartRatePending() &&
+        m_healthWakeIntervalMs == TEN_MINUTE_HR_INTERVAL_MS;
+    const qint64 scheduledHeartRateDeadlineMs =
+        m_nextMinuteHeartRateMs;
     bool sensorReleased = true;
     if (m_sensorLeases && !m_heartRateLeaseId.isEmpty())
         sensorReleased =
@@ -2096,6 +2101,11 @@ void HealthMonitor::finishHeartRateAttempt(bool success, const QString &reason)
         m_adaptiveCooldownUntilMs =
             QDateTime::currentMSecsSinceEpoch() +
             m_settings.activity.cooldownSeconds * 1000LL;
+        if (preserveScheduledCadence &&
+            scheduledHeartRateDeadlineMs > 0) {
+            m_nextMinuteHeartRateMs =
+                scheduledHeartRateDeadlineMs;
+        }
     } else if (m_pendingAdaptiveActivation) {
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         m_pendingAdaptiveActivation = false;

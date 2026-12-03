@@ -429,11 +429,16 @@ void TestHealthMonitor::testTenMinuteNoContactKeepsTenMinuteCadence()
         QStringLiteral("sensorfw_signal_observation");
     monitor.onStepCountReadingAvailable(controller.stepCount);
 
+    const qint64 scheduledDeadline =
+        monitor.m_nextMinuteHeartRateMs;
     monitor.startHeartRateBurst();
     QCOMPARE(leases.leaseCount(QStringLiteral("heart_rate")), 1);
     monitor.finishHeartRateAttempt(false, QStringLiteral("no_contact"));
     QVERIFY(!monitor.m_heartRateBurstActive);
     QVERIFY(!monitor.m_heartRateRetryTimer->isActive());
+    QCOMPARE(monitor.m_nextMinuteHeartRateMs,
+             scheduledDeadline);
+
     monitor.startHeartRateBurst();
     QCOMPARE(leases.leaseCount(QStringLiteral("heart_rate")), 1);
     monitor.finishHeartRateAttempt(false, QStringLiteral("no_contact"));
