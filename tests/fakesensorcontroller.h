@@ -47,6 +47,16 @@ public:
         return available.toList();
     }
 
+    MotionGateCapabilities motionGateCapabilities() const override
+    {
+        return motionGateCapabilitiesValue;
+    }
+
+    MotionGateReading lastMotionGateReading() const override
+    {
+        return motionGateReadingValue;
+    }
+
     bool isReady() const override
     {
         return ready;
@@ -95,6 +105,11 @@ public:
         return stepCount;
     }
 
+    SensorReading lastAccelerometerReading() const override
+    {
+        return accelerometer;
+    }
+
     SensorReading lastGpsReading() const override
     {
         return gps;
@@ -110,14 +125,28 @@ public:
         emit backendChanged(backendName());
     }
 
+    void notifyStepCount(const SensorReading &reading)
+    {
+        emit stepCountReadingAvailable(reading);
+    }
+
+    void notifyAccelerometer(const SensorReading &reading)
+    {
+        accelerometer = reading;
+        emit accelerometerReadingAvailable(reading);
+    }
+
     bool ready = true;
     QSet<QString> available;
     QMap<QString, int> appliedIntervals;
     QList<QPair<QString, int>> intervalRequests;
     SensorReading heartRate;
     SensorReading stepCount;
+    SensorReading accelerometer;
     SensorReading gps;
     SensorReading barometer;
+    MotionGateCapabilities motionGateCapabilitiesValue;
+    MotionGateReading motionGateReadingValue;
     int profileApplyCount = 0;
     bool failNextIntervalApply = false;
 

@@ -3,7 +3,9 @@
 #include <QDBusConnection>
 #include <QDBusError>
 #include <QDBusMessage>
+#include <QDBusArgument>
 #include <QDBusPendingCallWatcher>
+#include <QDBusReply>
 #include <QDBusVirtualObject>
 #include <QElapsedTimer>
 #include <QDir>
@@ -247,6 +249,23 @@ public:
                 QLatin1String("local.StepCounterSensor")) {
             return false;
         }
+        if (message.member() == QLatin1String("emitStepCounter")) {
+            const qulonglong timestamp =
+                message.arguments().value(0).toULongLong();
+            const quint32 value =
+                message.arguments().value(1).toUInt();
+            QDBusMessage signal = QDBusMessage::createSignal(
+                message.path(), message.interface(),
+                QStringLiteral("StepCounterChanged"));
+            QDBusArgument step;
+            step.beginStructure();
+            step << timestamp << value;
+            step.endStructure();
+            signal << QVariant::fromValue(step);
+            return connection.send(message.createReply(
+                       QVariantList{QVariant::fromValue(
+                           connection.send(signal))}));
+        }
         if (message.member() == QLatin1String("start")) {
             const int sessionId =
                 message.arguments().value(0).toInt();
@@ -489,6 +508,7 @@ private slots:
     void nonresponsiveOwnerIsBoundedWithoutIntrospection();
     void replacementOwnerRejectsLateDiscovery();
     void sensorDataSocketAttachesBeforeStartAndReattaches();
+    void stepCounterSignalUsesRegisteredDbusType();
     void unavailableSensorDataSocketReleasesWithoutStart();
     void truncatedSensorDataSocketReleasesWithoutStart();
     void releaseFalsePreventsSecondSession();
@@ -564,8 +584,12 @@ void TestSensorFwDbus::replacementOwnerRejectsLateDiscovery()
     QVERIFY(fixtures[current]->replyWith(
         QStringList{QStringLiteral("stepcountersensor")}));
     QTRY_VERIFY_WITH_TIMEOUT(backend.isReady(), 1000);
-    QCOMPARE(backend.availableSensors(),
-             QStringList{QStringLiteral("step_count")});
+    QSet<QString> available;
+    for (const QString &sensor : backend.availableSensors())
+        available.insert(sensor);
+    QCOMPARE(available,
+             QSet<QString>({QStringLiteral("step_count"),
+                            QStringLiteral("heart_rate")}));
     QCOMPARE(oldFixture.introspectionRequests + newFixture.introspectionRequests, 0);
     QTRY_VERIFY_WITH_TIMEOUT(
         backend.findChildren<QDBusPendingCallWatcher *>().isEmpty(), 1000);
@@ -620,6 +644,58 @@ void TestSensorFwDbus::sensorDataSocketAttachesBeforeStartAndReattaches()
     QCOMPARE(service.sessionRequests(), 2);
     QCOMPARE(service.startRequests(), 2);
 
+}
+
+void TestSensorFwDbus::stepCounterSignalUsesRegisteredDbusType()
+{
+    ScopedSensorSocketRoot socketRoot;
+    QVERIFY(socketRoot.isValid());
+    LocalSensorPeer peer(socketRoot.socketPath());
+    peer.start();
+    QTRY_VERIFY_WITH_TIMEOUT(peer.ready(), 1000);
+    QVERIFY(!peer.listenFailed());
+
+    ThreadedSensorService service(
+        QStringLiteral("sensorfw-step-signal-owner"), &peer);
+    service.start();
+    QTRY_VERIFY_WITH_TIMEOUT(service.ready(), 1000);
+    QVERIFY(!service.failed());
+
+    ScopedDbusConnection client(
+        QStringLiteral("sensorfw-step-signal-client"));
+    QVERIFY(client.isConnected());
+    SensorFwBackend backend(client.connection());
+    QTRY_VERIFY_WITH_TIMEOUT(backend.isReady(), 1000);
+    QVERIFY(backend.setSensorInterval(
+        QStringLiteral("step_count"), 300000));
+    QTRY_VERIFY_WITH_TIMEOUT(peer.attached(), 1000);
+
+    QList<SensorController::SensorReading> readings;
+    connect(
+        &backend, &SensorController::stepCountReadingAvailable,
+        [&readings](const SensorController::SensorReading &reading) {
+            readings.append(reading);
+        });
+    QDBusMessage request = QDBusMessage::createMethodCall(
+        kService,
+        QStringLiteral("/SensorManager/stepcountersensor"),
+        QStringLiteral("local.StepCounterSensor"),
+        QStringLiteral("emitStepCounter"));
+    request << qulonglong(123456789) << quint32(42);
+    const QDBusReply<bool> reply = client.connection().call(request);
+    QVERIFY2(reply.isValid(), qPrintable(reply.error().message()));
+    QVERIFY(reply.value());
+
+    QTRY_VERIFY_WITH_TIMEOUT(!readings.isEmpty(), 1000);
+    const SensorController::SensorReading reading = readings.first();
+    QVERIFY(reading.valid);
+    QVERIFY(reading.fresh);
+    QCOMPARE(reading.value, 42.0);
+    QVERIFY(reading.sourceTimestampMs > 0);
+    QVERIFY(QDateTime::currentMSecsSinceEpoch() -
+                reading.sourceTimestampMs < 1000);
+    QCOMPARE(reading.timestampOrigin,
+             QStringLiteral("sensorfw_signal_observation"));
 }
 
 void TestSensorFwDbus::unavailableSensorDataSocketReleasesWithoutStart()

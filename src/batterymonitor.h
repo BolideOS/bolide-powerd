@@ -37,6 +37,7 @@ public:
     void start();
     void stop();
     void startChargerObserver();
+    void refreshForHealthGate();
     QJsonObject chargerObservationDiagnostics() const;
 
     int level() const;

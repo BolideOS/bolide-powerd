@@ -334,10 +334,26 @@ bool HealthStore::createTables()
         "CREATE TABLE IF NOT EXISTS step_counter_state ("
         "  source TEXT PRIMARY KEY,"
         "  counter INTEGER NOT NULL,"
+        "  hardware_counter INTEGER NOT NULL DEFAULT -1,"
+        "  boot_id TEXT NOT NULL DEFAULT '',"
         "  source_ts INTEGER NOT NULL,"
         "  local_day TEXT NOT NULL,"
         "  updated_at INTEGER NOT NULL"
         ")");
+    if (!columnExists(
+            QStringLiteral("step_counter_state"),
+            QStringLiteral("hardware_counter"))) {
+        ok &= exec(
+            "ALTER TABLE step_counter_state "
+            "ADD COLUMN hardware_counter INTEGER NOT NULL DEFAULT -1");
+    }
+    if (!columnExists(
+            QStringLiteral("step_counter_state"),
+            QStringLiteral("boot_id"))) {
+        ok &= exec(
+            "ALTER TABLE step_counter_state "
+            "ADD COLUMN boot_id TEXT NOT NULL DEFAULT ''");
+    }
 
     return ok;
 }
@@ -427,10 +443,13 @@ bool HealthStore::writeSamplesInternal(
         sqlite3_stmt *stateStmt = nullptr;
         int rc = sqlite3_prepare_v2(m_db,
             "INSERT INTO step_counter_state "
-            "(source, counter, source_ts, local_day, updated_at) "
-            "VALUES (?, ?, ?, ?, ?) "
+            "(source, counter, hardware_counter, boot_id, source_ts, local_day, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(source) DO UPDATE SET "
-            "counter=excluded.counter, source_ts=excluded.source_ts, "
+            "counter=excluded.counter, "
+            "hardware_counter=excluded.hardware_counter, "
+            "boot_id=excluded.boot_id, "
+            "source_ts=excluded.source_ts, "
             "local_day=excluded.local_day, updated_at=excluded.updated_at",
             -1, &stateStmt, nullptr);
         if (rc != SQLITE_OK) {
@@ -441,10 +460,14 @@ bool HealthStore::writeSamplesInternal(
             sqlite3_bind_text(stateStmt, 1, source.constData(),
                               -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(stateStmt, 2, state->counter);
-            sqlite3_bind_int64(stateStmt, 3, state->sourceTs);
-            sqlite3_bind_text(stateStmt, 4, day.constData(),
+            sqlite3_bind_int64(stateStmt, 3, state->hardwareCounter);
+            QByteArray bootId = state->bootId.toUtf8();
+            sqlite3_bind_text(stateStmt, 4, bootId.constData(),
                               -1, SQLITE_TRANSIENT);
-            sqlite3_bind_int64(stateStmt, 5, state->updatedAt);
+            sqlite3_bind_int64(stateStmt, 5, state->sourceTs);
+            sqlite3_bind_text(stateStmt, 6, day.constData(),
+                              -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stateStmt, 7, state->updatedAt);
             rc = sqlite3_step(stateStmt);
             if (rc != SQLITE_DONE)
                 insertedAll = false;
@@ -551,7 +574,7 @@ HealthStore::StepCounterState HealthStore::stepCounterState(const QString &sourc
 
     sqlite3_stmt *stmt = nullptr;
     const int rc = sqlite3_prepare_v2(m_db,
-        "SELECT source, counter, source_ts, local_day, updated_at "
+        "SELECT source, counter, hardware_counter, boot_id, source_ts, local_day, updated_at "
         "FROM step_counter_state WHERE source = ?",
         -1, &stmt, nullptr);
     if (rc != SQLITE_OK)
@@ -563,10 +586,14 @@ HealthStore::StepCounterState HealthStore::stepCounterState(const QString &sourc
         state.source = QString::fromUtf8(
             reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0)));
         state.counter = static_cast<qint64>(sqlite3_column_int64(stmt, 1));
-        state.sourceTs = static_cast<qint64>(sqlite3_column_int64(stmt, 2));
-        state.localDay = QString::fromUtf8(
+        state.hardwareCounter =
+            static_cast<qint64>(sqlite3_column_int64(stmt, 2));
+        state.bootId = QString::fromUtf8(
             reinterpret_cast<const char *>(sqlite3_column_text(stmt, 3)));
-        state.updatedAt = static_cast<qint64>(sqlite3_column_int64(stmt, 4));
+        state.sourceTs = static_cast<qint64>(sqlite3_column_int64(stmt, 4));
+        state.localDay = QString::fromUtf8(
+            reinterpret_cast<const char *>(sqlite3_column_text(stmt, 5)));
+        state.updatedAt = static_cast<qint64>(sqlite3_column_int64(stmt, 6));
     }
     sqlite3_finalize(stmt);
     return state;
@@ -580,9 +607,13 @@ bool HealthStore::setStepCounterState(const StepCounterState &state)
     sqlite3_stmt *stmt = nullptr;
     int rc = sqlite3_prepare_v2(m_db,
         "INSERT INTO step_counter_state "
-        "(source, counter, source_ts, local_day, updated_at) VALUES (?, ?, ?, ?, ?) "
+        "(source, counter, hardware_counter, boot_id, source_ts, local_day, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(source) DO UPDATE SET "
-        "counter=excluded.counter, source_ts=excluded.source_ts, "
+        "counter=excluded.counter, "
+        "hardware_counter=excluded.hardware_counter, "
+        "boot_id=excluded.boot_id, "
+        "source_ts=excluded.source_ts, "
         "local_day=excluded.local_day, updated_at=excluded.updated_at",
         -1, &stmt, nullptr);
     if (rc != SQLITE_OK)
@@ -592,9 +623,13 @@ bool HealthStore::setStepCounterState(const StepCounterState &state)
     QByteArray day = state.localDay.toUtf8();
     sqlite3_bind_text(stmt, 1, source.constData(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 2, state.counter);
-    sqlite3_bind_int64(stmt, 3, state.sourceTs);
-    sqlite3_bind_text(stmt, 4, day.constData(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 5, state.updatedAt);
+    sqlite3_bind_int64(stmt, 3, state.hardwareCounter);
+    QByteArray bootId = state.bootId.toUtf8();
+    sqlite3_bind_text(stmt, 4, bootId.constData(),
+                      -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 5, state.sourceTs);
+    sqlite3_bind_text(stmt, 6, day.constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 7, state.updatedAt);
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     return rc == SQLITE_DONE;

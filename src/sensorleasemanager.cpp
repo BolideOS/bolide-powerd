@@ -532,6 +532,22 @@ QJsonObject SensorLeaseManager::diagnostics() const
         ? m_controller->backendName() : QStringLiteral("none");
     result[QStringLiteral("backend_ready")] = m_controller
         ? m_controller->isReady() : false;
+    if (m_controller) {
+        QJsonObject motionGate;
+        motionGate[QStringLiteral("capabilities")] =
+            m_controller->motionGateCapabilities().toJson();
+        motionGate[QStringLiteral("reading")] =
+            m_controller->lastMotionGateReading().toJson();
+        result[QStringLiteral("motion_gate")] = motionGate;
+    } else {
+        SensorController::MotionGateCapabilities capabilities;
+        SensorController::MotionGateReading reading;
+        QJsonObject motionGate;
+        motionGate[QStringLiteral("capabilities")] =
+            capabilities.toJson();
+        motionGate[QStringLiteral("reading")] = reading.toJson();
+        result[QStringLiteral("motion_gate")] = motionGate;
+    }
     result[QStringLiteral("available_sensors")] = available;
     result[QStringLiteral("leases")] = leases;
     result[QStringLiteral("applied")] = applied;

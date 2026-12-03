@@ -26,6 +26,8 @@ public:
     SensorConfig currentConfig() const override;
     bool isAvailable(const QString &sensorName) const override;
     QStringList availableSensors() const override;
+    MotionGateCapabilities motionGateCapabilities() const override;
+    MotionGateReading lastMotionGateReading() const override;
     bool isReady() const override;
     QString backendName() const override;
     bool setSensorInterval(const QString &sensorName, int intervalMs) override;
@@ -34,6 +36,7 @@ public:
     qint64 lastStepCount() const override;
     SensorReading lastHeartRateReading() const override;
     SensorReading lastStepCountReading() const override;
+    SensorReading lastAccelerometerReading() const override;
     SensorReading lastGpsReading() const override;
     SensorReading lastBarometerReading() const override;
 

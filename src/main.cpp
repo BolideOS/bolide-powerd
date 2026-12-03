@@ -419,8 +419,9 @@ int main(int argc, char *argv[])
 
     // Relay battery changes to D-Bus signal (must be after dbusIface construction)
     QObject::connect(&batteryMonitor, &BatteryMonitor::significantChange,
-                     [&dbusIface](int level, bool charging) {
+                     [&dbusIface, &healthMonitor](int level, bool charging) {
         qInfo() << "Battery significant change: level=" << level << "% charging=" << charging;
+        healthMonitor.setBatteryState(level, charging);
         emit dbusIface.BatteryLevelChanged(level, charging);
     });
 
@@ -453,6 +454,9 @@ int main(int argc, char *argv[])
     qInfo() << "Battery level:" << batteryMonitor.level() << "%";
 
     // Start health monitoring
+    healthMonitor.setBatteryMonitor(&batteryMonitor);
+    healthMonitor.setBatteryState(
+        batteryMonitor.level(), batteryMonitor.charging());
     healthMonitor.start();
 
     // ── Microcore phone-companion GATT server ──────────────────────────────

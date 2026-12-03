@@ -22,6 +22,8 @@ public:
     SensorConfig currentConfig() const override;
     bool isAvailable(const QString &sensorName) const override;
     QStringList availableSensors() const override;
+    MotionGateCapabilities motionGateCapabilities() const override;
+    MotionGateReading lastMotionGateReading() const override;
     bool isReady() const override { return true; }
     QString backendName() const override { return QStringLiteral("sysfs"); }
     bool setSensorInterval(const QString &sensorName, int intervalMs) override;

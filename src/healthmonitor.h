@@ -5,14 +5,18 @@
 #include <QFileSystemWatcher>
 #include <QTimer>
 #include <QVector>
+#include <QMap>
+#include <QList>
 #include <QJsonObject>
 #include <time.h>
 #include "healthstore.h"
 #include "sensorcontroller.h"
 #include "sensorleasemanager.h"
 #include "profilemodel.h"
+#include "activityclassifier.h"
 
 class QSocketNotifier;
+class BatteryMonitor;
 
 // ─── Health settings (user intent, persisted independently of profiles) ─────
 
@@ -26,6 +30,35 @@ struct HealthMetricConfig {
     int cadenceSeconds = 0;
 };
 
+struct HealthActivityConfig {
+    bool enabled = true;
+    bool diagnostics = false;
+    int accelerometerIntervalMs = 40;
+    int burstDurationMs = 10000;
+    int activeHeartRateCadenceSeconds = 60;
+    int recheckSeconds = 600;
+    double activeDeviationMg = 150.0;
+    double quietDeviationMg = 60.0;
+    double activeRatio = 0.25;
+    double quietRatio = 0.75;
+    int minimumActiveStreak = 4;
+    int activeStepsPerMinute = 60;
+    int activeMinutesRequired = 8;
+    int fallbackWindowSteps = 900;
+    int fallbackConsecutiveWindowSteps = 600;
+    int freshStepEvidenceSeconds = 90;
+    int probeMinimumSteps = 150;
+    int renewalStepsPerMinute = 40;
+    int renewalWindowMinutes = 3;
+    int renewalMinutesRequired = 2;
+    int lowStepsPerMinute = 20;
+    int lowBinsToExit = 3;
+    int activeHoldSeconds = 300;
+    int cooldownSeconds = 300;
+    int maxProbesPerHour = 4;
+    int lowBatteryPercent = 20;
+};
+
 struct HealthSettings {
     HealthSettings();
 
@@ -34,6 +67,7 @@ struct HealthSettings {
     HealthMetricConfig steps;                   // cumulative step counter
     HealthMetricConfig hrv;                     // HRV analysis
     HealthMetricConfig spo2;                    // SpO2 periodic
+    HealthActivityConfig activity;
     int retentionDays = 30;                     // how long to keep data
 
     QJsonObject toJson() const;
@@ -75,6 +109,8 @@ public:
     // Workout integration — during workout, health monitor defers to
     // the workout profile's sensor config (higher priority)
     void setWorkoutActive(bool active);
+    void setBatteryState(int level, bool charging);
+    void setBatteryMonitor(BatteryMonitor *batteryMonitor);
     QJsonObject diagnostics() const;
 
 signals:
@@ -96,10 +132,18 @@ private slots:
     void onFlushTimer();
     void onHeartRatePoll();
     void onHeartRateRetry();
+    void onActivityBurstTimeout();
+    void onActivityLeaseExpired(
+        const QString &leaseId, const QString &sensorName);
+    void onStepCountReadingAvailable(
+        const SensorController::SensorReading &reading);
+    void onAccelerometerReadingAvailable(
+        const SensorController::SensorReading &reading);
 
 private:
     void loadSettings();
     void applySettings(const HealthSettings &settings);
+    void configureActivityClassifier();
     QString settingsPath() const;
     void refreshSettingsWatch();
     void reloadSettings();
@@ -107,6 +151,23 @@ private:
     void scheduleSampling();
     void scheduleHeartRateSampling();
     void scheduleStepSampling();
+    bool stepRecoveryCoalescedWithHeartRate() const;
+    bool adaptiveHealthEnabled() const;
+    bool isFastHeartRatePending() const;
+    int currentHeartRateCadenceMs() const;
+    int currentHeartRateAttemptMs() const;
+    void recordActivitySteps(qint64 nowMs, qint64 delta);
+    bool continueAdaptiveActivity(qint64 nowMs);
+    bool stepActivityIsStrong(qint64 nowMs, int *activeBins = nullptr,
+                              int *totalSteps = nullptr) const;
+    bool stepActivityRenewable(qint64 nowMs, int *renewalBins = nullptr) const;
+    bool stepActivityEvidenceFresh(qint64 nowMs) const;
+    bool stepActivityNeedsProbe(qint64 nowMs) const;
+    bool activityProbeAllowed(qint64 nowMs) const;
+    bool startActivityBurst();
+    void finishActivityBurst(const QString &fault = QString());
+    void stopActivityBurst();
+    void useAdaptiveHeartRate(bool active, const QString &reason);
     void stopSampling();
     void stopHeartRateSampling();
     void stopStepSampling();
@@ -114,15 +175,20 @@ private:
     // Collect sensor readings and buffer them.
     void collectHeartRateSample();
     void collectStepSample();
+    void acceptStepReading(
+        const SensorController::SensorReading &reading,
+        bool commitImmediately);
     void startHeartRateBurst();
     void beginHeartRateAttempt();
     void finishHeartRateAttempt(bool success, const QString &reason);
+    void startTenMinuteHeartRateAlarm();
     void startMinuteHeartRateAlarm();
+    void startHeartRateAlarm(int intervalMs);
     void stopMinuteHeartRateAlarm();
     void armMinuteHeartRateAlarm(qint64 deadlineMs);
     void failMinuteHeartRateAlarm(const QString &fault);
-    bool acquireMinuteHeartRateWake();
-    void releaseMinuteHeartRateWake();
+    bool acquireHeartRateWake();
+    void releaseHeartRateWake();
     void onMinuteHeartRateAlarm();
     void onMinuteHeartRateReading(const SensorController::SensorReading &reading);
     void recordHeartRateMiss(const QString &reason);
@@ -136,6 +202,7 @@ private:
     HealthStore *m_store;
     SensorController *m_sensors;
     SensorLeaseManager *m_sensorLeases;
+    BatteryMonitor *m_batteryMonitor;
     QString m_configDir;
 
     HealthSettings m_settings;
@@ -151,6 +218,7 @@ private:
     QTimer *m_flushTimer;       // fires to batch-write buffered samples to DB
     QTimer *m_heartRatePollTimer;
     QTimer *m_heartRateRetryTimer;
+    QTimer *m_activityBurstTimer;
     QVector<HealthStore::Sample> m_sampleBuffer;
 
     bool m_screenOn;
@@ -159,12 +227,41 @@ private:
 
     // Step tracking
     qint64 m_lastStepCount;
+    qint64 m_lastHardwareStepCount;
     qint64 m_lastStepTs;
     QString m_lastStepDay;
     QString m_stepSource;
     QString m_stepLeaseId;
     QString m_stepLastFault;
+    QString m_stepBootId;
+    QString m_currentStepBootId;
     bool m_stepStateDirty;
+    qint64 m_lastStepRecoveryMs;
+
+    QString m_activityLeaseId;
+    bool m_activityBurstActive;
+    bool m_adaptiveHeartRateActive;
+    bool m_pendingAdaptiveActivation;
+    qint64 m_nextActivityCheckMs;
+    QString m_activityFault;
+    ActivityClassifier m_activityClassifier;
+    ActivityClassifier::Result m_lastActivityResult;
+    qint64 m_activityBurstStartedMs;
+    qint64 m_activityWakeMsTotal;
+    int m_activityBurstCount;
+    int m_lastActivityBurstDurationMs;
+    int m_adaptiveHrBurstCount;
+    qint64 m_adaptiveHrWakeStartedMs;
+    qint64 m_adaptiveHrWakeMsTotal;
+    QMap<qint64, int> m_activityStepBins;
+    qint64 m_lastActivityStepEvidenceMs;
+    qint64 m_lastEvaluatedStepBinMs;
+    int m_lowActivityBins;
+    qint64 m_adaptiveActiveUntilMs;
+    qint64 m_adaptiveCooldownUntilMs;
+    QList<qint64> m_activityProbeTimesMs;
+    int m_batteryLevel;
+    bool m_charging;
 
     QString m_heartRateLeaseId;
     qint64 m_heartRateAttemptStartedMs;
@@ -187,6 +284,8 @@ private:
     QString m_minuteHeartRateFault;
     QString m_wakeLockDirectory = QStringLiteral("/sys/power");
     bool m_minuteHeartRateWakeHeld = false;
+    int m_healthWakeIntervalMs = 0;
+    qint64 m_lastHeartRateWakeOverdueMs = 0;
 
     friend class TestHealthMonitor;
 };

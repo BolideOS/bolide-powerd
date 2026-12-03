@@ -309,6 +309,28 @@ QStringList SysfsBackend::availableSensors() const
     return m_sensors.keys();
 }
 
+SensorController::MotionGateCapabilities
+SysfsBackend::motionGateCapabilities() const
+{
+    MotionGateCapabilities capabilities;
+    capabilities.available =
+        isAvailable(QStringLiteral("accelerometer"));
+    capabilities.source = MotionGateSource::ApRaw;
+    capabilities.fault =
+        QStringLiteral("ap_raw_motion_gate_unqualified");
+    return capabilities;
+}
+
+SensorController::MotionGateReading
+SysfsBackend::lastMotionGateReading() const
+{
+    MotionGateReading reading;
+    reading.source = MotionGateSource::ApRaw;
+    reading.fault =
+        QStringLiteral("ap_raw_motion_gate_unqualified");
+    return reading;
+}
+
 int SysfsBackend::lastHeartRate() const
 {
     // Beluga HR is SensorFW/binder backed. Sysfs does not expose a value here.

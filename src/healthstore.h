@@ -40,6 +40,8 @@ public:
         bool valid = false;
         QString source;
         qint64 counter = 0;
+        qint64 hardwareCounter = -1;
+        QString bootId;
         qint64 sourceTs = 0;
         QString localDay;
         qint64 updatedAt = 0;
