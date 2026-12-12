@@ -34,6 +34,9 @@ public:
         qint64 physicalInputMonotonicNs,
         qint64 lifecycleRequestMonotonicNs = 0);
     void noteUserInteraction();
+    // Pointer contact edges from the input thread. A stationary held finger
+    // produces no events, so an active contact defers the inactivity blank.
+    void noteTouchContact(bool down);
     void notePhysicalWakeInput(
         qint64 physicalInputMonotonicNs,
         qint64 lifecycleRequestMonotonicNs = 0);
@@ -294,6 +297,8 @@ private:
     int m_blankFailures;
     QString m_lastBlankFailure;
     bool m_recoveryQueued;
+    bool m_touchContactDown = false;
+    qint64 m_touchContactSinceNs = 0;
     friend class TestDisplayController;
 };
 

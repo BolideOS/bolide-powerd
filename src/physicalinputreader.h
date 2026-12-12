@@ -11,7 +11,18 @@ struct PhysicalWakeInput {
     bool monotonicTimestamp;
     bool physicalButton;
     qint64 lastInteractionNs = 0;
+    // Pointer contact state, derived from MT protocol B slots or BTN_TOUCH.
+    int mtSlot = 0;
+    quint64 mtActiveSlots = 0;
+    bool btnTouch = false;
+    bool contactDown = false;
+    bool droppingFrame = false;
 };
+
+// Feeds one pointer event into the contact state. Returns true at the end of
+// an input frame whose contact state (any finger down) differs from the last
+// reported one; input.contactDown then holds the new state.
+bool updateTouchContact(PhysicalWakeInput &input, const input_event &event);
 
 using PhysicalInputDiscovery = std::function<std::vector<PhysicalWakeInput>()>;
 using PhysicalInputCallback =

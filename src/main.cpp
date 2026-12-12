@@ -96,6 +96,13 @@ std::vector<PhysicalWakeInput> openPhysicalWakeInputs()
                        << path << strerror(errno);
         }
         result.push_back({fd, monotonicTimestamp, !pointerDevice});
+        if (pointerDevice) {
+            // Readers only see ABS_MT_SLOT when it changes, so start from
+            // the device's current slot.
+            input_absinfo slot = {};
+            if (::ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &slot) == 0)
+                result.back().mtSlot = slot.value;
+        }
     }
     globfree(&matches);
     return result;
@@ -591,6 +598,21 @@ int main(int argc, char *argv[])
                                       static_cast<qint64>(event.input_event_usec) *
                                           1000
                                 : monotonicNanoseconds();
+                        // Contact edges bypass the throttle: a stationary
+                        // held finger emits no further events, so the display
+                        // must learn about the press and the lift directly.
+                        if (updateTouchContact(input, event)) {
+                            input.lastInteractionNs = timestampNs;
+                            const bool contactDown = input.contactDown;
+                            QMetaObject::invokeMethod(
+                                &displayController,
+                                [&displayController, contactDown]() {
+                                    displayController.noteTouchContact(
+                                        contactDown);
+                                },
+                                Qt::QueuedConnection);
+                            return;
+                        }
                         if (timestampNs -
                                 input.lastInteractionNs <
                             250000000LL)

@@ -8,6 +8,44 @@
 #include <sys/inotify.h>
 #include <unistd.h>
 
+bool updateTouchContact(PhysicalWakeInput &input, const input_event &event)
+{
+    if (event.type == EV_SYN && event.code == SYN_DROPPED) {
+        // The kernel buffer overflowed: drop the partial frame and fall back
+        // to "released" so a lost lift can never pin the display on.
+        input.droppingFrame = true;
+        input.mtActiveSlots = 0;
+        input.btnTouch = false;
+        return false;
+    }
+    if (input.droppingFrame) {
+        if (event.type == EV_SYN && event.code == SYN_REPORT)
+            input.droppingFrame = false;
+        else
+            return false;
+    }
+    if (event.type == EV_ABS && event.code == ABS_MT_SLOT) {
+        input.mtSlot = event.value;
+    } else if (event.type == EV_ABS && event.code == ABS_MT_TRACKING_ID) {
+        if (input.mtSlot >= 0 && input.mtSlot < 64) {
+            const quint64 bit = quint64(1) << input.mtSlot;
+            if (event.value >= 0)
+                input.mtActiveSlots |= bit;
+            else
+                input.mtActiveSlots &= ~bit;
+        }
+    } else if (event.type == EV_KEY && event.code == BTN_TOUCH) {
+        input.btnTouch = event.value != 0;
+    } else if (event.type == EV_SYN && event.code == SYN_REPORT) {
+        const bool down = input.mtActiveSlots != 0 || input.btnTouch;
+        if (down != input.contactDown) {
+            input.contactDown = down;
+            return true;
+        }
+    }
+    return false;
+}
+
 void runPhysicalInputReader(int stopFd, const QString &deviceDirectory,
                             const PhysicalInputDiscovery &discover,
                             const PhysicalInputCallback &onInput)

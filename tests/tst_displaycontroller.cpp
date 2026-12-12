@@ -10,6 +10,8 @@
 #include "displaybackend.h"
 #include "subsystemcontroller.h"
 #include "batterymonitor.h"
+#include "monotonic.h"
+#include "physicalinputreader.h"
 
 class FakeMceDisplayAdapter : public DisplayBackend
 {
@@ -338,6 +340,9 @@ private slots:
     void nativeInactivityTimerSurvivesQueuedForeignOperation();
     void blankWatchdogDoesNotBlankNeverArmedDisplay();
     void userInteractionExtendsArmedInactivity();
+    void heldTouchContactDefersNativeInactivity();
+    void heldTouchContactIsBounded();
+    void touchContactTrackerFollowsSlotsAndOverflow();
     void expiredLeaseStopsTouchBeforeBlank();
     void mceOutageExpiresLeaseLogically();
     void activeLeaseDriftIsRepaired();
@@ -1095,6 +1100,127 @@ void TestDisplayController::userInteractionExtendsArmedInactivity()
     QTest::qWait(1000);
     QVERIFY(m_display->displayOn());
     QCOMPARE(m_runner->touchStops, 0);
+}
+
+void TestDisplayController::heldTouchContactDefersNativeInactivity()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    finishInitial(QStringLiteral("off"));
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+
+    // Press-and-hold (e.g. opening the watch face chooser) sends one
+    // contact edge and then no input while the finger rests.
+    m_display->noteTouchContact(true);
+    m_display->m_nativeInactivityTimer.stop();
+    m_display->onNativeInactivityTimeout();
+    QVERIFY(m_display->m_nativeInactivityTimer.isActive());
+    QVERIFY(m_display->diagnostics()
+                .value(QStringLiteral("native_inactivity_armed")).toBool());
+    QVERIFY(m_display->displayOn());
+    QCOMPARE(m_runner->touchStops, 0);
+
+    // After the lift the normal inactivity blank applies again.
+    m_display->noteTouchContact(false);
+    m_display->m_nativeInactivityTimer.stop();
+    m_display->onNativeInactivityTimeout();
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
+    quint64 setId = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (setId = m_mce->nextPending(
+             FakeMceDisplayAdapter::Kind::DisplaySet)) != 0, 3000);
+    m_mce->finish(setId, true, QVariant());
+    quint64 queryId = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (queryId = m_mce->nextPending(
+             FakeMceDisplayAdapter::Kind::DisplayQuery)) != 0, 1000);
+    m_mce->finish(queryId, true, QStringLiteral("off"));
+    QTRY_VERIFY_WITH_TIMEOUT(!m_display->displayOn(), 1000);
+}
+
+void TestDisplayController::heldTouchContactIsBounded()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    finishInitial(QStringLiteral("off"));
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+
+    // A contact held for 15 s only earns the rest of the 20 s bound.
+    m_display->noteTouchContact(true);
+    m_display->m_touchContactSinceNs =
+        monotonicNanoseconds() - 15000LL * 1000000LL;
+    m_display->m_nativeInactivityTimer.stop();
+    m_display->onNativeInactivityTimeout();
+    QVERIFY(m_display->m_nativeInactivityTimer.isActive());
+    QVERIFY(m_display->m_nativeInactivityTimer.interval() <= 5000);
+    QVERIFY(m_display->displayOn());
+
+    // A stuck contact cannot keep the panel lit past the bound.
+    m_display->m_touchContactSinceNs =
+        monotonicNanoseconds() - 21000LL * 1000000LL;
+    m_display->m_nativeInactivityTimer.stop();
+    m_display->onNativeInactivityTimeout();
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
+    QVERIFY(!m_display->diagnostics()
+                 .value(QStringLiteral("touch_contact_down")).toBool());
+}
+
+void TestDisplayController::touchContactTrackerFollowsSlotsAndOverflow()
+{
+    PhysicalWakeInput input{-1, true, false};
+    const auto feed = [&input](int type, int code, int value) {
+        input_event event{};
+        event.type = type;
+        event.code = code;
+        event.value = value;
+        return updateTouchContact(input, event);
+    };
+
+    // MT protocol B: one finger down in slot 0, then movement only.
+    QVERIFY(!feed(EV_ABS, ABS_MT_TRACKING_ID, 7));
+    QVERIFY(!feed(EV_ABS, ABS_MT_POSITION_X, 100));
+    QVERIFY(feed(EV_SYN, SYN_REPORT, 0));
+    QVERIFY(input.contactDown);
+    QVERIFY(!feed(EV_ABS, ABS_MT_POSITION_X, 110));
+    QVERIFY(!feed(EV_SYN, SYN_REPORT, 0));
+
+    // A second finger arrives and the first lifts: still in contact.
+    QVERIFY(!feed(EV_ABS, ABS_MT_SLOT, 1));
+    QVERIFY(!feed(EV_ABS, ABS_MT_TRACKING_ID, 8));
+    QVERIFY(!feed(EV_SYN, SYN_REPORT, 0));
+    QVERIFY(!feed(EV_ABS, ABS_MT_SLOT, 0));
+    QVERIFY(!feed(EV_ABS, ABS_MT_TRACKING_ID, -1));
+    QVERIFY(!feed(EV_SYN, SYN_REPORT, 0));
+    QVERIFY(input.contactDown);
+
+    // The last finger lifts.
+    QVERIFY(!feed(EV_ABS, ABS_MT_SLOT, 1));
+    QVERIFY(!feed(EV_ABS, ABS_MT_TRACKING_ID, -1));
+    QVERIFY(feed(EV_SYN, SYN_REPORT, 0));
+    QVERIFY(!input.contactDown);
+
+    // Single-touch devices report BTN_TOUCH.
+    QVERIFY(!feed(EV_KEY, BTN_TOUCH, 1));
+    QVERIFY(feed(EV_SYN, SYN_REPORT, 0));
+    QVERIFY(!feed(EV_KEY, BTN_TOUCH, 0));
+    QVERIFY(feed(EV_SYN, SYN_REPORT, 0));
+
+    // A buffer overflow drops the partial frame and falls back to released,
+    // so a lost lift can never pin the display on.
+    QVERIFY(!feed(EV_ABS, ABS_MT_TRACKING_ID, 9));
+    QVERIFY(feed(EV_SYN, SYN_REPORT, 0));
+    QVERIFY(!feed(EV_SYN, SYN_DROPPED, 0));
+    QVERIFY(!feed(EV_ABS, ABS_MT_TRACKING_ID, 10));
+    QVERIFY(feed(EV_SYN, SYN_REPORT, 0));
+    QVERIFY(!input.contactDown);
 }
 
 void TestDisplayController::expiredLeaseStopsTouchBeforeBlank()

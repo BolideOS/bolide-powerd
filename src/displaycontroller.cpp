@@ -33,6 +33,10 @@ constexpr int kInternalDisplayOperationTimeoutMs = 30000;
 constexpr int kRecoveryDelayMs = 2000;
 constexpr int kNativeInactivityTimeoutMs = 7000;
 constexpr int kNativeInactivityRetryMs = 1000;
+// A finger resting on the panel (press-and-hold) keeps the display on, but
+// never longer than this after the contact began, so a stuck or stray
+// contact cannot hold the panel lit.
+constexpr qint64 kHeldContactMaxMs = 20000;
 // The inactivity timer is single-shot and a blank can fail after the arm flag
 // is cleared. This watchdog runs only while the panel is on and guarantees a
 // verified blank is eventually reached instead of leaving the panel lit.
@@ -257,6 +261,7 @@ quint64 DisplayController::requestDisplayState(bool on)
     } else {
         m_nativeInactivityArmed = false;
         m_nativeInactivityTimer.stop();
+        m_touchContactDown = false;
         setBlankOwed(true);
     }
     Operation operation;
@@ -284,6 +289,7 @@ bool DisplayController::handlePhysicalButtonInput(
         }
         m_nativeInactivityArmed = false;
         m_nativeInactivityTimer.stop();
+        m_touchContactDown = false;
         setBlankOwed(true);
         Operation operation;
         operation.type = OperationType::Display;
@@ -312,6 +318,14 @@ void DisplayController::noteUserInteraction()
         !m_leases.isEmpty())
         return;
     m_nativeInactivityTimer.start(kNativeInactivityTimeoutMs);
+}
+
+void DisplayController::noteTouchContact(bool down)
+{
+    if (down && !m_touchContactDown)
+        m_touchContactSinceNs = monotonicNanoseconds();
+    m_touchContactDown = down;
+    noteUserInteraction();
 }
 
 void DisplayController::notePhysicalWakeInput(
@@ -513,6 +527,7 @@ QJsonObject DisplayController::diagnostics() const
         m_nativeInactivityTimer.isActive();
     result[QStringLiteral("native_inactivity_remaining_ms")] =
         m_nativeInactivityTimer.remainingTime();
+    result[QStringLiteral("touch_contact_down")] = m_touchContactDown;
     result[QStringLiteral("blank_owed")] = m_blankOwed;
     result[QStringLiteral("blank_watchdog_active")] =
         m_blankWatchdogTimer.isActive();
@@ -1451,6 +1466,16 @@ void DisplayController::onNativeInactivityTimeout()
         !m_leases.isEmpty() || !m_nativeInactivityArmed) {
         return;
     }
+    if (m_touchContactDown) {
+        const qint64 heldMs =
+            (monotonicNanoseconds() - m_touchContactSinceNs) / 1000000;
+        if (heldMs >= 0 && heldMs < kHeldContactMaxMs) {
+            m_nativeInactivityTimer.start(static_cast<int>(
+                std::min<qint64>(kNativeInactivityTimeoutMs,
+                                 kHeldContactMaxMs - heldMs)));
+            return;
+        }
+    }
     for (const Operation &operation : m_operations) {
         if (operation.type == OperationType::Display &&
             !operation.displayOn) {
@@ -1464,6 +1489,7 @@ void DisplayController::onNativeInactivityTimeout()
         }
     }
     m_nativeInactivityArmed = false;
+    m_touchContactDown = false;
     setBlankOwed(true);
     Operation blank;
     blank.type = OperationType::Display;
