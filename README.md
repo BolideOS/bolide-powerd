@@ -15,6 +15,11 @@ Power management daemon for [AsteroidOS](https://asteroidos.org/). Gives you pro
 
 Everything is exposed over D-Bus (`org.bolideos.powerd`) so any UI can talk to it. The settings UI lives in [asteroid-settings](https://github.com/AsteroidOS/asteroid-settings).
 
+The [native functional battery baseline](docs/NATIVE_FUNCTIONAL_BASELINE.md)
+records the accepted detached wake/off checkpoint and its reproducible source.
+Slow visible wake and worse scrolling remain known limitations, not qualified
+performance.
+
 ## Features
 
 - 10 built-in profiles for common use cases (see [Profiles](#built-in-profiles))
@@ -27,6 +32,8 @@ Everything is exposed over D-Bus (`org.bolideos.powerd`) so any UI can talk to i
 - Daily hardware step-counter baselines that survive daemon and device restarts
 - Quality-checked ten-minute HR bursts with stale-sample rejection and explicit misses
 - SensorFW-only active routing with explicit `backend_not_ready` diagnostics
+- Read-only `GetHealthSummary` aggregation for current steps, latest HR,
+  recent movement and the latest accepted sleep-phase record
 - Demand-gated sensor/radio/audio/GNSS dependency bundles and bounded sync
   scheduling
 - System settings: always-on display, tilt-to-wake and bounded background sync
@@ -74,6 +81,23 @@ expire even if powerd exits. If the alarm or suspend hold is unavailable, the
 mode reports a diagnostic fault rather than silently streaming or polling.
 Dedicated steps stay enabled when selected, and workout HR is unchanged.
 
+Accepted step signals still commit their samples and cumulative counter
+atomically before returning, without adding a timer. The health store retains
+its idle SQLite connection after a flush to avoid repeating schema checks and
+WAL checkpoints for every step report. WAL uses `synchronous=FULL` so each
+commit is synced without relying on connection shutdown; an idle connection
+holds neither a transaction nor a suspend lock.
+
+If storage keeps failing, health buffering is capped at 1,024 samples.
+Already accepted samples are retained; further readings are refused with
+`persistence_fault` and `rejected_samples` diagnostics before advancing their
+baselines. The cumulative hardware step delta can be recovered after storage
+returns. Shutdown tries SQLite first, then an atomic pending journal in the
+same config directory, and reports a nonzero exit for degraded or failed
+persistence. Journal replay commits samples, step state and a replay receipt
+in one transaction, so an interrupted unlink cannot duplicate data. Unreadable
+journals remain untouched and block ingestion. No new recovery timer is added.
+
 Profile updates, including Nightstand's display-only changes on dock/undock,
 do not apply base sensor settings over active leases. Powerd reconciles the
 leased intervals against the new profile without stopping an unchanged
@@ -81,10 +105,165 @@ sensor session; releasing the last lease still restores the base policy.
 
 Background health HR can additionally use `sampling_mode: "ten_minute_burst"`.
 That mode is not a ten-minute poll of a cached value: once every ten minutes it
-acquires `hrmsensor`, reads until a medium/high-quality BPM or 45-second timeout,
-releases the sensor, and retries at most once. The captured source observation
-timestamp, quality, backend and sequence are persisted. A failed window is
-stored as `hr_miss` instead of being reported as a sample.
+uses an absolute `CLOCK_BOOTTIME_ALARM` wake and a bounded 90-second suspend
+hold, acquires `hrmsensor`, accepts a medium/high-quality BPM, stops after a
+confirmed five-second no-contact/off-wrist result, or times out after 30
+seconds. A wearer who has hardly moved is measured less often: once a burst
+has succeeded, ticks are skipped (`hr_burst_skipped_still`, counted in
+`hr_still_skips`) while the same-wake step read shows under 30 steps since
+that success and it is under 28 minutes old. Misses, the first burst after
+boot, step faults, fast cadence and workouts always measure. A watch that
+reports confirmed `no_contact`/`off_wrist` twice in a row (on a table or
+charger) is probed less often: ticks are skipped
+(`hr_burst_skipped_off_wrist`, counted in `hr_off_wrist_skips`) until 20, then
+40, then 60 minutes after the latest miss, while the same-wake step read shows
+under 30 steps since it. A step counter that has reported nothing since boot
+(`step_counter_not_reported`) counts as zero steps for both back-offs; any
+other step fault keeps the ten-minute cadence. A screen wake, a success, any
+other kind of miss, 30
+steps or a workout ends the back-off. The RTC alarm still fires every ten
+minutes; only the sensor burst is skipped. The
+alarm and lease are demand-gated; unavailable wake or wake-lock
+support produces an explicit diagnostic. The captured source observation,
+quality, backend, sequence, attempts and retries are persisted. Existing
+health rows remain readable without those metadata fields, and a failed window
+is stored as `hr_miss` instead of being reported as a sample.
+Early no-contact shutoff requires a current-session SensorFW signal observation;
+cached properties and pre-attempt signals cannot confirm it. Without that
+observation, the existing bounded deadline records `contact_unconfirmed` without
+retrying or changing the ten-minute cadence. Misses retain their boot identifier,
+attempt start and last observation provenance; the same observation and last
+attempt fault are available in health diagnostics.
+Alarm delivery uses an `EPOLLWAKEUP` event queue to keep suspend inhibited
+between kernel expiry and the Qt callback. The callback transfers protection
+to the existing bounded capture hold and drains the queue; no guard remains
+while waiting for the next alarm. Production wake clocks require
+`CAP_BLOCK_SUSPEND`, with an explicit fault if unavailable. Diagnostics expose
+the delivery guard and armed boottime deadlines; bounded audit entries record
+delivery phase and lateness.
+
+Lifecycle requests for background work keep a needed warm user session without
+requesting a panel wake. A compatibility transaction carries `display=preserve`
+only when display state is known off and there is no UI or physical-wake demand.
+Interactive or unknown-state requests carry `display=on`. The lifecycle consumer
+must be updated in the same image; older requests retain their display-on behavior.
+When a ready native renderer already handles the physical wake, its compatibility
+recovery carries `display=preserve` too. Restoring user readiness must not issue a
+second panel wake that can overtake a subsequent physical off. Legacy and
+unavailable-renderer wake recovery still request display-on.
+Timed alarm-queue updates protect suspend only when either next-event field
+is the imminent-alarm sentinel `1`. Empty or future queues do not acquire a
+hold. The bounded sixty-second alarm-UI guard is released when the last
+imminent sender clears its queue or disconnects; one sender cannot release
+another sender's guard.
+CPU keepalive sessions likewise belong to the requesting D-Bus sender and
+context. Each has its own sixty-second kernel timeout; stop and disconnect
+release only that session's hold. Completed work no longer waits for a shared
+keepalive timeout, and a release failure is reported rather than acknowledged
+as success.
+DSME's `req_cpu_keepalive_wakeup` is only a five-second RTC-to-client handoff,
+matching the [pinned MCE contract](https://github.com/sailfishos/mce/blob/51135ea73ae162ec7708415801505e10a6f3fe5f/modules/cpu-keepalive.c).
+It does not grant a full minute merely because an RTC wake occurred. Clients
+needing longer work retain their separate CPU keepalive sessions; imminent
+alarm guards, alarm UI leases and health capture holds are unchanged.
+Legacy input-policy leases wait for verified touch activation before succeeding.
+Native panel wake remains independent of pending touch activation.
+Display diagnostics expose whether native inactivity is armed, whether its
+timer is active and its remaining milliseconds, alongside operation and lease
+state. These are query-time diagnostics, not continuous tracing or polling.
+
+An explicit no-contact/off-wrist, timeout or stale-sample miss is not retried
+in the same ten-minute window. The next absolute ten-minute alarm stays
+scheduled, so the watch attempts one bounded HR capture every ten minutes and
+spends the remainder in suspend. Transient backend failures that end an
+attempt early (restart, lease loss) retain the single retry. An attempt that
+used its whole 30-second capture window, such as a sensor stuck below the
+accepted quality, is a final miss: a retry would only add a 15-second idle
+hold with the sensor off plus another window of wake time. Active workout HR is
+unchanged. `hr_burst_complete`, `hr_burst_missed` and `hr_burst_retry` audit
+entries carry `attempt_elapsed_ms` so wake time per burst can be read back.
+
+### Adaptive activity-gated health sampling
+
+The optional `activity` health setting uses the dedicated hardware step
+counter as the sole continuous motion source and keeps idle HR at ten minutes.
+It never emulates a step counter and never starts a continuous raw accelerometer
+stream in idle or sleep.
+
+#### Verified platform facts
+
+- Android non-wake sensors do not wake the SoC. Wake-up sensors can wake it
+  when a batch/FIFO expires, and FIFO overflow while suspended drops the oldest
+  entries ([suspend-mode semantics](https://source.android.com/docs/core/interaction/sensors/suspend-mode)).
+- A positive maximum report latency can let a qualified sensor HAL retain
+  samples in hardware while the AP sleeps; zero requests immediate delivery,
+  and wake/non-wake requests cannot share a FIFO. The retained last on-change
+  step event is distinct from continuous emulated activity
+  ([batching](https://source.android.com/docs/core/interaction/sensors/batching)).
+- The step counter is cumulative, low-power, on-change and non-wake;
+  significant motion, stationary/motion and off-body are separate HAL
+  primitives
+  ([sensor types](https://source.android.com/docs/core/interaction/sensors/sensor-types)).
+  A stock accelerometer capability does not prove that Beluga exposes those
+  low-power primitives.
+- Sensor stacks merge requests to the highest rate and shortest latency, which
+  requires one arbiter
+  ([sensor stack](https://source.android.com/docs/core/interaction/sensors/sensor-stack)).
+- Beluga's 4.9/vendor SensorFW path has not qualified modern IIO watermark/FIFO
+  support or a non-wake accelerometer capability. Android's BMA400, Wear OS
+  passive-monitoring and Zephyr examples are architecture evidence, not proof
+  of a Beluga feature or current.
+
+These facts do not establish a Beluga FIFO, a Beluga wake-current budget or any
+sleep-stage accuracy. Activity classification only grants a bounded lease; it
+is not ground truth.
+
+Backends expose an explicit motion-gate capability and a cached reading rather
+than letting policy infer suspend behavior from the presence of an
+accelerometer. A gate is usable only when it is hardware resident, explicitly
+low-power qualified, retained while APSS is suspended, identifies a hub event,
+hub batch or hardware-resident source, and supplies a fresh bounded-age
+reading. Unknown, stale, source-mismatched and AP-delivered raw capabilities
+fail closed to the ordinary ten-minute HR path. SensorFW and the sysfs
+fallback identify their current accelerometer as `ap_raw` and do not qualify
+it for this gate.
+
+#### Calibrated implementation proposals
+
+The following are initial policy choices for the Beluga candidate, serialized
+for measurement rather than claims about universal physiology:
+
+| Proposal | First candidate |
+| --- | --- |
+| Idle HR | Remain at the existing 600-second `ten_minute_burst` wake. |
+| Continuous evidence | Use dedicated SensorFW step deltas only. One-minute bins exist only when real step events arrive; otherwise a coarse delta is evaluated at the existing 600-second recovery wake. |
+| Entry | Require fresh evidence no older than 90 seconds and either 8/10 completed one-minute bins at 60+ steps/min, one 900-step ten-minute window, or two consecutive 600-step windows. |
+| Contact gate | Promote only after a fresh real SensorFW HR signal has the expected source/session and contact-quality fields. Property-only reads and fabricated samples never qualify. |
+| Active HR | Re-arm at 60 seconds with a bounded per-capture lease. Renew the five-minute active state only with at least 2/3 recent bins at 40+ steps/min; three bins below 20 steps/min or an expired hold returns to 600 seconds. |
+| Ambiguous motion | With at least 150 fresh step deltas on an already-held 600-second HR wake, accept a fresh qualified hub/hardware-resident gate snapshot at most four times/hour. AP-raw, unavailable, stale or source-mismatched evidence cannot acquire an accelerometer lease and falls through to the ordinary HR capture. |
+| Fail closed | A restart, step-counter decrease/reset, accelerometer/backend or lease failure, low battery, charging, or HR miss expires fast mode. No-contact does not cancel the next ordinary ten-minute capture. |
+
+No configuration adds a standing timer in idle. The continuous step lease is
+already part of the health policy, and the legacy `accelerometer_interval_ms`
+and `burst_duration_ms` keys remain parse-compatible but are ignored for
+adaptive gating. No adaptive accelerometer lease exists. A 60-second alarm is
+armed only after sustained evidence plus confirmed contact. The live run must
+separately measure AP-awake and PPG-on time, extra wakes, APSS/XO-off
+residency, false activity, off-wrist behavior and lease cleanup.
+
+Samsung documents “Every 10 minutes while still” and sustained-activity product
+behavior ([HR precedent](https://www.samsung.com/au/support/apps-services/monitor-heart-rate-samsung-health/),
+[auto-workout precedent](https://www.samsung.com/us/support/answer/ANS10003306/)),
+but this is product precedent rather than a standard or Beluga optimum.
+
+Raw motion alone is never called sleep, workout or off-wrist success. Wrist
+actigraphy has limited sleep specificity
+([Marino et al., 2013](https://pmc.ncbi.nlm.nih.gov/articles/PMC3792393/)),
+and Apple's sleep-stage evidence depends on continuous high-frequency
+accelerometry
+([Apple Watch sleep model](https://www.apple.com/health/pdf/Estimating_Sleep_Stages_from_Apple_Watch_Oct_2025.pdf)).
+The candidate supports only coarse future trends or prompts and does not claim
+sleep stages.
 
 ```json
 {
@@ -95,6 +274,22 @@ stored as `hr_miss` instead of being reported as a sample.
   },
   "steps": {
     "enabled": true
+  },
+  "activity": {
+    "enabled": true,
+    "diagnostics": false,
+    "accelerometer_interval_ms": 40,
+    "burst_duration_ms": 10000,
+    "active_hr_cadence_seconds": 60,
+    "fallback_window_steps": 900,
+    "fallback_consecutive_window_steps": 600,
+    "fresh_step_evidence_seconds": 90,
+    "probe_minimum_steps": 150,
+    "renewal_steps_per_minute": 40,
+    "renewal_window_minutes": 3,
+    "renewal_minutes_required": 2,
+    "low_steps_per_minute": 20,
+    "max_probes_per_hour": 4
   }
 }
 ```
@@ -144,7 +339,7 @@ for older/custom JSON, while the Week profile is explicit:
     },
     "step_counter": {
       "mode": "profile",
-      "interval_minutes": 5
+      "interval_minutes": 10
     }
   },
   "features": {
@@ -164,12 +359,25 @@ this channel active when the display blanks. It does not keep the CPU awake.
 A deferred read after a normal screen wake drains the cumulative counter
 without adding a wake just to read it. It commits new step deltas and their
 counter baseline immediately rather than waiting for the background flush.
+SensorFW relays each timestamped `StepCounterChanged` event over D-Bus; powerd
+subscribes to the active session and commits a changed counter/delta atomically
+on that real event. In the default Week policy, the ten-minute recovery read
+commits before HR acquisition on the same wake as the ten-minute HR burst;
+the HR sample or terminal miss flushes when the burst completes. There is no
+separate step timer or deferred five-minute health wake. Other health modes
+retain a ten-minute recovery fallback. The periodic/read-on-wake path is not
+the only delivery mechanism. The dedicated step lease renews only on the
+existing ten-minute health wake and uses a 30-minute TTL, so one delayed or
+missed coalesced read cannot create a sensor-off gap or add a new idle wake.
 The initial zero-count, zero-timestamp
-cache is not a hardware observation. The absolute counter, observation time
-and local day are persisted in the existing health database. On restart, the
-next counter reading is diffed from that baseline. A backwards counter
-movement is retained as a `steps_reset` event. Step deltas and the absolute
-counter state commit together, so a failed baseline write cannot acknowledge
+cache is not a hardware observation. The cumulative counter, raw hardware counter, observation time and local day
+are persisted in the existing health database. On restart, the next counter
+reading is diffed from that raw baseline without treating a reboot reset as
+lost history. A backwards hardware movement is retained as a `steps_reset`
+event while its positive post-reset count is carried into the cumulative
+counter and stored as a normal step delta. Older rows migrate with an
+unknown raw baseline and preserve their cumulative value. Step deltas and both
+counter states commit together, so a failed baseline write cannot acknowledge
 the delta.
 
 ### SensorFW readiness and unsupported capability
@@ -201,10 +409,13 @@ invalidates cached sessions and readings, and discovers the replacement
 without reusing stale plugin state or session IDs. A failed owner gets
 12 bounded attempts with five seconds between failures, after which recovery
 waits for another owner change. When discovery recovers, the existing router
-and lease manager replay their validated demand. While the bundle is inactive
-or SensorFW is not ready, the router reports `backend_not_ready` and sensor
-leases are rejected. The active daemon never silently falls back to the sysfs
-backend.
+and lease manager replay their validated demand. The canonical HR and step
+plugins are lazy-loadable once the manager endpoint is ready, so a clean owner
+restart does not depend on another client loading them first. A real
+`loadPlugin`/session/socket failure remains explicit and never fabricates
+availability. While the bundle is inactive or SensorFW is not ready, the
+router reports `backend_not_ready` and sensor leases are rejected. The active
+daemon never silently falls back to the sysfs backend.
 
 This reattachment boundary recovers discovery and sessions after D-Bus owner
 replacement; it does not claim to repair SensorFW's own initial event delivery
@@ -212,8 +423,9 @@ or change its socket/protocol.
 
 The canonical SensorFW channels are `hrmsensor` and `stepcountersensor` (with
 D-Bus interfaces `local.HrmSensor` and `local.StepCounterSensor`). Beluga
-HR/steps remain explicitly unsupported if either channel is absent; powerd does
-not simulate data or read an unrelated sysfs node.
+HR/steps remain explicitly unverified if the actual plugin/session/socket
+transaction fails; powerd does not simulate data or read an unrelated sysfs
+node.
 
 ### HRV (Heart Rate Variability)
 
@@ -324,11 +536,10 @@ sync window.
 | Always-On Display | On / Off | Keep screen dimly lit (MCE `display/use_low_power_mode`) |
 | Tilt to Wake | On / Off | Wake screen on wrist raise (MCE `display/wrist_sensor_enabled`) |
 
-Display settings are applied by `DisplayController` through its MCE adapter.
-The adapter is the only production MCE client in powerd: it reads and verifies
-AOD, wrist tilt, tap action and blank inhibition, serializes touch policy writes
-while the display is verified ON, and invalidates late callbacks on MCE service
-restart. Radio, audio, sensor and GNSS services are owned by the corresponding
+Display settings are applied by `DisplayController`. Stock-capable boots can
+still use the MCE adapter; Beluga native boots use the compositor/panel backend
+and the same verified state machine for display and touch leases. Radio,
+audio, sensor and GNSS services are owned by the corresponding
 dependency bundle transaction.
 An explicit wake or touch lease request holds UI demand while it is queued,
 so Week cannot undo its display-on before the touch hardware has settled.
@@ -338,12 +549,18 @@ Lifecycle lease renewal runs only while a demand is active or a lease-file
 write needs retrying. Inactive leases are written when their state changes,
 not every 30 seconds; active leases still expire if the daemon stops.
 
-### Opt-in kernel charger observation
+CPU policy changes verify required core_ctl and CPU-online writes by readback.
+A partial failure reports an unknown applied core count (`-1`) and an error,
+rather than claiming success. Interaction boost is refused while the prior
+core policy is unverified, so its restore cannot silently substitute auto mode.
 
-`BOLIDE_POWERD_CHARGER_OBSERVER=1` adds a **read-only** observer to the existing
-daemon. It is off by default. It uses BatteryMonitor's discovered charger
-supplies and listens for Linux `power_supply` change/removal uevents for those
-exact device paths. On Beluga, the [pinned SMB2 driver][beluga-smb2] calls
+### Kernel charger observation
+
+The daemon starts a kernel-filtered power-supply observer by default. Set
+`BOLIDE_POWERD_CHARGER_OBSERVER=0` to disable it. It uses BatteryMonitor's
+discovered battery and charger supplies and listens for Linux `power_supply`
+change/removal uevents for those exact device paths. On Beluga, the
+[pinned SMB2 driver][beluga-smb2] calls
 `power_supply_changed(usb_psy)` from the USB plug IRQ path; the kernel emits
 `KOBJ_CHANGE` with the same `ONLINE`/`PRESENT` properties that the sysfs
 interface exposes. The observer does not depend on udev or call MCE.
@@ -359,59 +576,128 @@ the observer instead of keeping stale evidence; there is no polling or
 automatic socket rediscovery. This is the last event, not a current snapshot or
 a log of every plug edge. BatteryMonitor's existing aggregate telemetry,
 history, charging limit and USB policy remain authoritative and unchanged.
-No display signal, timer, sysfs read on receipt, optional service action or
-wake lock comes from the observer. A kernel socket filter drops unrelated
-uevents before delivery, and each notifier callback handles a bounded batch.
+On valid charger or capacity/status events, the monitor coalesces into one
+authoritative sysfs read after 250 ms so charging and UI state update without
+MCE heartbeat polling; no read is made for malformed or unrelated events. The
+observer is not a charger-safety replacement and creates no poll timer,
+periodic wake, display action or wake lock. A kernel socket filter drops
+unrelated uevents before delivery, and each notifier callback handles a
+bounded batch.
 
-### Experimental renderer handoff (source only)
+### Native renderer handoff and MCE compatibility
 
-`DisplayController` accepts one `DisplayBackend`. The installed daemon still
-selects only MCE; there is no runtime switch or default boot change. The
-experimental `RendererDisplayBackend` can be injected by a separate boot
-integration or a host test. It resolves the compositor to a unique D-Bus
-owner without activation and requires `AcquireDisplayControl() -> b` on
-`org.bolideos.Compositor.Power1`, at `/`, on that same owner. Only after a
-positive grant does it send the existing Lipstick `setUpdatesEnabled(b)`
-method. No framebuffer ioctl, wake lock, suspend setting or alarm is changed
-by powerd. Lipstick remains the only writer to hwcomposer.
+On Beluga, `BOLIDE_NATIVE_DISPLAY=1` selects the authoritative
+`RendererDisplayBackend`; it never falls back to MCE after selection. The
+backend uses powerd's shared system-bus connection and defers startup until
+powerd owns `org.bolideos.powerd`. It requests
+`AcquireDisplayControl(bool traceWake) -> bool` on
+`org.bolideos.Compositor.Power1`, then uses Lipstick's existing `setUpdatesEnabled(b)` method. On Beluga, the
+matching MDSS framebuffer is required at native startup. Wake performs
+`FBIOBLANK(UNBLANK)` before enabling compositor updates; blank disables
+compositor updates and waits for acknowledgement before
+`FBIOBLANK(POWERDOWN)`. If acknowledgement is lost after MDSS entered LP1 or
+LP2, powerd force-completes and verifies framebuffer state zero instead of
+leaving a visually lit panel in a permanent renderer fault. Lipstick remains
+the only hwcomposer writer.
 
 Wake or blank is verified by reading the single matching Qualcomm MDSS
 framebuffer's `show_blank_event`: driver values `1` and `0` mean fully on
 and off; LPM, unreadable and ambiguous nodes do not verify either. The
-driver state is not optical first-frame proof. The panel reader is separate
-from the D-Bus transport so other displays can supply their own readback.
+driver state is not optical first-frame proof. The panel reader and board
+control callback are separate from the D-Bus transport so other displays can
+supply their own readback and power primitive.
 Only on/off is supported; enabling AOD, gesture policy, inhibition or touch
 leases is rejected. There is no polling or automatic replay after a fault.
 
-Stock Lipstick does not provide the grant API. Before selecting this backend
-on a device, the compositor must grant to one authorized powerd D-Bus sender
-only when its renderer and panel state agree, reject legacy/other writers
-while granted (including alternate panel and ambient paths), and revoke on
-disconnect or loss of the compositor name without starting a second writer.
-The experimental boot graph must exclude MCE's display/input module and the
-legacy suspend helper from taking ownership, including after a restart.
-Absence of the MCE bus name alone is not that guarantee. Missing capability
-or an already-present legacy owner permits preflight fallback. Denial,
-ambiguous acknowledgement, owner loss or conflict after grant fails closed:
-no runtime MCE fallback. Physical-key routing to the granted renderer, first
-visible frame, alarms, charger safety, input/touch, and suspend policy still
-need separate integration and qualification before using this path on Beluga.
+The same unique connection may own `com.nokia.mce` after the grant as a
+compatibility service. A foreign MCE owner revokes native control. Missing
+capability, denial, ambiguous acknowledgement, owner loss or conflict fail
+closed, while an initially missing renderer remains a bounded startup retry.
+After a daemon exit, a replacement must explicitly acquire a fresh grant as
+the current powerd name owner, after the former unique connection has gone.
+Legacy writes remain denied during that gap. Foreign-MCE conflicts still
+latch closed; name transfer while the former connection is alive is denied.
+`MceCompatibilityBridge` serves the libmce-qt/Lipstick display, battery,
+charger, config, radio and touch-lock methods and signals. Synthetic
+battery/charger writes are denied. Generic display-on requests use the
+native seven-second inactivity policy; Voland display demand and explicit
+blanking-inhibit/notification requests retain bounded visual leases.
 
-### What still blocks an MCE-free boot
+Native display transitions serialize touch start after verified panel-on and
+touch stop before blank. A seven-second inactivity timer starts after a physical
+wake or explicit display demand, not from the initial boot readback, and is not
+restarted by touch-state verification events; a pending touch transaction is
+tracked as an asynchronous background requirement after panel-on. This lets
+the display-on acknowledgement and a later physical-off target proceed without
+waiting for systemd or a slow touch driver. Notification/alarm compatibility, charger
+and explicit display leases prevent blank until bounded expiry or release.
+Compositor process replacement is re-granted on the same exclusive powerd
+connection after a bounded owner preflight. Timed wake events
+acquire a 60-second wake lock, and physical button wake emits the existing
+alarm `powerkey` feedback signal. A physical button press while the display
+is already on starts touch shutdown immediately and requests a verified native
+blank after a bounded 1.2-second grace period instead of another wake.
+Touchscreen/pointer edges extend an already armed inactivity window while the
+display is on, but never wake a powered-off display.
+
+A blank that fails or times out is owed, not forgotten: a blank watchdog
+re-issues it with a growing delay (3 s up to 30 s, 10 s while the backend is
+down) until the panel reads off, and an inactivity timer that fires while a
+foreign operation is queued restarts after 1 s instead of being dropped. The
+watchdog never blanks a display whose inactivity was not armed, so a boot-on
+panel is untouched. Internal Display operations time out after 30 s. Display
+diagnostics report `blank_owed`, `blank_watchdog_active`, `blank_reissues`,
+`blank_failures` and `last_blank_failure`.
+
+A workout start whose required subsystem reports a permanent degraded state
+(`gnss-provider-not-installed`) fails at the next subsystem poll with
+`faults.start = subsystem_unavailable` and rolls the profile back, instead of
+waiting out the 120 s transaction deadline. Other degraded reasons keep the
+normal retry behavior. A stop that waits for an async profile restore reports
+`profile: restore_failed` only while the restore is pending; the fault is
+cleared when the stop completes.
+The native evdev reader acquires a two-second kernel suspend hold before
+posting a physical press to Qt. The renderer acquires a fifteen-second hold
+before panel control and renews it every five seconds only while the panel
+is powered. Verified blank readback releases it; framebuffer recovery retains
+it through the bounded post-blank check. Fault or owner loss stops renewal,
+and kernel expiry prevents a daemon failure from leaving an indefinite hold.
+Display inactivity and visual-lease expiry still determine when blanking occurs.
+Native display, HR and compatibility holds share the kernel's nanosecond
+timeout encoding; timed compatibility wake requests now actually last sixty
+seconds rather than sixty microseconds.
+Touch-only subsystem failures retry on a 250 ms path; the low-level easy-wake
+write/readback has twelve 100 ms-spaced attempts. Settled touch-only changes
+probe only touch, with a 100 ms post-display settle. Startup goes through the
+consumer unit so its dependency retains the `StopWhenUnneeded` hardware unit;
+a standalone hardware start can otherwise be stopped before readiness.
+Teardown retains the direct hardware-stop path and the 1.2-second
+physical-off grace. Native panel wake does not wait for touch readiness.
+
+`BOLIDE_NATIVE_WAKE_TRACE=1` requests the opt-in frame callback during the
+native grant. Beluga key devices are clocked with `EVIOCSCLOCKID(CLOCK_MONOTONIC)`;
+an unsupported ioctl falls back to monotonic receipt time. One in-memory
+trace carries physical input, queued lifecycle demand, renderer dispatch,
+renderer acknowledgement, MDSS readback and compositor `frameSwapped`
+timestamps. `GetCurrentState().display.native_wake_timing` exposes bounded
+microsecond deltas with no synchronous logging or idle polling. The trace
+retains up to four previous wakes, so reconnecting USB cannot erase the
+preceding physical wake measurement.
+The frame signal is internal queue/present instrumentation only; optical capture of
+the first visible watch face remains the acceptance endpoint.
+
+### Native cutover ownership
 
 | Path | Current owners and cutover blockers |
 | --- | --- |
-| Button to visible face | Beluga's `qpnp_pon` and `gpio_keys` feed both MCE and powerd's existing read-only evdev worker. Powerd latches physical demand before queuing its Week-to-compat callback; it does not turn the panel on. MCE coordinates MDSS framebuffer or Hybris panel resume and enables updates on Lipstick via `org.nemomobile.compositor.setUpdatesEnabled`. Lipstick and Qt's hwcomposer present the shell frame. An MCE display status/reply is not a presented frame; a compositor `frameSwapped` alone is not visible-panel proof. |
-| Blank, AOD, touch and suspend | Powerd serializes profile/display requests and verified touch-bundle changes through `DisplayController` and `DBusMceDisplayAdapter`. MCE stops renderer updates, controls blank/LPM and holds/releases its wake locks; the compositor-ready suspend helper enables kernel autosleep. The touch helper still directly queries MCE before writing its Beluga easy-wake control. Neither Beluga's framebuffer nor a renderer D-Bus reply alone supplies a native present-and-suspend contract. |
-| Boot, charger, USB and safety | The image keeps the Android `pm-service`, USB/recovery stack, MCE `battery-udev`, and DSME state/shutdown policy. Lipstick's `BatteryNotifier` is a direct `libmce-qt` client for charging, low battery and display/UI state. Neither the observer nor powerd's public telemetry replaces those safety and notification paths. |
-| Alarms | `timed` owns the alarm queue and reports `alarm_present` to powerd's fail-safe Week policy. DSME tracks alarm state and participates in boot/power modes. Lipstick uses timed for ambient wakeup events that MCE consumes. Preserve scheduled alarms, RTC wake from deep sleep, time/deadline handling, and delivery with the UI asleep before changing this ownership. |
+| Button to visible face | Powerd's evdev worker latches demand, requests the granted renderer and verifies the panel. Optional monotonic/frame diagnostics are bounded instrumentation, not optical proof. |
+| Blank, touch and suspend | `DisplayController` stops touch before blank, starts it after panel-on, and the suspend helper waits for native powerd/compositor readiness without restarting MCE. |
+| Charger, battery, USB and safety | Kernel power-supply uevents refresh canonical battery state and the compatibility bridge publishes libmce-qt notifications. DSME, Android USB/pm-service and timed remain active. |
+| Alarms | Timed remains the RTC/alarm owner. Timed wake events acquire a bounded wake lock and the alarm presenter's display request acquires a visual lease. |
 
-The production shell and Fitness app use powerd, but shell source is not the
-entire client inventory. The packaged Lipstick compositor directly calls
-MCE `set_lpm_supported`, the suspend and touch helpers still query
-`get_display_status`, and the separately packaged launcher/settings and old
-watchfaces use `Nemo.Mce`. Migrate or provide compatible interfaces for the
-clients included in each image before switching off their existing owner.
+Qualification still has to prove no MCE daemon on cold boot, same-owner MCE
+compatibility, physical wake/blank, touch, charger, low-battery, alarm,
+compositor recovery, suspend and the 770 ms external visibility ceiling.
 
 This observer deliberately does not turn the existing MCE display API into
 a hardware abstraction. Keep policy and the powerd service contract separate
@@ -445,9 +731,10 @@ and off screen, and check that existing low-battery and USB behavior still
 works. Trace repeated unplugged button wakes from settled Week/off: correlate
 the physical press and evdev edge with kernel resume, panel unblank,
 renderer enable/ack, first frame and the first **visible watch face** captured
-externally. Record median, tail and worst time. Aim lower than 770 ms and
-reject any wake over that ceiling or any regression against the matched
-baseline; a D-Bus request/ack or a frame queued to the display cannot be the
+externally. Record median, tail and worst time. The native candidate must meet
+150 ms from physical press to visible face; battery-only work separately
+preserves the 770 ms ceiling. A D-Bus request/ack or a frame queued to the
+display cannot be the
 endpoint.
 
 For endurance, use paired unplugged Week windows with comparable state of
@@ -496,6 +783,14 @@ a 60-second TTL renewed by powerd's five-second heartbeat.
 
 Profile, health, workout and bounded-sync demand are combined by
 `SubsystemController`; a bundle stops only after its last owner releases it.
+Settled empty owners are removed from both requirement maps and their reason
+cache, without removing newer in-flight demand. Empty-demand refreshes during
+startup do not prevent initialization; failed reconciliation still receives
+bounded retries even without an owner entry. Shutdown stops sync producers
+while their lifecycle dependencies are still alive, and cross-component
+callbacks use receiver-bound lifetimes.
+Cancelling an in-flight start remains pending until that worker finishes and
+the latest demand is reconciled, so display blanking cannot overtake touch work.
 The controller uses only:
 
 ```text
@@ -511,6 +806,19 @@ and `GetSensorDiagnostics`. Radio, audio, sensor and system controllers do not
 toggle lower-level services independently. The production radio controller
 does not probe BlueZ or ConnMan before its bundle is active, and the companion
 GATT server is constructed only for an active Bluetooth window.
+
+Each settled transaction used to re-observe every known bundle (a `status`
+call plus `systemctl is-active` per bundle, and `bolide-subsystemctl` itself
+forks many helpers), so every sensor lease acquire or release cost about 14
+process spawns. A bundle that is not touched by the transaction now reuses its
+last verified observation: an unwanted, unapplied bundle whose cached state is
+a verified stop for up to 30 minutes, and a wanted, applied bundle whose cached
+state is a verified start for up to 2 minutes. The cache never covers the first
+(unsettled) transaction, a sensor reset, the touch-only fast path, or any
+bundle that is degraded, faulted, unknown or being started or stopped. A bundle
+changed outside powerd is therefore noticed at the next transaction after those
+windows. `bolide-subsystemctl` also skips rewriting `<bundle>.state` and its
+journal entry when the state and reason are unchanged.
 
 ## Automation
 
@@ -759,6 +1067,14 @@ renewed every 30 seconds with a 90-second bound. Unknown or malformed lease
 files and unexpired `active=1` files locally veto Week requests in addition to
 the meta-bolide consumer's own fail-safe check.
 
+Lifecycle policy evaluation is event-driven after startup. Powerd watches
+both `/run/bolide/user-lifecycle` and its `leases` directory, so consumer
+state, stop markers and external lease creation/removal immediately re-evaluate
+policy without a settled-idle polling timer. Throttled compat and Week retries
+remain one-shot delays of five and 30 seconds respectively; active powerd
+leases or lease-storage recovery are the only reasons for the 30-second
+renewal timer.
+
 Powerd refuses Week-idle until the profile is `week`, display/UI, workout,
 sync, audio, communication/pairing and timed-alarm state are all known idle.
 Missing timed `alarm_present` remains fail-safe active. A rejected/failed
@@ -774,6 +1090,10 @@ high-rate touch stream. A key-down creates UI demand and a bounded compat
 request before an MCE display-on event can be reasserted off by committed Week
 policy. MCE display rebounds remain policy events; they do not synthesize a
 physical wake.
+
+Permanent input errors and hangups retire the affected descriptor instead of
+spinning. An inotify device event triggers rediscovery; no periodic scan or
+idle wake is added, and the shutdown pipe remains active while inputs are absent.
 
 The stop-generation exchange is:
 
@@ -793,7 +1113,8 @@ issued_unix=1700000000
 ```
 
 While the consumer owns a valid `/run/bolide/user-lifecycle/stop.lock`,
-powerd polls the exact generation/phase and blocks further Week requests.
+powerd rechecks the exact generation/phase on lifecycle state events and
+blocks further Week requests.
 If `ui`, `workout`, `sync`, `audio`, `alarm`, communication, settings or
 pairing demand is or becomes active, powerd first renews that lease and then
 atomically writes `/run/bolide/user-lifecycle/stop.cancel` with the same
@@ -891,6 +1212,9 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `RenewSensorLease` | `leaseId, ttlMs` | `bool` | Extend an owned lease |
 | `ReleaseSensorLease` | `leaseId` | `bool` | Release an owned lease and restore profile state |
 | `GetSensorDiagnostics` | none | JSON string | Backend readiness, leases, applied intervals and bounded audit events |
+| `GetHealthSummary` | none | JSON string | Read-only, bounded glance snapshot: today's persisted step deltas, latest genuine HR, recent step movement and latest accepted sleep phases |
+| `GetHealthLatest` | `metric, count` | JSON string | Bounded latest health sample read, at most 100 rows |
+| `GetHealthData` | `metric, fromTs, toTs` | JSON string | Read-only persisted health range |
 | `GetDisplayState` | none | JSON string | Truthful MCE, policy, touch, lease and battery state |
 | `SetDisplayPolicy` | `policyJson: string` | JSON result string | Atomically request readback-verified AOD/tilt/tap/blank policy |
 | `RequestDisplayState` | `on: bool` | JSON result string | Serialize an MCE wake or pre-touch-stop blank request |

@@ -40,6 +40,8 @@ public:
         bool valid = false;
         QString source;
         qint64 counter = 0;
+        qint64 hardwareCounter = -1;
+        QString bootId;
         qint64 sourceTs = 0;
         QString localDay;
         qint64 updatedAt = 0;
@@ -49,6 +51,14 @@ public:
     bool setStepCounterState(const StepCounterState &state);
     bool writeSamplesAndStepState(const QVector<Sample> &samples,
                                   const StepCounterState &state);
+
+    // Applies a pending-journal replay exactly once: samples, optional step
+    // state and the receipt commit in one transaction. AlreadyApplied means
+    // the receipt exists, so the caller may delete the journal.
+    enum class ReplayResult { Failed, Applied, AlreadyApplied };
+    ReplayResult replayJournal(const QString &journalId,
+                               const QVector<Sample> &samples,
+                               const StepCounterState *state);
 
     // ─── Read (called by D-Bus for UI) ──────────────────────────────────
 
@@ -62,6 +72,8 @@ public:
     // Returns aggregated stats: {min, max, avg, count} per time bucket
     QJsonArray queryAggregated(const QString &metric, qint64 fromTs, qint64 toTs,
                                int bucketMinutes = 60) const;
+    QJsonObject dailyHealthSummary(
+        qint64 fromTs, qint64 toTs, qint64 generatedAtMs) const;
 
     // ─── Sessions ───────────────────────────────────────────────────────
 
@@ -102,7 +114,9 @@ private:
     bool createTables();
     bool columnExists(const QString &table, const QString &column) const;
     bool writeSamplesInternal(const QVector<Sample> &samples,
-                              const StepCounterState *state);
+                              const StepCounterState *state,
+                              const QString *receiptId = nullptr);
+    bool replayReceiptExists(const QString &journalId, bool *failed) const;
     bool exec(const char *sql);
     QJsonObject importWorkoutEnvelopeInternal(
         const QString &payloadJson, bool allowOversize,

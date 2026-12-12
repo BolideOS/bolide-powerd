@@ -10,6 +10,12 @@ namespace BelugaPanelState {
 std::function<QString()> discover(
     const QString &graphicsClass = QStringLiteral("/sys/class/graphics"));
 
+// The selected framebuffer is opened lazily on the first transition and then
+// retained for the lifetime of the callback.
+std::function<bool(bool)> discoverControl(
+    const QString &graphicsClass = QStringLiteral("/sys/class/graphics"),
+    const QString &framebufferDevices = QStringLiteral("/dev"));
+
 } // namespace BelugaPanelState
 
 #endif // BELUGAPANELSTATE_H

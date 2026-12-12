@@ -15,18 +15,24 @@ set(POWERD_CORE_SOURCES
     radiocontroller.cpp
     systemcontroller.cpp
     automationengine.cpp
+    activityclassifier.cpp
     healthstore.cpp
     healthmonitor.cpp
     microcoresync.cpp
     mcedisplayadapter.cpp
+    mcecompatibilitybridge.cpp
+    kernelwakelock.cpp
     renderdisplaybackend.cpp
     belugapanelstate.cpp
+    displaybrightness.cpp
     displaycontroller.cpp
     unixsignalnotifier.cpp
+    physicalinputreader.cpp
 )
 
 set(POWERD_CORE_HEADERS
     common.h
+    monotonic.h
     profilemodel.h
     profilemanager.h
     batterymonitor.h
@@ -43,15 +49,20 @@ set(POWERD_CORE_HEADERS
     radiocontroller.h
     systemcontroller.h
     automationengine.h
+    activityclassifier.h
     healthstore.h
     healthmonitor.h
     microcoresync.h
     mcedisplayadapter.h
+    mcecompatibilitybridge.h
+    kernelwakelock.h
     displaybackend.h
     renderdisplaybackend.h
     belugapanelstate.h
+    displaybrightness.h
     displaycontroller.h
     unixsignalnotifier.h
+    physicalinputreader.h
 )
 
 # Qt5Bluetooth is required for the phone-companion GATT peripheral. It is a

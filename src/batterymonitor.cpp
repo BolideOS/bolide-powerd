@@ -36,6 +36,7 @@ BatteryMonitor::BatteryMonitor(
     , m_historyDays(DEFAULT_BATTERY_HISTORY_DAYS)
     , m_pollTimer(new QTimer(this))
     , m_heartbeatTimer(new QTimer(this))
+    , m_powerSupplyRefreshTimer(new QTimer(this))
     , m_designCapacityUah(0)
     , m_learnedCapacityUah(0)
     , m_voltageNowUv(0)
@@ -74,8 +75,13 @@ BatteryMonitor::BatteryMonitor(
 
     m_pollTimer->setTimerType(Qt::CoarseTimer);
     m_heartbeatTimer->setTimerType(Qt::CoarseTimer);
+    m_powerSupplyRefreshTimer->setSingleShot(true);
+    m_powerSupplyRefreshTimer->setInterval(250);
+    m_powerSupplyRefreshTimer->setTimerType(Qt::CoarseTimer);
     connect(m_pollTimer, &QTimer::timeout, this, &BatteryMonitor::pollBattery);
     connect(m_heartbeatTimer, &QTimer::timeout, this, &BatteryMonitor::heartbeat);
+    connect(m_powerSupplyRefreshTimer, &QTimer::timeout,
+            this, &BatteryMonitor::pollBattery);
 
     // USB unplug timer: disable USB wakeup 15s after cable removal
     m_usbUnplugTimer->setSingleShot(true);
@@ -98,8 +104,7 @@ void BatteryMonitor::start()
     m_lastRecordedLevel = m_level;
     persistCurrentEntry();
 
-    // Use adaptive poll interval: slower during idle, faster during workouts
-    m_pollTimer->start(m_workoutActive ? BATTERY_POLL_ACTIVE_MS : BATTERY_POLL_IDLE_MS);
+    updatePollSchedule();
     updateHeartbeatSchedule();
 }
 
@@ -108,7 +113,19 @@ void BatteryMonitor::startChargerObserver()
     if (m_chargerObserver)
         return;
     m_chargerObserver = new PowerSupplyObserver(this);
-    m_chargerObserver->start(m_chargerPaths);
+    connect(m_chargerObserver,
+            &PowerSupplyObserver::chargerStateObserved,
+            this, [this](const QString &, bool, qint64) {
+                if (!m_powerSupplyRefreshTimer->isActive())
+                    m_powerSupplyRefreshTimer->start();
+            });
+    connect(
+        m_chargerObserver, &PowerSupplyObserver::supplyChanged,
+        this, [this]() {
+            if (!m_powerSupplyRefreshTimer->isActive())
+                m_powerSupplyRefreshTimer->start();
+        });
+    m_chargerObserver->start(m_chargerPaths, m_powerSupplyPath);
 }
 
 QJsonObject BatteryMonitor::chargerObservationDiagnostics() const
@@ -123,6 +140,7 @@ void BatteryMonitor::stop()
     m_chargerObserver = nullptr;
     m_pollTimer->stop();
     m_heartbeatTimer->stop();
+    m_powerSupplyRefreshTimer->stop();
     m_usbUnplugTimer->stop();
 
     // Always resume charging on shutdown so a crashed/stopped powerd
@@ -154,6 +172,40 @@ bool BatteryMonitor::charging() const
 bool BatteryMonitor::chargerConnected() const
 {
     return m_chargerConnected;
+}
+
+QString BatteryMonitor::chargerType() const
+{
+    for (const QString &path : m_chargerPaths) {
+        bool connected = false;
+        for (const QString &attribute :
+             {QStringLiteral("online"), QStringLiteral("present")}) {
+            QFile state(path + QLatin1Char('/') + attribute);
+            if (state.open(QIODevice::ReadOnly | QIODevice::Text) &&
+                QString::fromLatin1(state.readAll()).trimmed() ==
+                    QLatin1String("1")) {
+                connected = true;
+                break;
+            }
+        }
+        if (!connected)
+            continue;
+        QFile type(path + QStringLiteral("/type"));
+        if (!type.open(QIODevice::ReadOnly | QIODevice::Text))
+            return QStringLiteral("other");
+        const QString name =
+            QString::fromLatin1(type.readAll()).trimmed().toLower();
+        if (name == QLatin1String("usb") ||
+            name == QLatin1String("usb_pd"))
+            return QStringLiteral("usb");
+        if (name == QLatin1String("wireless"))
+            return QStringLiteral("wireless");
+        if (name == QLatin1String("mains") ||
+            name == QLatin1String("main"))
+            return QStringLiteral("dcp");
+        return QStringLiteral("other");
+    }
+    return QStringLiteral("none");
 }
 
 int BatteryMonitor::healthPercent() const
@@ -394,10 +446,7 @@ void BatteryMonitor::setWorkoutActive(bool active)
 
     m_workoutActive = active;
 
-    // Adjust poll frequency: faster during workouts, slower during idle
-    if (m_pollTimer->isActive()) {
-        m_pollTimer->setInterval(active ? BATTERY_POLL_ACTIVE_MS : BATTERY_POLL_IDLE_MS);
-    }
+    updatePollSchedule();
     updateHeartbeatSchedule();
 }
 
@@ -463,7 +512,23 @@ void BatteryMonitor::pollBattery()
 
     // Enforce charge limit after level/charging updates
     enforceChargeLimit();
+    updatePollSchedule();
     updateHeartbeatSchedule();
+}
+
+void BatteryMonitor::updatePollSchedule()
+{
+    if (!m_running || (!m_screenOn && !m_chargerConnected &&
+                       !m_workoutActive)) {
+        m_pollTimer->stop();
+        return;
+    }
+    const int interval = m_workoutActive
+        ? BATTERY_POLL_ACTIVE_MS : BATTERY_POLL_IDLE_MS;
+    if (!m_pollTimer->isActive())
+        m_pollTimer->start(interval);
+    else if (m_pollTimer->interval() != interval)
+        m_pollTimer->setInterval(interval);
 }
 
 bool BatteryMonitor::needsHeartbeat() const
@@ -513,20 +578,13 @@ void BatteryMonitor::onDisplayStateChanged(const QString &state)
             m_lastRecordedLevel = m_level;
             m_lastInteractionRecordMs = nowMs;
         }
-        if (!m_pollTimer->isActive()) {
-            int interval = m_workoutActive ? BATTERY_POLL_ACTIVE_MS : BATTERY_POLL_IDLE_MS;
-            m_pollTimer->start(interval);
-            qDebug() << "BatteryMonitor: Screen on — resumed polling at" << interval << "ms";
-        }
     } else if (!m_screenOn && wasOn && !m_workoutActive &&
                !m_chargerConnected) {
-        // Screen off, not in workout, not charging — stop polling to let CPU suspend.
-        // Charge limit enforcement is not needed when not charging.
-        m_pollTimer->stop();
         qDebug() << "BatteryMonitor: Screen off — stopped polling";
     }
     // If charging or workout active, keep polling even with screen off
     // so charge limit and coulomb counting continue working.
+    updatePollSchedule();
     updateHeartbeatSchedule();
 }
 
@@ -553,6 +611,7 @@ void BatteryMonitor::onUsbUnplugTimeout()
     }
     if (!m_chargerConnected)
         setUsbWakeup(false);
+    updatePollSchedule();
     updateHeartbeatSchedule();
 }
 
@@ -595,6 +654,11 @@ void BatteryMonitor::readBatteryLevel()
                       status.compare(QLatin1String("Full"), Qt::CaseInsensitive) == 0);
         statusFile.close();
     }
+}
+
+void BatteryMonitor::refreshForHealthGate()
+{
+    readBatteryLevel();
 }
 
 int BatteryMonitor::readSysfsInt(const QString &filename) const

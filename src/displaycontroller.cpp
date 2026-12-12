@@ -2,6 +2,7 @@
 
 #include "batterymonitor.h"
 #include "displaybackend.h"
+#include "monotonic.h"
 #include "subsystemcontroller.h"
 
 #include <QDateTime>
@@ -23,9 +24,21 @@ const auto kTouchOwner = QStringLiteral("display-input");
 constexpr int kMinLeaseTtlMs = 1000;
 constexpr int kMaxLeaseTtlMs = 300000;
 constexpr int kOperationTimeoutMs = 4000;
+constexpr int kDisplayOperationTimeoutMs = 12000;
+constexpr int kPhysicalOffGraceMs = 1200;
 constexpr int kTouchLeaseTimeoutMs = 12000;
 constexpr int kInternalOperationTimeoutMs = 120000;
+// A blank that cannot finish in this time is retried by the blank watchdog.
+constexpr int kInternalDisplayOperationTimeoutMs = 30000;
 constexpr int kRecoveryDelayMs = 2000;
+constexpr int kNativeInactivityTimeoutMs = 7000;
+constexpr int kNativeInactivityRetryMs = 1000;
+// The inactivity timer is single-shot and a blank can fail after the arm flag
+// is cleared. This watchdog runs only while the panel is on and guarantees a
+// verified blank is eventually reached instead of leaving the panel lit.
+constexpr int kBlankWatchdogBaseMs = 3000;
+constexpr int kBlankWatchdogMaxMs = 30000;
+constexpr int kBlankWatchdogBackendDownMs = 10000;
 constexpr int kDisplayReadbackDelaysMs[] = {250, 500, 1000, 2000};
 
 bool exactTouchActive(const SubsystemController::State &state)
@@ -62,6 +75,7 @@ DisplayController::DisplayController(
     , m_displayKnown(false)
     , m_backendAvailable(backend && backend->available())
     , m_started(false)
+    , m_nativeInactivityArmed(false)
     , m_serviceGeneration(0)
     , m_snapshotGeneration(0)
     , m_initialQueriesPending(0)
@@ -76,6 +90,12 @@ DisplayController::DisplayController(
     , m_leaseExpiryTimer(this)
     , m_retryTimer(this)
     , m_initialQueryRetryTimer(this)
+    , m_nativeInactivityTimer(this)
+    , m_blankWatchdogTimer(this)
+    , m_blankOwed(false)
+    , m_blankRetries(0)
+    , m_blankReissues(0)
+    , m_blankFailures(0)
     , m_recoveryQueued(false)
 {
     m_operationTimer.setSingleShot(true);
@@ -93,6 +113,14 @@ DisplayController::DisplayController(
     m_initialQueryRetryTimer.setInterval(1000);
     connect(&m_initialQueryRetryTimer, &QTimer::timeout,
             this, &DisplayController::onInitialQueryRetry);
+    m_nativeInactivityTimer.setSingleShot(true);
+    m_nativeInactivityTimer.setTimerType(Qt::CoarseTimer);
+    connect(&m_nativeInactivityTimer, &QTimer::timeout,
+            this, &DisplayController::onNativeInactivityTimeout);
+    m_blankWatchdogTimer.setSingleShot(true);
+    m_blankWatchdogTimer.setTimerType(Qt::CoarseTimer);
+    connect(&m_blankWatchdogTimer, &QTimer::timeout,
+            this, &DisplayController::onBlankWatchdog);
 
     if (m_backend) {
         connect(m_backend, &DisplayBackend::availabilityChanged,
@@ -104,7 +132,7 @@ DisplayController::DisplayController(
         connect(m_backend, &DisplayBackend::configChanged,
                 this, &DisplayController::onBackendConfigChanged);
     }
-    if (m_subsystems && supportsInputPolicy()) {
+    if (supportsTouchControl()) {
         connect(
             m_subsystems, &SubsystemController::subsystemStateChanged,
             this, &DisplayController::onSubsystemStateChanged);
@@ -135,6 +163,8 @@ void DisplayController::start()
     if (m_started)
         return;
     m_started = true;
+    if (supportsTouchControl())
+        m_subsystems->requestStateRefresh(QStringLiteral("touch"));
     if (m_backendAvailable)
         refreshInitialSnapshot();
     else if (!supportsInputPolicy())
@@ -218,10 +248,90 @@ quint64 DisplayController::setPolicy(const QJsonObject &policy)
 
 quint64 DisplayController::requestDisplayState(bool on)
 {
+    if (on) {
+        m_nativeInactivityArmed = true;
+        setBlankOwed(false);
+        if (!displayOn())
+            m_nativeInactivityTimer.stop();
+        scheduleNativeInactivity();
+    } else {
+        m_nativeInactivityArmed = false;
+        m_nativeInactivityTimer.stop();
+        setBlankOwed(true);
+    }
     Operation operation;
     operation.type = OperationType::Display;
     operation.displayOn = on;
     return enqueueOperation(operation);
+}
+
+bool DisplayController::handlePhysicalButtonInput(
+    qint64 physicalInputMonotonicNs,
+    qint64 lifecycleRequestMonotonicNs)
+{
+    if (displayOn()) {
+        if (m_currentOperationId != 0 &&
+            !backendCallInFlight()) {
+            const auto current =
+                m_operations.constFind(m_currentOperationId);
+            if (current != m_operations.constEnd() &&
+                current->type == OperationType::Display &&
+                current->displayOn) {
+                m_operationTimer.stop();
+                m_operations.remove(m_currentOperationId);
+                m_currentOperationId = 0;
+            }
+        }
+        m_nativeInactivityArmed = false;
+        m_nativeInactivityTimer.stop();
+        setBlankOwed(true);
+        Operation operation;
+        operation.type = OperationType::Display;
+        operation.displayOn = false;
+        operation.physicalOff = true;
+        operation.internal = true;
+        const quint64 operationId =
+            enqueueOperation(operation, true);
+        QTimer::singleShot(
+            kPhysicalOffGraceMs, this,
+            [this, operationId]() {
+                if (m_operations.contains(operationId))
+                    continueWork();
+            });
+        return false;
+    }
+    notePhysicalWakeInput(
+        physicalInputMonotonicNs, lifecycleRequestMonotonicNs);
+    return true;
+}
+
+void DisplayController::noteUserInteraction()
+{
+    if (supportsInputPolicy() || !m_nativeInactivityArmed ||
+        !m_backendAvailable || !m_displayKnown || !displayOn() ||
+        !m_leases.isEmpty())
+        return;
+    m_nativeInactivityTimer.start(kNativeInactivityTimeoutMs);
+}
+
+void DisplayController::notePhysicalWakeInput(
+    qint64 physicalInputMonotonicNs,
+    qint64 lifecycleRequestMonotonicNs)
+{
+    if (!m_backend || supportsInputPolicy() || physicalInputMonotonicNs <= 0)
+        return;
+    m_nativeInactivityArmed = true;
+    setBlankOwed(false);
+    Operation operation;
+    operation.type = OperationType::Display;
+    operation.displayOn = true;
+    operation.physicalInputMonotonicNs = physicalInputMonotonicNs;
+    operation.lifecycleRequestMonotonicNs =
+        lifecycleRequestMonotonicNs > 0
+            ? lifecycleRequestMonotonicNs : monotonicNanoseconds();
+    enqueueOperation(operation, true);
+    m_nativeInactivityTimer.stop();
+    scheduleNativeInactivity();
 }
 
 quint64 DisplayController::acquireInputLease(
@@ -229,7 +339,7 @@ quint64 DisplayController::acquireInputLease(
 {
     const QString normalizedOwner = owner.trimmed();
     const QString normalizedPurpose = purpose.trimmed();
-    if (!supportsInputPolicy())
+    if (!supportsDisplayLeases())
         return rejectOperation(
             OperationType::AcquireLease, owner, purpose,
             QStringLiteral("display-input-lease-unsupported"));
@@ -370,13 +480,26 @@ QJsonObject DisplayController::diagnostics() const
 {
     QJsonObject result = state();
     result[QStringLiteral("mce_available")] = supportsInputPolicy() && m_backendAvailable;
-    if (!supportsInputPolicy()) {
+    if (m_backend && !supportsInputPolicy()) {
         result[QStringLiteral("renderer_handoff_available")] = m_backendAvailable;
         if (!m_backendAvailable)
             result[QStringLiteral("renderer_handoff_fault")] = m_backend->unavailableReason();
+        const auto wakeTiming = m_backend->wakeTiming();
+        if (!wakeTiming.isEmpty())
+            result[QStringLiteral("native_wake_timing")] = wakeTiming;
     }
     result[QStringLiteral("service_generation")] =
         static_cast<double>(m_serviceGeneration);
+    DisplayBackend::LowPowerDisplayCapabilities displayCapabilities;
+    if (m_backend) {
+        displayCapabilities =
+            m_backend->lowPowerDisplayCapabilities();
+    } else {
+        displayCapabilities.fault =
+            QStringLiteral("display_backend_unavailable");
+    }
+    result[QStringLiteral("low_power_display_capabilities")] =
+        displayCapabilities.toJson();
     result[QStringLiteral("snapshot_generation")] =
         static_cast<double>(m_snapshotGeneration);
     result[QStringLiteral("initial_queries_pending")] =
@@ -385,11 +508,23 @@ QJsonObject DisplayController::diagnostics() const
         m_operationQueue.size();
     result[QStringLiteral("operation_pending")] =
         m_currentOperationId != 0;
+    result[QStringLiteral("native_inactivity_armed")] = m_nativeInactivityArmed;
+    result[QStringLiteral("native_inactivity_timer_active")] =
+        m_nativeInactivityTimer.isActive();
+    result[QStringLiteral("native_inactivity_remaining_ms")] =
+        m_nativeInactivityTimer.remainingTime();
+    result[QStringLiteral("blank_owed")] = m_blankOwed;
+    result[QStringLiteral("blank_watchdog_active")] =
+        m_blankWatchdogTimer.isActive();
+    result[QStringLiteral("blank_reissues")] = m_blankReissues;
+    result[QStringLiteral("blank_failures")] = m_blankFailures;
+    result[QStringLiteral("last_blank_failure")] = m_lastBlankFailure;
     result[QStringLiteral("refresh_attempts")] = m_refreshAttempts;
     return result;
 }
 
-quint64 DisplayController::enqueueOperation(const Operation &source)
+quint64 DisplayController::enqueueOperation(
+    const Operation &source, bool startImmediately)
 {
     Operation operation = source;
     operation.id = ++m_nextOperationId;
@@ -403,20 +538,29 @@ quint64 DisplayController::enqueueOperation(const Operation &source)
                 onOperationDeadline(operation.id);
             });
     }
-    QTimer::singleShot(
-        0, this, &DisplayController::beginNextOperation);
-    publishState();
+    if (startImmediately && m_currentOperationId == 0) {
+        beginNextOperation();
+    } else {
+        QTimer::singleShot(
+            0, this, &DisplayController::beginNextOperation);
+        publishState();
+    }
     return operation.id;
 }
 
 int DisplayController::operationTimeoutMs(const Operation &operation)
 {
-    if (operation.internal)
-        return kInternalOperationTimeoutMs;
+    if (operation.internal) {
+        return operation.type == OperationType::Display
+            ? kInternalDisplayOperationTimeoutMs
+            : kInternalOperationTimeoutMs;
+    }
     // These operations include the panel wake and the ordered touch job.
     if (operation.type == OperationType::AcquireLease ||
         operation.type == OperationType::ReleaseLease)
         return kTouchLeaseTimeoutMs;
+    if (operation.type == OperationType::Display)
+        return kDisplayOperationTimeoutMs;
     return kOperationTimeoutMs;
 }
 
@@ -464,8 +608,8 @@ void DisplayController::beginNextOperation()
         if (operation.type == OperationType::Policy)
             applyRequestedPatch(operation.policy);
         m_operationTimer.start(operationTimeoutMs(operation));
-        publishState();
         continueWork();
+        publishState();
         return;
     }
     reconcileBackground();
@@ -580,7 +724,8 @@ void DisplayController::continueOperation(const Operation &operation)
             if (!ensureDisplayState(true, operation))
                 return;
         }
-        if (effectiveBlankPolicy(operation) !=
+        if (supportsInputPolicy() &&
+            effectiveBlankPolicy(operation) !=
             m_appliedPolicy.blankPolicy) {
             issueConfigWrite(
                 operation.id, kBlank,
@@ -589,9 +734,12 @@ void DisplayController::continueOperation(const Operation &operation)
                         QLatin1String("inhibit") ? 3 : 0));
             return;
         }
-        if (!touchStateApplied(true)) {
+        const bool touchPending =
+            supportsTouchControl() && !touchStateApplied(true);
+        if (touchPending) {
             ensureTouchState(true, operation);
-            return;
+            if (supportsInputPolicy())
+                return;
         }
         const QString id = leaseId();
         insertLease(
@@ -600,14 +748,49 @@ void DisplayController::continueOperation(const Operation &operation)
             {QStringLiteral("lease_id"), id},
             {QStringLiteral("expires_at_ms"),
              static_cast<double>(
-                 m_leases.value(id).expiresAtMs)}});
+                 m_leases.value(id).expiresAtMs)},
+            {QStringLiteral("touch_pending"), touchPending}});
         return;
     }
 
     if (operation.type == OperationType::Display) {
+        if (operation.displayOn &&
+            supportsTouchControl() &&
+            !touchStateApplied(true)) {
+            ensureTouchState(true, operation);
+        }
+        if (operation.displayOn &&
+            displayStateMatches(true) &&
+            supportsTouchControl()) {
+            const bool touchPending =
+                !touchStateApplied(true);
+            if (touchPending)
+                ensureTouchState(true, operation);
+            completeCurrentOperation(QJsonObject{
+                {QStringLiteral("touch_pending"), touchPending}
+            });
+            return;
+        }
+        if (operation.physicalOff) {
+            if (displayStateMatches(false)) {
+                completeCurrentOperation();
+                return;
+            }
+            const qint64 elapsed =
+                QDateTime::currentMSecsSinceEpoch() -
+                operation.startedAtMs;
+            if (elapsed < kPhysicalOffGraceMs &&
+                !touchStateApplied(false)) {
+                if (displayOn())
+                    ensureTouchState(false, operation);
+                return;
+            }
+            if (!ensureDisplayState(false, operation))
+                return;
+            return;
+        }
         if (displayStateMatches(operation.displayOn)) {
-            if (operation.displayOn || touchStateApplied(
-                    touchRequired(operation))) {
+            if (touchStateApplied(touchRequired(operation))) {
                 completeCurrentOperation();
                 return;
             }
@@ -642,12 +825,11 @@ void DisplayController::continueOperation(const Operation &operation)
                     QVariant::fromValue(0));
                 return;
             }
-        } else if (!touchRequired(operation) &&
-                   !touchStateApplied(false)) {
-            if (displayOn()) {
-                ensureTouchState(false, operation);
-                return;
-            }
+        }
+        if (!touchStateApplied(touchRequired(operation)) &&
+            displayOn()) {
+            ensureTouchState(touchRequired(operation), operation);
+            return;
         }
         if (!ensureDisplayState(operation.displayOn, operation))
             return;
@@ -661,13 +843,16 @@ void DisplayController::continueOperation(const Operation &operation)
             return;
         }
         const bool targetTouch = touchRequired(operation);
+        const bool backgroundNativeTouch =
+            !supportsInputPolicy();
         if (!touchStateApplied(targetTouch)) {
             if (!displayOn() &&
                 !ensureDisplayState(true, operation)) {
                 return;
             }
             if (displayOn() &&
-                !ensureTouchState(targetTouch, operation)) {
+                !ensureTouchState(targetTouch, operation) &&
+                !backgroundNativeTouch) {
                 return;
             }
         }
@@ -708,9 +893,14 @@ void DisplayController::continueOperation(const Operation &operation)
                 return;
             }
         }
-        if (touchStateApplied(touchRequired(operation)) &&
-            policySatisfied(operation)) {
-            completeCurrentOperation();
+        if (policySatisfied(operation)) {
+            const bool touchPending =
+                !touchStateApplied(targetTouch);
+            if (!touchPending || backgroundNativeTouch) {
+                completeCurrentOperation(QJsonObject{
+                    {QStringLiteral("touch_pending"), touchPending}
+                });
+            }
         }
     }
 }
@@ -744,6 +934,7 @@ void DisplayController::completeCurrentOperation(
         emit operationFinished(operationId, result);
     }
     refreshLeaseExpiryTimer();
+    scheduleNativeInactivity();
     publishState(true);
     QTimer::singleShot(
         0, this, &DisplayController::beginNextOperation);
@@ -766,6 +957,10 @@ void DisplayController::failCurrentOperation(
             ++it;
     }
     markStateFault(error, retryable);
+    if (operation.type == OperationType::Display && !operation.displayOn) {
+        ++m_blankFailures;
+        m_lastBlankFailure = error;
+    }
     if (!operation.internal) {
         QJsonObject result = resultBase(
             rejected ? QStringLiteral("rejected")
@@ -774,7 +969,7 @@ void DisplayController::failCurrentOperation(
         result[QStringLiteral("retryable")] = retryable;
         emit operationFinished(operationId, result);
     }
-    if (retryable && supportsInputPolicy())
+    if (retryable && (supportsInputPolicy() || supportsTouchControl()))
         scheduleRecovery(error);
     QTimer::singleShot(
         0, this, &DisplayController::beginNextOperation);
@@ -792,6 +987,17 @@ void DisplayController::scheduleRecovery(const QString &reason)
 bool DisplayController::supportsInputPolicy() const
 {
     return !m_backend || m_backend->supportsInputPolicy();
+}
+
+bool DisplayController::supportsDisplayLeases() const
+{
+    return m_backend && m_backend->supportsDisplayLeases();
+}
+
+bool DisplayController::supportsTouchControl() const
+{
+    return m_backend && m_subsystems &&
+        m_backend->supportsTouchControl();
 }
 
 bool DisplayController::policySupported(const PolicyPatch &patch) const
@@ -945,6 +1151,7 @@ void DisplayController::onBackendAvailabilityChanged(bool available)
         m_initialQueryRetryTimer.stop();
         refreshInitialSnapshot();
     } else {
+        m_nativeInactivityTimer.stop();
         m_displayKnown = false;
         m_policyAodKnown = false;
         m_policyTiltKnown = false;
@@ -1143,6 +1350,7 @@ void DisplayController::onSubsystemStateChanged(
                      ? reason : retryReason),
             retryable);
     }
+    scheduleNativeInactivity();
     publishState(true);
     continueWork();
 }
@@ -1151,6 +1359,7 @@ void DisplayController::onSubsystemTransitionChanged(
     bool, const QString &)
 {
     updateTouchDiagnostics();
+    scheduleNativeInactivity();
     publishState(true);
     QTimer::singleShot(
         0, this, &DisplayController::continueWork);
@@ -1163,6 +1372,7 @@ void DisplayController::onSubsystemRequirementsApplied(
         return;
     updateTouchDiagnostics();
     publishState(true);
+    scheduleNativeInactivity();
     continueWork();
 }
 
@@ -1232,6 +1442,34 @@ void DisplayController::onInitialQueryRetry()
 {
     if (m_backendAvailable)
         refreshInitialSnapshot();
+}
+
+void DisplayController::onNativeInactivityTimeout()
+{
+    if (!supportsDisplayLeases() || supportsInputPolicy() ||
+        !m_backendAvailable || !m_displayKnown || !displayOn() ||
+        !m_leases.isEmpty() || !m_nativeInactivityArmed) {
+        return;
+    }
+    for (const Operation &operation : m_operations) {
+        if (operation.type == OperationType::Display &&
+            !operation.displayOn) {
+            return;
+        }
+        if (operation.type != OperationType::Display) {
+            // The timer is single-shot: dropping it here would leave the
+            // panel armed but never blanked.
+            m_nativeInactivityTimer.start(kNativeInactivityRetryMs);
+            return;
+        }
+    }
+    m_nativeInactivityArmed = false;
+    setBlankOwed(true);
+    Operation blank;
+    blank.type = OperationType::Display;
+    blank.displayOn = false;
+    blank.internal = true;
+    enqueueOperation(blank);
 }
 
 void DisplayController::finishConfigRead(
@@ -1329,6 +1567,13 @@ bool DisplayController::applyDisplayState(
     m_rawDisplayState = normalized;
     m_displayKnown = true;
     emit displayKnownChanged(true);
+    if (m_appliedDisplayState == QLatin1String("off")) {
+        m_blankWatchdogTimer.stop();
+        setBlankOwed(false);
+    } else {
+        armBlankWatchdog();
+    }
+    scheduleNativeInactivity();
     return true;
 }
 
@@ -1381,7 +1626,9 @@ void DisplayController::issueDisplayRequest(
             return;
         operation->pendingDisplayTarget = state;
     }
-    const quint64 requestId = m_backend->requestDisplayState(state);
+    const quint64 requestId = m_backend->requestDisplayState(
+        state, operation->physicalInputMonotonicNs,
+        operation->lifecycleRequestMonotonicNs);
     if (requestId == 0) {
         failCurrentOperation(
             backendError(QStringLiteral("display-request-not-started")),
@@ -1614,6 +1861,15 @@ QString DisplayController::effectiveBlankPolicy(
 bool DisplayController::touchRequired(
     const Operation &operation) const
 {
+    if (!supportsTouchControl())
+        return false;
+    if (!supportsInputPolicy()) {
+        if (operation.type == OperationType::Display)
+            return operation.displayOn;
+        return displayOn() ||
+            operation.type == OperationType::AcquireLease ||
+            !m_leases.isEmpty();
+    }
     if (m_requestedPolicy.tapEnabled)
         return true;
     if (operation.type == OperationType::Policy &&
@@ -1631,7 +1887,7 @@ bool DisplayController::touchRequired(
 
 bool DisplayController::touchStateApplied(bool active) const
 {
-    if (!m_subsystems || !supportsInputPolicy())
+    if (!supportsTouchControl())
         return !active;
     if (m_subsystems->hasPendingRequirements(kTouchOwner))
         return false;
@@ -1649,18 +1905,13 @@ bool DisplayController::ensureTouchState(
     bool active, const Operation &operation)
 {
     Q_UNUSED(operation);
-    if (!m_subsystems || !supportsInputPolicy())
+    if (!supportsTouchControl())
         return !active;
     if (touchStateApplied(active))
         return true;
     m_subsystems->requestStateRefresh(QStringLiteral("touch"));
     QTimer::singleShot(
         1000, this, &DisplayController::continueWork);
-    if (m_subsystems->isTransitioning())
-        return false;
-    if (!displayOn()) {
-        return false;
-    }
     const QSet<QString> target =
         active ? QSet<QString>{QStringLiteral("touch")}
                : QSet<QString>();
@@ -1668,6 +1919,8 @@ bool DisplayController::ensureTouchState(
         kTouchOwner, target,
         active ? QStringLiteral("display input lease active")
                : QStringLiteral("display input lease inactive"));
+    if (m_subsystems->isTransitioning() || !displayOn())
+        return false;
     Q_UNUSED(accepted);
     return false;
 }
@@ -1777,13 +2030,18 @@ void DisplayController::insertLease(
     lease.createdAtMs = now;
     lease.expiresAtMs = now + ttlMs;
     m_leases.insert(id, lease);
+    m_nativeInactivityArmed = true;
+    setBlankOwed(false);
     refreshLeaseExpiryTimer();
+    m_nativeInactivityTimer.stop();
 }
 
 bool DisplayController::removeLease(const QString &id)
 {
     const bool removed = m_leases.remove(id) != 0;
     refreshLeaseExpiryTimer();
+    if (removed)
+        scheduleNativeInactivity();
     return removed;
 }
 
@@ -1813,6 +2071,7 @@ void DisplayController::queueExpiredLeases()
     refreshLeaseExpiryTimer();
     if (expired.isEmpty())
         return;
+    scheduleNativeInactivity();
     publishState(true);
     Operation reconcile;
     reconcile.type = OperationType::Reconcile;
@@ -1921,6 +2180,90 @@ void DisplayController::publishState(bool force)
     m_lastPublishedJson = QString::fromUtf8(
         QJsonDocument(next).toJson(QJsonDocument::Compact));
     emit stateChanged(next);
+}
+
+void DisplayController::scheduleNativeInactivity()
+{
+    if (supportsInputPolicy() || !supportsDisplayLeases() ||
+        !m_backendAvailable || !m_displayKnown || !displayOn() ||
+        !m_leases.isEmpty() || !m_nativeInactivityArmed) {
+        m_nativeInactivityTimer.stop();
+        return;
+    }
+    if (!m_nativeInactivityTimer.isActive())
+        m_nativeInactivityTimer.start(kNativeInactivityTimeoutMs);
+}
+
+void DisplayController::setBlankOwed(bool owed)
+{
+    if (supportsInputPolicy() || !supportsDisplayLeases()) {
+        m_blankOwed = false;
+        return;
+    }
+    m_blankOwed = owed;
+    if (!owed) {
+        m_blankRetries = 0;
+        return;
+    }
+    armBlankWatchdog();
+}
+
+void DisplayController::armBlankWatchdog(int delayMs)
+{
+    if (supportsInputPolicy() || !supportsDisplayLeases())
+        return;
+    if (delayMs <= 0 && m_blankWatchdogTimer.isActive())
+        return;
+    m_blankWatchdogTimer.start(
+        delayMs > 0 ? delayMs : kBlankWatchdogBaseMs);
+}
+
+void DisplayController::onBlankWatchdog()
+{
+    if (supportsInputPolicy() || !supportsDisplayLeases())
+        return;
+    if (!m_backendAvailable) {
+        armBlankWatchdog(kBlankWatchdogBackendDownMs);
+        return;
+    }
+    if (m_displayKnown && !displayOn()) {
+        setBlankOwed(false);
+        return;
+    }
+    if (!m_leases.isEmpty()) {
+        setBlankOwed(false);
+        armBlankWatchdog(kBlankWatchdogBackendDownMs);
+        return;
+    }
+    if (m_currentOperationId != 0 || !m_operationQueue.isEmpty() ||
+        backendCallInFlight()) {
+        armBlankWatchdog(kBlankWatchdogBaseMs);
+        return;
+    }
+    if (!m_blankOwed) {
+        if (m_nativeInactivityArmed && !m_nativeInactivityTimer.isActive()) {
+            scheduleNativeInactivity();
+            armBlankWatchdog(kBlankWatchdogBaseMs);
+        } else {
+            armBlankWatchdog(kBlankWatchdogBackendDownMs);
+        }
+        return;
+    }
+    // A blank was decided but the panel is still lit and nothing is working
+    // on it: the earlier attempt failed or was dropped. Retry with backoff.
+    ++m_blankReissues;
+    qWarning() << "DisplayController: re-issuing blank, attempt"
+               << m_blankReissues << "last failure" << m_lastBlankFailure;
+    Operation blank;
+    blank.type = OperationType::Display;
+    blank.displayOn = false;
+    blank.internal = true;
+    const int delay = std::min(
+        kBlankWatchdogBaseMs << std::min(m_blankRetries, 4),
+        kBlankWatchdogMaxMs);
+    m_blankRetries = std::min(m_blankRetries + 1, 4);
+    armBlankWatchdog(delay);
+    enqueueOperation(blank);
 }
 
 void DisplayController::markStateUnknown(const QString &reason)

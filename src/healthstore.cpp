@@ -122,10 +122,12 @@ bool HealthStore::open()
         return false;
     }
 
-    // WAL mode — readers don't block writers, minimal fsync
-    exec("PRAGMA journal_mode=WAL");
-    // Synchronous NORMAL — safe for WAL, avoids fsync on every commit
-    exec("PRAGMA synchronous=NORMAL");
+    // Keep each commit durable even while the WAL connection remains open.
+    if (!exec("PRAGMA journal_mode=WAL") ||
+        !exec("PRAGMA synchronous=FULL")) {
+        close();
+        return false;
+    }
     // Temp store in memory
     exec("PRAGMA temp_store=MEMORY");
     // Small cache (watch has limited RAM)
@@ -266,6 +268,11 @@ bool HealthStore::createTables()
         "WHERE legacy_source_id IS NOT NULL");
 
     ok &= exec(
+        "CREATE TABLE IF NOT EXISTS health_replay_receipts ("
+        "  journal_id TEXT PRIMARY KEY,"
+        "  applied_at INTEGER NOT NULL)");
+
+    ok &= exec(
         "CREATE TABLE IF NOT EXISTS workout_import_manifests ("
         "  migration_id TEXT PRIMARY KEY,"
         "  idempotency_key TEXT NOT NULL UNIQUE,"
@@ -334,10 +341,26 @@ bool HealthStore::createTables()
         "CREATE TABLE IF NOT EXISTS step_counter_state ("
         "  source TEXT PRIMARY KEY,"
         "  counter INTEGER NOT NULL,"
+        "  hardware_counter INTEGER NOT NULL DEFAULT -1,"
+        "  boot_id TEXT NOT NULL DEFAULT '',"
         "  source_ts INTEGER NOT NULL,"
         "  local_day TEXT NOT NULL,"
         "  updated_at INTEGER NOT NULL"
         ")");
+    if (!columnExists(
+            QStringLiteral("step_counter_state"),
+            QStringLiteral("hardware_counter"))) {
+        ok &= exec(
+            "ALTER TABLE step_counter_state "
+            "ADD COLUMN hardware_counter INTEGER NOT NULL DEFAULT -1");
+    }
+    if (!columnExists(
+            QStringLiteral("step_counter_state"),
+            QStringLiteral("boot_id"))) {
+        ok &= exec(
+            "ALTER TABLE step_counter_state "
+            "ADD COLUMN boot_id TEXT NOT NULL DEFAULT ''");
+    }
 
     return ok;
 }
@@ -358,9 +381,10 @@ bool HealthStore::writeSamplesAndStepState(
 }
 
 bool HealthStore::writeSamplesInternal(
-    const QVector<Sample> &samples, const StepCounterState *state)
+    const QVector<Sample> &samples, const StepCounterState *state,
+    const QString *receiptId)
 {
-    if (!m_db || (samples.isEmpty() && !state))
+    if (!m_db || (samples.isEmpty() && !state && !receiptId))
         return false;
 
     if (!exec("BEGIN TRANSACTION"))
@@ -427,10 +451,13 @@ bool HealthStore::writeSamplesInternal(
         sqlite3_stmt *stateStmt = nullptr;
         int rc = sqlite3_prepare_v2(m_db,
             "INSERT INTO step_counter_state "
-            "(source, counter, source_ts, local_day, updated_at) "
-            "VALUES (?, ?, ?, ?, ?) "
+            "(source, counter, hardware_counter, boot_id, source_ts, local_day, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(source) DO UPDATE SET "
-            "counter=excluded.counter, source_ts=excluded.source_ts, "
+            "counter=excluded.counter, "
+            "hardware_counter=excluded.hardware_counter, "
+            "boot_id=excluded.boot_id, "
+            "source_ts=excluded.source_ts, "
             "local_day=excluded.local_day, updated_at=excluded.updated_at",
             -1, &stateStmt, nullptr);
         if (rc != SQLITE_OK) {
@@ -441,10 +468,14 @@ bool HealthStore::writeSamplesInternal(
             sqlite3_bind_text(stateStmt, 1, source.constData(),
                               -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(stateStmt, 2, state->counter);
-            sqlite3_bind_int64(stateStmt, 3, state->sourceTs);
-            sqlite3_bind_text(stateStmt, 4, day.constData(),
+            sqlite3_bind_int64(stateStmt, 3, state->hardwareCounter);
+            QByteArray bootId = state->bootId.toUtf8();
+            sqlite3_bind_text(stateStmt, 4, bootId.constData(),
                               -1, SQLITE_TRANSIENT);
-            sqlite3_bind_int64(stateStmt, 5, state->updatedAt);
+            sqlite3_bind_int64(stateStmt, 5, state->sourceTs);
+            sqlite3_bind_text(stateStmt, 6, day.constData(),
+                              -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stateStmt, 7, state->updatedAt);
             rc = sqlite3_step(stateStmt);
             if (rc != SQLITE_DONE)
                 insertedAll = false;
@@ -453,16 +484,73 @@ bool HealthStore::writeSamplesInternal(
             sqlite3_finalize(stateStmt);
     }
 
+    if (insertedAll && receiptId) {
+        sqlite3_stmt *receiptStmt = nullptr;
+        if (sqlite3_prepare_v2(m_db,
+                "INSERT INTO health_replay_receipts (journal_id, applied_at) "
+                "VALUES (?, ?)", -1, &receiptStmt, nullptr) != SQLITE_OK) {
+            insertedAll = false;
+        } else {
+            const QByteArray id = receiptId->toUtf8();
+            sqlite3_bind_text(receiptStmt, 1, id.constData(), -1,
+                              SQLITE_TRANSIENT);
+            sqlite3_bind_int64(receiptStmt, 2,
+                               QDateTime::currentMSecsSinceEpoch());
+            insertedAll = sqlite3_step(receiptStmt) == SQLITE_DONE;
+        }
+        if (receiptStmt)
+            sqlite3_finalize(receiptStmt);
+    }
+
     if (!insertedAll) {
         exec("ROLLBACK");
         return false;
     }
-    if (!exec("COMMIT"))
+    if (!exec("COMMIT")) {
+        exec("ROLLBACK");
         return false;
+    }
 
     qDebug() << "HealthStore: Wrote" << samples.size()
              << "samples" << (state ? "and step state" : "");
     return true;
+}
+
+bool HealthStore::replayReceiptExists(const QString &journalId,
+                                      bool *failed) const
+{
+    *failed = true;
+    if (!m_db)
+        return false;
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db,
+            "SELECT 1 FROM health_replay_receipts WHERE journal_id = ?",
+            -1, &stmt, nullptr) != SQLITE_OK)
+        return false;
+    const QByteArray id = journalId.toUtf8();
+    sqlite3_bind_text(stmt, 1, id.constData(), -1, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+        return false;
+    *failed = false;
+    return rc == SQLITE_ROW;
+}
+
+HealthStore::ReplayResult HealthStore::replayJournal(
+    const QString &journalId, const QVector<Sample> &samples,
+    const StepCounterState *state)
+{
+    if (journalId.isEmpty() ||
+        (state && (!state->valid || state->source.isEmpty())))
+        return ReplayResult::Failed;
+    bool failed = false;
+    if (replayReceiptExists(journalId, &failed))
+        return ReplayResult::AlreadyApplied;
+    if (failed)
+        return ReplayResult::Failed;
+    return writeSamplesInternal(samples, state, &journalId)
+        ? ReplayResult::Applied : ReplayResult::Failed;
 }
 
 // ─── Read ───────────────────────────────────────────────────────────────────
@@ -551,7 +639,7 @@ HealthStore::StepCounterState HealthStore::stepCounterState(const QString &sourc
 
     sqlite3_stmt *stmt = nullptr;
     const int rc = sqlite3_prepare_v2(m_db,
-        "SELECT source, counter, source_ts, local_day, updated_at "
+        "SELECT source, counter, hardware_counter, boot_id, source_ts, local_day, updated_at "
         "FROM step_counter_state WHERE source = ?",
         -1, &stmt, nullptr);
     if (rc != SQLITE_OK)
@@ -563,10 +651,14 @@ HealthStore::StepCounterState HealthStore::stepCounterState(const QString &sourc
         state.source = QString::fromUtf8(
             reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0)));
         state.counter = static_cast<qint64>(sqlite3_column_int64(stmt, 1));
-        state.sourceTs = static_cast<qint64>(sqlite3_column_int64(stmt, 2));
-        state.localDay = QString::fromUtf8(
+        state.hardwareCounter =
+            static_cast<qint64>(sqlite3_column_int64(stmt, 2));
+        state.bootId = QString::fromUtf8(
             reinterpret_cast<const char *>(sqlite3_column_text(stmt, 3)));
-        state.updatedAt = static_cast<qint64>(sqlite3_column_int64(stmt, 4));
+        state.sourceTs = static_cast<qint64>(sqlite3_column_int64(stmt, 4));
+        state.localDay = QString::fromUtf8(
+            reinterpret_cast<const char *>(sqlite3_column_text(stmt, 5)));
+        state.updatedAt = static_cast<qint64>(sqlite3_column_int64(stmt, 6));
     }
     sqlite3_finalize(stmt);
     return state;
@@ -580,9 +672,13 @@ bool HealthStore::setStepCounterState(const StepCounterState &state)
     sqlite3_stmt *stmt = nullptr;
     int rc = sqlite3_prepare_v2(m_db,
         "INSERT INTO step_counter_state "
-        "(source, counter, source_ts, local_day, updated_at) VALUES (?, ?, ?, ?, ?) "
+        "(source, counter, hardware_counter, boot_id, source_ts, local_day, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(source) DO UPDATE SET "
-        "counter=excluded.counter, source_ts=excluded.source_ts, "
+        "counter=excluded.counter, "
+        "hardware_counter=excluded.hardware_counter, "
+        "boot_id=excluded.boot_id, "
+        "source_ts=excluded.source_ts, "
         "local_day=excluded.local_day, updated_at=excluded.updated_at",
         -1, &stmt, nullptr);
     if (rc != SQLITE_OK)
@@ -592,9 +688,12 @@ bool HealthStore::setStepCounterState(const StepCounterState &state)
     QByteArray day = state.localDay.toUtf8();
     sqlite3_bind_text(stmt, 1, source.constData(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 2, state.counter);
-    sqlite3_bind_int64(stmt, 3, state.sourceTs);
-    sqlite3_bind_text(stmt, 4, day.constData(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 5, state.updatedAt);
+    sqlite3_bind_int64(stmt, 3, state.hardwareCounter);
+    QByteArray bootId = state.bootId.toUtf8();
+    sqlite3_bind_text(stmt, 4, bootId.constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 5, state.sourceTs);
+    sqlite3_bind_text(stmt, 6, day.constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 7, state.updatedAt);
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     return rc == SQLITE_DONE;
@@ -636,6 +735,227 @@ QJsonArray HealthStore::queryAggregated(const QString &metric, qint64 fromTs, qi
     }
 
     sqlite3_finalize(stmt);
+    return result;
+}
+
+QJsonObject HealthStore::dailyHealthSummary(
+    qint64 fromTs, qint64 toTs, qint64 generatedAtMs) const
+{
+    QJsonObject result;
+    result[QStringLiteral("version")] = 1;
+    result[QStringLiteral("from_ts_ms")] =
+        static_cast<double>(fromTs);
+    result[QStringLiteral("to_ts_ms")] =
+        static_cast<double>(toTs);
+    result[QStringLiteral("generated_at_ms")] =
+        static_cast<double>(generatedAtMs);
+    result[QStringLiteral("available")] = false;
+    if (!m_db || fromTs <= 0 || toTs <= fromTs)
+        return result;
+
+    QJsonObject steps;
+    steps[QStringLiteral("available")] = false;
+    steps[QStringLiteral("total")] = 0;
+    steps[QStringLiteral("sample_count")] = 0;
+    steps[QStringLiteral("latest_ts_ms")] = 0;
+    sqlite3_stmt *stepsStmt = nullptr;
+    int rc = sqlite3_prepare_v2(
+        m_db,
+        "SELECT COUNT(*),COALESCE(SUM(value),0),COALESCE(MAX(ts),0) "
+        "FROM health_samples "
+        "WHERE metric='steps' AND quality=0 AND ts>=? AND ts<?",
+        -1, &stepsStmt, nullptr);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_int64(stepsStmt, 1, fromTs);
+        sqlite3_bind_int64(stepsStmt, 2, toTs);
+        if (sqlite3_step(stepsStmt) == SQLITE_ROW) {
+            const int sampleCount =
+                sqlite3_column_int(stepsStmt, 0);
+            const double total =
+                sqlite3_column_double(stepsStmt, 1);
+            const qint64 latestTs =
+                sqlite3_column_int64(stepsStmt, 2);
+            steps[QStringLiteral("sample_count")] = sampleCount;
+            steps[QStringLiteral("total")] =
+                qMax(0.0, total);
+            steps[QStringLiteral("latest_ts_ms")] =
+                static_cast<double>(latestTs);
+            steps[QStringLiteral("available")] =
+                sampleCount > 0 && latestTs > 0;
+        }
+    }
+    sqlite3_finalize(stepsStmt);
+    result[QStringLiteral("steps")] = steps;
+
+    QJsonObject heartRate;
+    heartRate[QStringLiteral("available")] = false;
+    heartRate[QStringLiteral("bpm")] = 0;
+    heartRate[QStringLiteral("quality")] = -1;
+    heartRate[QStringLiteral("ts_ms")] = 0;
+    heartRate[QStringLiteral("source")] =
+        QStringLiteral("powerd");
+    sqlite3_stmt *hrStmt = nullptr;
+    rc = sqlite3_prepare_v2(
+        m_db,
+        "SELECT value,quality,source,source_ts,ts "
+        "FROM health_samples "
+        "WHERE metric='hr' AND quality=0 AND ts>0 AND value>0 "
+        "ORDER BY ts DESC LIMIT 1",
+        -1, &hrStmt, nullptr);
+    if (rc == SQLITE_OK
+            && sqlite3_step(hrStmt) == SQLITE_ROW) {
+        const double bpm = sqlite3_column_double(hrStmt, 0);
+        const qint64 sourceTs =
+            sqlite3_column_int64(hrStmt, 3);
+        const qint64 timestamp =
+            sqlite3_column_int64(hrStmt, 4);
+        if (qIsFinite(bpm) && bpm > 0.0 && timestamp > 0) {
+            heartRate[QStringLiteral("available")] = true;
+            heartRate[QStringLiteral("bpm")] =
+                qRound(bpm);
+            heartRate[QStringLiteral("quality")] =
+                sqlite3_column_int(hrStmt, 1);
+            heartRate[QStringLiteral("source")] =
+                QString::fromUtf8(
+                    reinterpret_cast<const char *>(
+                        sqlite3_column_text(hrStmt, 2)));
+            heartRate[QStringLiteral("source_ts_ms")] =
+                static_cast<double>(sourceTs);
+            heartRate[QStringLiteral("ts_ms")] =
+                static_cast<double>(timestamp);
+        }
+    }
+    sqlite3_finalize(hrStmt);
+    result[QStringLiteral("heart_rate")] = heartRate;
+
+    QJsonObject activity;
+    activity[QStringLiteral("available")] = false;
+    activity[QStringLiteral("recent_steps")] = 0;
+    activity[QStringLiteral("sample_count")] = 0;
+    activity[QStringLiteral("window_ms")] = 10 * 60 * 1000;
+    const qint64 activityFrom =
+        qMax(fromTs, generatedAtMs - 10 * 60 * 1000LL);
+    sqlite3_stmt *activityStmt = nullptr;
+    rc = sqlite3_prepare_v2(
+        m_db,
+        "SELECT COUNT(*),COALESCE(SUM(value),0),COALESCE(MAX(ts),0) "
+        "FROM health_samples "
+        "WHERE metric='steps' AND quality=0 AND ts>=? AND ts<=?",
+        -1, &activityStmt, nullptr);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_int64(activityStmt, 1, activityFrom);
+        sqlite3_bind_int64(activityStmt, 2, generatedAtMs);
+        if (sqlite3_step(activityStmt) == SQLITE_ROW) {
+            const int sampleCount =
+                sqlite3_column_int(activityStmt, 0);
+            const int recentSteps =
+                qMax(0, qRound(
+                    sqlite3_column_double(activityStmt, 1)));
+            const qint64 latestTs =
+                sqlite3_column_int64(activityStmt, 2);
+            activity[QStringLiteral("sample_count")] =
+                sampleCount;
+            activity[QStringLiteral("recent_steps")] =
+                recentSteps;
+            activity[QStringLiteral("latest_ts_ms")] =
+                static_cast<double>(latestTs);
+            activity[QStringLiteral("available")] =
+                sampleCount > 0 && latestTs > 0
+                && recentSteps > 0;
+        }
+    }
+    sqlite3_finalize(activityStmt);
+    result[QStringLiteral("activity")] = activity;
+
+    QJsonObject sleep;
+    sleep[QStringLiteral("available")] = false;
+    sleep[QStringLiteral("duration_minutes")] = 0;
+    sleep[QStringLiteral("deep_minutes")] = 0;
+    sleep[QStringLiteral("light_minutes")] = 0;
+    sleep[QStringLiteral("rem_minutes")] = 0;
+    sleep[QStringLiteral("awake_minutes")] = 0;
+    sleep[QStringLiteral("quality_score")] = 0;
+    qint64 latestSleepEndMs = -1;
+    sqlite3_stmt *sleepStmt = nullptr;
+    rc = sqlite3_prepare_v2(
+        m_db,
+        "SELECT payload_json,created_at "
+        "FROM legacy_health_imports "
+        "WHERE kind='sleep_session' AND status='accepted' "
+        "ORDER BY created_at DESC LIMIT 100",
+        -1, &sleepStmt, nullptr);
+    if (rc == SQLITE_OK) {
+        while (sqlite3_step(sleepStmt) == SQLITE_ROW) {
+            const QJsonDocument payload =
+                QJsonDocument::fromJson(
+                    QByteArray(
+                        reinterpret_cast<const char *>(
+                            sqlite3_column_text(
+                                sleepStmt, 0))));
+            if (!payload.isObject())
+                continue;
+            const QJsonObject value = payload.object();
+            const int duration =
+                value.value(
+                    QStringLiteral("duration_minutes"))
+                    .toInt();
+            const qint64 endSeconds =
+                value.value(
+                    QStringLiteral("end_time")).toVariant()
+                    .toLongLong();
+            const qint64 startSeconds =
+                value.value(
+                    QStringLiteral("start_time")).toVariant()
+                    .toLongLong();
+            const qint64 recordEndMs =
+                qMax<qint64>(
+                    sqlite3_column_int64(sleepStmt, 1),
+                    endSeconds > 0
+                        ? endSeconds * 1000
+                        : startSeconds > 0
+                            ? startSeconds * 1000 : 0);
+            if (duration <= 0 || recordEndMs < latestSleepEndMs)
+                continue;
+            latestSleepEndMs = recordEndMs;
+            sleep[QStringLiteral("available")] = true;
+            sleep[QStringLiteral("duration_minutes")] =
+                duration;
+            sleep[QStringLiteral("deep_minutes")] =
+                qMax(0, value.value(
+                    QStringLiteral("deep_minutes")).toInt());
+            sleep[QStringLiteral("light_minutes")] =
+                qMax(0, value.value(
+                    QStringLiteral("light_minutes")).toInt());
+            sleep[QStringLiteral("rem_minutes")] =
+                qMax(0, value.value(
+                    QStringLiteral("rem_minutes")).toInt());
+            sleep[QStringLiteral("awake_minutes")] =
+                qMax(0, value.value(
+                    QStringLiteral("awake_minutes")).toInt());
+            sleep[QStringLiteral("quality_score")] =
+                qBound(0.0, value.value(
+                    QStringLiteral("quality_score"))
+                    .toDouble(), 100.0);
+            sleep[QStringLiteral("start_ts_ms")] =
+                static_cast<double>(
+                    startSeconds * 1000);
+            sleep[QStringLiteral("end_ts_ms")] =
+                static_cast<double>(
+                    endSeconds * 1000);
+            sleep[QStringLiteral("recorded_at_ms")] =
+                static_cast<double>(recordEndMs);
+        }
+    }
+    sqlite3_finalize(sleepStmt);
+    result[QStringLiteral("sleep")] = sleep;
+    result[QStringLiteral("available")] =
+        steps.value(QStringLiteral("available")).toBool()
+        || heartRate.value(
+            QStringLiteral("available")).toBool()
+        || activity.value(
+            QStringLiteral("available")).toBool()
+        || sleep.value(
+            QStringLiteral("available")).toBool();
     return result;
 }
 

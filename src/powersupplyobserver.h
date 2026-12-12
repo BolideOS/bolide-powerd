@@ -10,18 +10,28 @@ class QSocketNotifier;
 
 class PowerSupplyObserver final : public QObject
 {
+    Q_OBJECT
+
 public:
     explicit PowerSupplyObserver(QObject *parent = nullptr);
     ~PowerSupplyObserver() override;
 
-    void start(const QStringList &chargerPaths);
+    void start(
+        const QStringList &chargerPaths,
+        const QString &batteryPath = QString());
     QJsonObject diagnostics() const;
+
+signals:
+    void supplyChanged();
+    void chargerStateObserved(
+        const QString &supply, bool connected, qint64 observedBoottimeMs);
 
 private:
     struct Supply {
         QString name;
         bool hasOnline = false;
         bool hasPresent = false;
+        bool battery = false;
         int connected = -1;
         quint64 events = 0;
         qint64 observedBoottimeMs = -1;
@@ -29,7 +39,13 @@ private:
 
     // Takes ownership of testSocket when using a local datagram fixture.
     void start(const QStringList &chargerPaths, const QString &sysfsRoot,
-               int testSocket);
+               int testSocket)
+    {
+        start(chargerPaths, QString(), sysfsRoot, testSocket);
+    }
+    void start(
+        const QStringList &chargerPaths, const QString &batteryPath,
+        const QString &sysfsRoot, int testSocket);
     bool attachFilter() const;
     void drain();
     void observe(const QByteArray &message);

@@ -64,6 +64,7 @@ UserLifecycleController::UserLifecycleController(
     , m_timedQueryPending(false)
     , m_alarmStatePreservedForWeek(false)
     , m_systemWakePending(false)
+    , m_nativeWakeDisplayHandled(false)
     , m_leaseStorageReady(false)
     , m_started(false)
     , m_alarmLastVerifiedMs(0)
@@ -75,7 +76,8 @@ UserLifecycleController::UserLifecycleController(
     , m_mceQueryAttempts(0)
     , m_mceRetryCount(0)
     , m_mceDecision(QStringLiteral("not-started"))
-    , m_evaluateTimer(this)
+    , m_stateWatcher(this)
+    , m_policyRetryTimer(this)
     , m_leaseTimer(this)
     , m_mceRetryTimer(this)
     , m_timedWatcher(
@@ -90,10 +92,11 @@ UserLifecycleController::UserLifecycleController(
     m_demands[QStringLiteral("ui")] = true;
     m_demands[QStringLiteral("alarm")] = true;
 
-    m_evaluateTimer.setInterval(1000);
-    m_evaluateTimer.setTimerType(Qt::CoarseTimer);
-    connect(&m_evaluateTimer, &QTimer::timeout,
-            this, &UserLifecycleController::evaluatePolicy);
+    connect(&m_stateWatcher, &QFileSystemWatcher::directoryChanged,
+            this, &UserLifecycleController::onStateDirectoryChanged);
+    m_policyRetryTimer.setSingleShot(true);
+    connect(&m_policyRetryTimer, &QTimer::timeout,
+            this, &UserLifecycleController::evaluateNow);
     m_leaseTimer.setInterval(30000);
     m_leaseTimer.setTimerType(Qt::CoarseTimer);
     connect(&m_leaseTimer, &QTimer::timeout,
@@ -119,6 +122,11 @@ void UserLifecycleController::start()
         return;
     m_started = true;
     QDir().mkpath(m_leaseDir);
+    if (!ensureStateWatchers()) {
+        qCritical()
+            << "UserLifecycleController: state policy watcher unavailable;"
+            << "event-driven recovery may be incomplete";
+    }
     QString expectedGeneration;
     m_committedWeekReconstruction =
         expectedTimedLossValid(&expectedGeneration);
@@ -211,7 +219,6 @@ void UserLifecycleController::finishStartupReconstruction(
         m_demands[QStringLiteral("alarm")] = true;
     }
     m_leaseStorageReady = writeLeaseFiles();
-    m_evaluateTimer.start();
     updateLeaseRenewal();
     if (!m_alarmStatePreservedForWeek)
         queryTimedAlarmState();
@@ -266,8 +273,9 @@ void UserLifecycleController::notePhysicalWakeInput() noexcept
     m_systemWakePending.store(true);
 }
 
-void UserLifecycleController::handleSystemWake()
+void UserLifecycleController::handleSystemWake(bool displayHandled)
 {
+    m_nativeWakeDisplayHandled = displayHandled;
     notePhysicalWakeInput();
     if (m_startupReconstructionPending)
         finishStartupReconstruction(QStringLiteral("on"), true);
@@ -991,6 +999,8 @@ bool UserLifecycleController::requestCompat()
     const qint64 nowMs = nowSeconds * 1000;
     if (m_lastRequestOperation == QLatin1String("compat") &&
         nowMs - m_lastRequestMs < 5000) {
+        schedulePolicyRetry(
+            5000 - static_cast<int>(nowMs - m_lastRequestMs));
         return false;
     }
     QString body;
@@ -999,6 +1009,13 @@ bool UserLifecycleController::requestCompat()
                      QStringLiteral("compat"));
     body += keyValue(false, QStringLiteral("profile"),
                      QStringLiteral("compat"));
+    const bool wakeDisplay = !m_displayKnown ||
+        (!m_nativeWakeDisplayHandled &&
+         (m_displayOn || m_displayInputDemand || m_systemWakePending.load() ||
+          m_demands.value(QStringLiteral("ui"))));
+    body += keyValue(false, QStringLiteral("display"),
+                     wakeDisplay ? QStringLiteral("on")
+                                 : QStringLiteral("preserve"));
     body += keyValue(false, QStringLiteral("issued_unix"),
                      QString::number(nowSeconds));
     body += keyValue(false, QStringLiteral("expires_unix"),
@@ -1007,6 +1024,7 @@ bool UserLifecycleController::requestCompat()
         return false;
     m_lastRequestOperation = QStringLiteral("compat");
     m_lastRequestMs = nowMs;
+    m_policyRetryTimer.stop();
     return true;
 }
 
@@ -1016,8 +1034,12 @@ bool UserLifecycleController::requestWeekIdle()
     if (!internalWeekIdleSafe() || !leasesClear(&veto))
         return false;
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    if (nowMs - m_lastWeekEvaluationMs < WEEK_RETRY_DELAY_MS)
+    if (nowMs - m_lastWeekEvaluationMs < WEEK_RETRY_DELAY_MS) {
+        schedulePolicyRetry(
+            WEEK_RETRY_DELAY_MS -
+            static_cast<int>(nowMs - m_lastWeekEvaluationMs));
         return false;
+    }
     const qint64 nowSeconds = nowMs / 1000;
     QString body;
     body += keyValue(true, QStringLiteral("version"), QStringLiteral("1"));
@@ -1038,6 +1060,7 @@ bool UserLifecycleController::requestWeekIdle()
     m_lastRequestOperation = QStringLiteral("week-idle");
     m_lastRequestMs = nowMs;
     m_lastWeekEvaluationMs = nowMs;
+    m_policyRetryTimer.stop();
     return true;
 }
 
@@ -1051,6 +1074,7 @@ void UserLifecycleController::observeLastRequestResult()
     if (m_lastRequestOperation == QLatin1String("week-idle") &&
         (mode == QLatin1String("week") && applied ==
             QLatin1String("off"))) {
+        m_policyRetryTimer.stop();
         return;
     }
     if (m_lastRequestOperation == QLatin1String("week-idle") &&
@@ -1069,6 +1093,8 @@ void UserLifecycleController::evaluatePolicy()
         !QFile::exists(m_stopInProgressPath)) {
         m_systemWakePending = false;
     }
+    if (!m_systemWakePending.load() && !m_displayOn)
+        m_nativeWakeDisplayHandled = false;
     if (!m_timedServiceAvailable &&
         !expectedTimedStopAfterWeek() &&
         !expectedPreStopTimedLoss()) {
@@ -1103,6 +1129,39 @@ void UserLifecycleController::evaluatePolicy()
         return;
     }
     requestWeekIdle();
+}
+
+void UserLifecycleController::onStateDirectoryChanged(const QString &)
+{
+    ensureStateWatchers();
+    QTimer::singleShot(
+        0, this, &UserLifecycleController::evaluateNow);
+}
+
+bool UserLifecycleController::ensureStateWatchers()
+{
+    bool ready = true;
+    const QStringList paths = {m_stateDir, m_leaseDir};
+    for (const QString &path : paths) {
+        if (m_stateWatcher.directories().contains(path))
+            continue;
+        if (!m_stateWatcher.addPath(path)) {
+            qWarning() << "UserLifecycleController: cannot watch"
+                       << path;
+            ready = false;
+        }
+    }
+    return ready;
+}
+
+void UserLifecycleController::schedulePolicyRetry(int delayMs)
+{
+    if (delayMs <= 0)
+        return;
+    if (!m_policyRetryTimer.isActive() ||
+        m_policyRetryTimer.remainingTime() > delayMs) {
+        m_policyRetryTimer.start(delayMs);
+    }
 }
 
 void UserLifecycleController::evaluateNow()

@@ -37,6 +37,16 @@ public:
     }
 
     bool available() const override { return m_available; }
+    bool supportsDisplayLeases() const override { return true; }
+    bool supportsTouchControl() const override { return true; }
+    bool supportsInputPolicy() const override
+    {
+        return m_supportsInputPolicy;
+    }
+    LowPowerDisplayCapabilities lowPowerDisplayCapabilities() const override
+    {
+        return m_lowPowerDisplayCapabilities;
+    }
 
     quint64 queryDisplayState() override
     {
@@ -57,6 +67,15 @@ public:
     quint64 requestDisplayState(const QString &state) override
     {
         return add(Kind::DisplaySet, state, QVariant());
+    }
+
+    quint64 requestDisplayState(
+        const QString &state, qint64 physicalInputMonotonicNs,
+        qint64 lifecycleRequestMonotonicNs) override
+    {
+        physicalInputNs = physicalInputMonotonicNs;
+        lifecycleRequestNs = lifecycleRequestMonotonicNs;
+        return requestDisplayState(state);
     }
 
     void setAvailable(bool available)
@@ -131,6 +150,10 @@ public:
     }
 
     bool m_available = true;
+    bool m_supportsInputPolicy = true;
+    LowPowerDisplayCapabilities m_lowPowerDisplayCapabilities;
+    qint64 physicalInputNs = 0;
+    qint64 lifecycleRequestNs = 0;
     QList<Request> requests;
 
 private:
@@ -191,25 +214,46 @@ public:
             }
             return result;
         }
-        if (program != QLatin1String("/bin/systemctl"))
+        const bool helper =
+            program == QLatin1String("/usr/libexec/bolide-subsystemctl");
+        if (!helper && program != QLatin1String("/bin/systemctl"))
             return result;
-        const QString action =
+        QString action =
             arguments.contains(QStringLiteral("start"))
                 ? QStringLiteral("start")
                 : arguments.contains(QStringLiteral("stop"))
                     ? QStringLiteral("stop")
                     : arguments.value(0);
         const QString last = arguments.last();
+        if (helper) {
+            if (arguments.value(1) != QLatin1String("touch"))
+                return result;
+            action = arguments.value(0);
+            if (action == QLatin1String("hardware-start"))
+                action = QStringLiteral("start");
+            else if (action == QLatin1String("hardware-stop"))
+                action = QStringLiteral("stop");
+        }
         if (action == QLatin1String("is-active")) {
             result.success =
                 last.contains(QStringLiteral("@touch.service")) &&
                 touchState == QLatin1String("active");
             return result;
         }
-        if (!last.contains(QStringLiteral("@touch.service")))
+        if (!helper && !last.contains(QStringLiteral("@touch.service")))
             return result;
         if (action == QLatin1String("start")) {
+            if (touchState == QLatin1String("active"))
+                return result;
             ++touchStarts;
+            if (holdStart) {
+                touchState = QStringLiteral("starting");
+                touchReason = QStringLiteral("job-active");
+                touchHardwareState =
+                    QStringLiteral("transitioning");
+                touchHardwareReason = QStringLiteral("job-active");
+                return result;
+            }
             if (failStart) {
                 result.success = false;
                 result.exitCode = 1;
@@ -227,6 +271,8 @@ public:
             touchHardwareReason =
                 QStringLiteral("easy-wake-enabled");
         } else if (action == QLatin1String("stop")) {
+            if (touchState == QLatin1String("inactive"))
+                return result;
             ++touchStops;
             if (failStop) {
                 result.success = false;
@@ -239,6 +285,8 @@ public:
                     QStringLiteral("touch-readback-mismatch");
                 return result;
             }
+            if (holdStop)
+                return result;
             setTouchInactive();
         }
         return result;
@@ -263,7 +311,9 @@ public:
     int touchStarts = 0;
     int touchStops = 0;
     bool failStart = false;
+    bool holdStart = false;
     bool failStop = false;
+    bool holdStop = false;
 };
 
 class TestDisplayController : public QObject
@@ -280,6 +330,14 @@ private slots:
     void pendingForegroundRequestProtectsTheWakeUntilItsDeadline();
     void pendingPanelTransitionObservesWithoutRepeatingTheWrite();
     void weekOffStopsTouchBeforeBlank();
+    void nativeWakeAndBlankSerializeTouch();
+    void nativeWakeCompletesWhileTouchStarts();
+    void touchStateEventsDoNotExtendNativeInactivity();
+    void initialNativeOnDoesNotArmInactivity();
+    void nativeFailedBlankIsRetriedUntilPanelIsOff();
+    void nativeInactivityTimerSurvivesQueuedForeignOperation();
+    void blankWatchdogDoesNotBlankNeverArmedDisplay();
+    void userInteractionExtendsArmedInactivity();
     void expiredLeaseStopsTouchBeforeBlank();
     void mceOutageExpiresLeaseLogically();
     void activeLeaseDriftIsRepaired();
@@ -296,6 +354,10 @@ private slots:
     void batteryOnlyChangesPublishNewDisplayState();
     void mceIsOwnedOnlyByDisplayAdapter();
     void displayTransportPreservesCallerOwnership();
+    void physicalWakeDispatchesNativeDisplayWithoutEventLoopTurn();
+    void physicalButtonTogglesNativeDisplay();
+    void physicalButtonForcesBlankAfterTouchGrace();
+    void lowPowerDisplayCapabilitiesDefaultToFalse();
 
 private:
     void finishInitial(const QString &displayState =
@@ -389,6 +451,159 @@ QJsonObject TestDisplayController::resultFor(
             return arguments.value(1).toJsonObject();
     }
     return QJsonObject();
+}
+
+void TestDisplayController::physicalWakeDispatchesNativeDisplayWithoutEventLoopTurn()
+{
+    FakeMceDisplayAdapter native;
+    native.m_supportsInputPolicy = false;
+    DisplayController controller(&native, nullptr);
+    bool dispatchedBeforeTransitionPublish = false;
+    connect(
+        &controller, &DisplayController::stateChanged,
+        [&](const QJsonObject &state) {
+            if (state.value(QStringLiteral("display")).toObject()
+                    .value(QStringLiteral("serialization_state")).toString() ==
+                    QLatin1String("transitioning")) {
+                dispatchedBeforeTransitionPublish =
+                    native.nextPending(
+                        FakeMceDisplayAdapter::Kind::DisplaySet) != 0;
+            }
+        });
+    controller.start();
+    native.finishInitial(QStringLiteral("off"));
+    QVERIFY(controller.displayState() == QStringLiteral("off"));
+
+    controller.notePhysicalWakeInput(1000000, 1005000);
+    const quint64 requestId = native.nextPending(
+        FakeMceDisplayAdapter::Kind::DisplaySet,
+        QStringLiteral("on"));
+    QVERIFY(requestId != 0);
+    QVERIFY(dispatchedBeforeTransitionPublish);
+    QCOMPARE(native.physicalInputNs, qint64(1000000));
+    QCOMPARE(native.lifecycleRequestNs, qint64(1005000));
+}
+
+void TestDisplayController::physicalButtonTogglesNativeDisplay()
+{
+    FakeMceDisplayAdapter native;
+    native.m_supportsInputPolicy = false;
+    DisplayController controller(&native, nullptr);
+    controller.start();
+    native.finishInitial(QStringLiteral("off"));
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+
+    QVERIFY(controller.handlePhysicalButtonInput(1000000, 1005000));
+    const quint64 wake = native.nextPending(
+        FakeMceDisplayAdapter::Kind::DisplaySet, QStringLiteral("on"));
+    QVERIFY(wake != 0);
+    native.finish(wake, true, QVariant());
+    const quint64 wakeReadback = native.nextPending(
+        FakeMceDisplayAdapter::Kind::DisplayQuery);
+    QVERIFY(wakeReadback != 0);
+    native.finish(wakeReadback, true, QStringLiteral("on"));
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("on"));
+
+    QVERIFY(!controller.handlePhysicalButtonInput(2000000, 2005000));
+    quint64 blank = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (blank = native.nextPending(
+            FakeMceDisplayAdapter::Kind::DisplaySet,
+            QStringLiteral("off"))) != 0,
+        1000);
+    QVERIFY(blank != 0);
+}
+
+void TestDisplayController::physicalButtonForcesBlankAfterTouchGrace()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    m_display->start();
+    m_mce->finishInitial(QStringLiteral("off"));
+    QTRY_COMPARE(m_display->displayState(), QStringLiteral("off"));
+
+    m_display->requestDisplayState(true);
+    quint64 wake = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (wake = m_mce->nextPending(
+            FakeMceDisplayAdapter::Kind::DisplaySet,
+            QStringLiteral("on"))) != 0,
+        1000);
+    m_mce->finish(wake, true, QVariant());
+    quint64 readback = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (readback = m_mce->nextPending(
+            FakeMceDisplayAdapter::Kind::DisplayQuery)) != 0,
+        1000);
+    m_mce->finish(readback, true, QStringLiteral("on"));
+    QTRY_COMPARE(m_display->displayState(), QStringLiteral("on"));
+    QTRY_VERIFY(m_subsystems->isRequirementsApplied(
+        QStringLiteral("display-input"),
+        QSet<QString>{QStringLiteral("touch")}));
+    QCOMPARE(m_runner->touchState, QStringLiteral("active"));
+
+    m_runner->holdStop = true;
+    QElapsedTimer timer;
+    timer.start();
+    QVERIFY(!m_display->handlePhysicalButtonInput(
+        2000000, 2005000));
+    quint64 blank = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (blank = m_mce->nextPending(
+            FakeMceDisplayAdapter::Kind::DisplaySet,
+            QStringLiteral("off"))) != 0,
+        2500);
+    QVERIFY(timer.elapsed() >= 1100);
+    QVERIFY(timer.elapsed() < 2500);
+    m_runner->holdStop = false;
+    m_runner->setTouchInactive();
+    m_mce->finish(blank, true, QVariant());
+}
+
+void TestDisplayController::lowPowerDisplayCapabilitiesDefaultToFalse()
+{
+    DisplayController noBackend(nullptr, nullptr);
+    const QJsonObject missing =
+        noBackend.diagnostics()
+            .value(QStringLiteral("low_power_display_capabilities"))
+            .toObject();
+    QVERIFY(!missing.value(QStringLiteral("known")).toBool());
+    QVERIFY(!missing.value(QStringLiteral("plane_exists")).toBool());
+    QCOMPARE(missing.value(QStringLiteral("fault")).toString(),
+             QStringLiteral("display_backend_unavailable"));
+
+    const QJsonObject unknown =
+        m_display->diagnostics()
+            .value(QStringLiteral("low_power_display_capabilities"))
+            .toObject();
+    QVERIFY(!unknown.value(QStringLiteral("known")).toBool());
+    QVERIFY(!unknown.value(QStringLiteral("plane_exists")).toBool());
+    QVERIFY(!unknown.value(QStringLiteral("retained")).toBool());
+    QVERIFY(!unknown.value(QStringLiteral("static_content")).toBool());
+    QVERIFY(!unknown.value(QStringLiteral("privacy_marking")).toBool());
+    QVERIFY(!unknown.value(QStringLiteral("staleness_tracking")).toBool());
+    QVERIFY(!unknown.value(QStringLiteral("atomic_switch")).toBool());
+
+    m_mce->m_lowPowerDisplayCapabilities.known = true;
+    m_mce->m_lowPowerDisplayCapabilities.planeExists = true;
+    m_mce->m_lowPowerDisplayCapabilities.retained = true;
+    m_mce->m_lowPowerDisplayCapabilities.staticContent = true;
+    m_mce->m_lowPowerDisplayCapabilities.privacyMarking = true;
+    m_mce->m_lowPowerDisplayCapabilities.stalenessTracking = true;
+    m_mce->m_lowPowerDisplayCapabilities.atomicSwitch = true;
+    const QJsonObject qualified =
+        m_display->diagnostics()
+            .value(QStringLiteral("low_power_display_capabilities"))
+            .toObject();
+    QVERIFY(qualified.value(QStringLiteral("known")).toBool());
+    QVERIFY(qualified.value(QStringLiteral("plane_exists")).toBool());
+    QVERIFY(qualified.value(QStringLiteral("retained")).toBool());
+    QVERIFY(qualified.value(QStringLiteral("static_content")).toBool());
+    QVERIFY(qualified.value(QStringLiteral("privacy_marking")).toBool());
+    QVERIFY(qualified.value(QStringLiteral("staleness_tracking")).toBool());
+    QVERIFY(qualified.value(QStringLiteral("atomic_switch")).toBool());
 }
 
 void TestDisplayController::initialStateWaitsForMceAndExactReadback()
@@ -634,6 +849,252 @@ void TestDisplayController::weekOffStopsTouchBeforeBlank()
                  .toObject()
                  .value(QStringLiteral("hardware_state")).toString(),
              QStringLiteral("inactive"));
+}
+
+void TestDisplayController::nativeWakeAndBlankSerializeTouch()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    QSignalSpy finished(
+        m_display, &DisplayController::operationFinished);
+    finishInitial(QStringLiteral("off"));
+
+    const quint64 wake =
+        m_display->requestDisplayState(true);
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !resultFor(finished, wake).isEmpty(), 1000);
+    QCOMPARE(resultFor(finished, wake)
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
+    QVERIFY(m_display->displayOn());
+
+    const quint64 blank =
+        m_display->requestDisplayState(false);
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
+    finishDisplayReadback(QStringLiteral("off"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !resultFor(finished, blank).isEmpty(), 1000);
+    QCOMPARE(resultFor(finished, blank)
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
+    QVERIFY(!m_display->displayOn());
+}
+
+void TestDisplayController::nativeWakeCompletesWhileTouchStarts()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    delete m_subsystems;
+    m_subsystems = new SubsystemController(m_runner, true, this);
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    QSignalSpy finished(
+        m_display, &DisplayController::operationFinished);
+    finishInitial(QStringLiteral("off"));
+
+    m_runner->holdStart = true;
+    const quint64 wake =
+        m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !resultFor(finished, wake).isEmpty(), 1000);
+    QCOMPARE(resultFor(finished, wake)
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
+    QVERIFY(m_display->displayOn());
+    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStarts > 0, 1000);
+    QVERIFY(!m_display->touchStateApplied(true));
+}
+
+void TestDisplayController::touchStateEventsDoNotExtendNativeInactivity()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    finishInitial(QStringLiteral("off"));
+
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QTest::qWait(6200);
+    m_display->onSubsystemRequirementsApplied(
+        QStringLiteral("display-input"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1500);
+    finishDisplayReadback(QStringLiteral("off"));
+    QTRY_VERIFY_WITH_TIMEOUT(!m_display->displayOn(), 1000);
+}
+
+void TestDisplayController::initialNativeOnDoesNotArmInactivity()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    m_display->start();
+    m_mce->finishInitial(QStringLiteral("on"));
+    QTRY_COMPARE(m_display->displayState(), QStringLiteral("on"));
+    QVERIFY(!m_display->m_nativeInactivityTimer.isActive());
+    QVERIFY(!m_display->diagnostics()
+                 .value(QStringLiteral("native_inactivity_timer_active")).toBool());
+
+    m_display->requestDisplayState(true);
+    QVERIFY(m_display->m_nativeInactivityTimer.isActive());
+    QVERIFY(m_display->diagnostics()
+                .value(QStringLiteral("native_inactivity_armed")).toBool());
+    QVERIFY(m_display->diagnostics()
+                .value(QStringLiteral("native_inactivity_remaining_ms")).toInt() > 0);
+}
+
+void TestDisplayController::nativeFailedBlankIsRetriedUntilPanelIsOff()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    finishInitial(QStringLiteral("off"));
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QVERIFY(m_display->displayOn());
+
+    m_display->requestDisplayState(false);
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
+    quint64 setId = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (setId = m_mce->nextPending(
+             FakeMceDisplayAdapter::Kind::DisplaySet)) != 0, 1000);
+    m_mce->finish(setId, false, QVariant(),
+                  QStringLiteral("mce-unreachable"));
+    QTRY_COMPARE_WITH_TIMEOUT(
+        m_display->diagnostics()
+            .value(QStringLiteral("blank_failures")).toInt(), 1, 1000);
+    QVERIFY(m_display->diagnostics()
+                .value(QStringLiteral("blank_owed")).toBool());
+
+    // The failed blank must be retried without any user input.
+    QTRY_VERIFY_WITH_TIMEOUT(
+        m_display->diagnostics()
+            .value(QStringLiteral("blank_reissues")).toInt() >= 1,
+        15000);
+    quint64 retryId = 0;
+    for (int i = 0; i < 160 && retryId == 0; ++i) {
+        // Answer the observation queries a faulted controller issues; the
+        // panel is still lit because the first blank never reached MCE.
+        const quint64 query = m_mce->nextPending(
+            FakeMceDisplayAdapter::Kind::DisplayQuery);
+        if (query != 0)
+            m_mce->finish(query, true, QStringLiteral("on"));
+        retryId = m_mce->nextPending(
+            FakeMceDisplayAdapter::Kind::DisplaySet);
+        if (retryId == 0)
+            QTest::qWait(100);
+    }
+    QVERIFY(retryId != 0);
+    QVERIFY(m_display->touchStateApplied(false));
+    m_mce->finish(retryId, true, QVariant());
+    quint64 queryId = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (queryId = m_mce->nextPending(
+             FakeMceDisplayAdapter::Kind::DisplayQuery)) != 0, 1000);
+    m_mce->finish(queryId, true, QStringLiteral("off"));
+    QTRY_VERIFY_WITH_TIMEOUT(!m_display->displayOn(), 1000);
+    QVERIFY(!m_display->diagnostics()
+                 .value(QStringLiteral("blank_owed")).toBool());
+    QVERIFY(!m_display->diagnostics()
+                 .value(QStringLiteral("blank_watchdog_active")).toBool());
+}
+
+void TestDisplayController::
+    nativeInactivityTimerSurvivesQueuedForeignOperation()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    finishInitial(QStringLiteral("off"));
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+
+    DisplayController::Operation foreign;
+    foreign.id = 900001;
+    foreign.type = DisplayController::OperationType::Reconcile;
+    foreign.internal = true;
+    m_display->m_operations.insert(foreign.id, foreign);
+    m_display->m_operationQueue.append(foreign.id);
+
+    // The single-shot timer must be re-armed, not dropped, when another
+    // operation is queued at the moment it fires.
+    m_display->m_nativeInactivityTimer.stop();
+    m_display->onNativeInactivityTimeout();
+    QVERIFY(m_display->m_nativeInactivityTimer.isActive());
+    QVERIFY(m_display->diagnostics()
+                .value(QStringLiteral("native_inactivity_armed")).toBool());
+    QVERIFY(m_display->displayOn());
+
+    // The foreign operation finishes; the re-armed timer must now blank.
+    m_display->m_operationQueue.removeAll(foreign.id);
+    m_display->m_operations.remove(foreign.id);
+
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 5000);
+    quint64 setId = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (setId = m_mce->nextPending(
+             FakeMceDisplayAdapter::Kind::DisplaySet)) != 0, 3000);
+    m_mce->finish(setId, true, QVariant());
+    quint64 queryId = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (queryId = m_mce->nextPending(
+             FakeMceDisplayAdapter::Kind::DisplayQuery)) != 0, 1000);
+    m_mce->finish(queryId, true, QStringLiteral("off"));
+    QTRY_VERIFY_WITH_TIMEOUT(!m_display->displayOn(), 1000);
+}
+
+void TestDisplayController::blankWatchdogDoesNotBlankNeverArmedDisplay()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    m_display->start();
+    m_mce->finishInitial(QStringLiteral("on"));
+    QTRY_COMPARE(m_display->displayState(), QStringLiteral("on"));
+
+    // A panel found on at boot was never asked to blank; the watchdog
+    // must observe it without taking ownership of it.
+    QTest::qWait(3600);
+    QCOMPARE(m_display->diagnostics()
+                 .value(QStringLiteral("blank_reissues")).toInt(), 0);
+    QVERIFY(!m_display->diagnostics()
+                 .value(QStringLiteral("blank_owed")).toBool());
+    QCOMPARE(m_mce->nextPending(
+                 FakeMceDisplayAdapter::Kind::DisplaySet), quint64(0));
+    QCOMPARE(m_runner->touchStops, 0);
+    QVERIFY(m_display->displayOn());
+}
+
+void TestDisplayController::userInteractionExtendsArmedInactivity()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    finishInitial(QStringLiteral("off"));
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(
+        m_runner->touchStarts, 1, 1000);
+    QTest::qWait(6200);
+    m_display->noteUserInteraction();
+    QTest::qWait(1000);
+    QVERIFY(m_display->displayOn());
+    QCOMPARE(m_runner->touchStops, 0);
 }
 
 void TestDisplayController::expiredLeaseStopsTouchBeforeBlank()

@@ -10,9 +10,11 @@ class TestUserLifecycle : public QObject
     Q_OBJECT
 
 private slots:
-    void testServiceWaitsForLifecycleStateInitialization();
+    void testServiceDoesNotActivateLegacyMce();
     void testAtomicRequestAndLeaseSchema();
+    void testBackgroundCompatPreservesDisplay();
     void testRenewalSkipsIdleAndPreservesExpiryAndRecovery();
+    void testStateWatcherHandlesExternalLeaseChanges();
     void testUnknownOrMalformedLeaseVetoesWeekIdle();
     void testWeekIdleBlockedByActiveDemand();
     void testRejectedWeekRequestFallsBackToCompat();
@@ -20,6 +22,7 @@ private slots:
     void testPreStopTimedLossUsesPublishedMarker();
     void testPreStopDisplayOnIsReassertedWithoutUiDemand();
     void testPhysicalWakeRestoresCommittedWeek();
+    void testNativePhysicalWakePreservesDisplayAcrossOff();
     void testPhysicalWakeCompletesStartupWithoutMce();
     void testWarmupDisplayReboundDoesNotCreateUiDemand();
     void testUnchangedDemandDoesNotRequeueWork();
@@ -99,18 +102,14 @@ void TestUserLifecycle::startWithMce(
     controller.finishStartupReconstruction(displayState, true);
 }
 
-void TestUserLifecycle::testServiceWaitsForLifecycleStateInitialization()
+void TestUserLifecycle::testServiceDoesNotActivateLegacyMce()
 {
     const QString unit = readFile(
         QStringLiteral(CMAKE_SOURCE_DIR "/data/bolide-powerd.service"));
     QVERIFY(!unit.isEmpty());
+    QVERIFY(!unit.contains(QStringLiteral("mce.service")));
     QVERIFY(unit.split(QLatin1Char('\n')).contains(
-        QStringLiteral(
-            "Wants=mce.service")));
-    QVERIFY(unit.split(QLatin1Char('\n')).contains(
-        QStringLiteral(
-            "After=dbus.service mce.service "
-            "bolide-user-lifecycle-init.service")));
+        QStringLiteral("After=dbus.service")));
 }
 
 void TestUserLifecycle::testAtomicRequestAndLeaseSchema()
@@ -147,9 +146,32 @@ void TestUserLifecycle::testAtomicRequestAndLeaseSchema()
         QVERIFY(lease.contains(QStringLiteral("active=0")));
         QVERIFY(lease.contains(QStringLiteral("expires_unix=")));
     }
+
     QVERIFY(!QFile::exists(
         QDir(dir.path()).filePath(
             QStringLiteral(".transaction.request"))));
+}
+
+void TestUserLifecycle::testBackgroundCompatPreservesDisplay()
+{
+    for (const QString &kind : {
+             QStringLiteral("sync"), QStringLiteral("alarm"), QStringLiteral("ui")}) {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        UserLifecycleController controller(dir.path());
+        controller.setActiveProfile(QStringLiteral("week"));
+        controller.setDisplayState(QStringLiteral("off"));
+        controller.setAlarmPresent(false);
+        startWithMce(controller);
+        writeStatus(dir.path(), QStringLiteral("mode"), QStringLiteral("week"));
+        writeStatus(dir.path(), QStringLiteral("applied"), QStringLiteral("off"));
+        controller.setDemand(kind, true);
+        controller.evaluateNow();
+        const QString request = readFile(dir.filePath(QStringLiteral("transaction.request")));
+        QVERIFY(request.contains(QStringLiteral("operation=compat\n")));
+        QVERIFY(request.contains(kind == QLatin1String("ui")
+            ? QStringLiteral("display=on\n") : QStringLiteral("display=preserve\n")));
+    }
 }
 
 void TestUserLifecycle::testRenewalSkipsIdleAndPreservesExpiryAndRecovery()
@@ -191,6 +213,71 @@ void TestUserLifecycle::testRenewalSkipsIdleAndPreservesExpiryAndRecovery()
     controller.renewLeases();
     QVERIFY(controller.m_leaseStorageReady);
     QVERIFY(readFile(sync).contains(QStringLiteral("active=0")));
+    QVERIFY(!controller.m_leaseTimer.isActive());
+}
+
+void TestUserLifecycle::testStateWatcherHandlesExternalLeaseChanges()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    UserLifecycleController controller(dir.path());
+    controller.setActiveProfile(QStringLiteral("week"));
+    controller.setDisplayState(QStringLiteral("off"));
+    controller.setAlarmPresent(false);
+    startWithMce(controller);
+    QTRY_VERIFY(!controller.m_timedQueryPending);
+    controller.setAlarmPresent(false);
+    controller.m_lastWeekEvaluationMs = 0;
+    controller.evaluateNow();
+    QTRY_VERIFY(controller.m_stateWatcher.directories()
+                    .contains(dir.path()));
+    QTRY_VERIFY(controller.m_stateWatcher.directories()
+                    .contains(dir.filePath(QStringLiteral("leases"))));
+    QVERIFY(controller.internalWeekIdleSafe());
+    writeStatus(dir.path(), QStringLiteral("mode"),
+                QStringLiteral("week"));
+    writeStatus(dir.path(), QStringLiteral("applied"),
+                QStringLiteral("off"));
+    controller.evaluateNow();
+    QVERIFY(!controller.m_policyRetryTimer.isActive());
+    QVERIFY(!controller.m_leaseTimer.isActive());
+    const QString externalLease =
+        dir.filePath(QStringLiteral("leases/external-workout.lease"));
+    writeText(
+        externalLease,
+        QStringLiteral(
+            "version=1\nowner=external-test\nkind=workout\n"
+            "active=1\nexpires_unix=4102444800\n"));
+
+    QTRY_VERIFY(
+        readFile(dir.filePath(QStringLiteral("transaction.request")))
+            .contains(QStringLiteral("operation=compat")));
+
+    writeStatus(dir.path(), QStringLiteral("mode"),
+                QStringLiteral("compat"));
+    writeStatus(dir.path(), QStringLiteral("applied"),
+                QStringLiteral("on"));
+    controller.m_lastWeekEvaluationMs = 0;
+    QSignalSpy leaseChanges(
+        &controller.m_stateWatcher,
+        &QFileSystemWatcher::directoryChanged);
+    QVERIFY(QFile::remove(externalLease));
+    QTRY_VERIFY(!leaseChanges.isEmpty());
+    QVERIFY(!controller.m_systemWakePending.load());
+    QVERIFY(controller.m_leaseStorageReady);
+    QCOMPARE(controller.m_activeProfileId, QStringLiteral("week"));
+    QVERIFY(controller.m_displayKnown);
+    QVERIFY(!controller.m_displayOn);
+    QVERIFY(controller.m_alarmKnown);
+    QVERIFY(!QFile::exists(controller.m_stopLockPath));
+    QVERIFY(!QFile::exists(controller.m_stopInProgressPath));
+    QVERIFY(!controller.m_demands.values().contains(true));
+    QVERIFY(controller.internalWeekIdleSafe());
+    QCOMPARE(controller.statusValue(QStringLiteral("mode")),
+             QStringLiteral("compat"));
+    QTRY_VERIFY(
+        readFile(dir.filePath(QStringLiteral("transaction.request")))
+            .contains(QStringLiteral("operation=week-idle")));
     QVERIFY(!controller.m_leaseTimer.isActive());
 }
 
@@ -513,6 +600,7 @@ void TestUserLifecycle::testPhysicalWakeRestoresCommittedWeek()
             QStringLiteral("transaction.request")));
     QVERIFY(request.contains(QStringLiteral("operation=compat")));
     QVERIFY(request.contains(QStringLiteral("profile=compat")));
+    QVERIFY(request.contains(QStringLiteral("display=on\n")));
 }
 
 void TestUserLifecycle::testPhysicalWakeCompletesStartupWithoutMce()
@@ -536,6 +624,40 @@ void TestUserLifecycle::testPhysicalWakeCompletesStartupWithoutMce()
     QVERIFY(readFile(QDir(dir.path()).filePath(
         QStringLiteral("transaction.request")))
             .contains(QStringLiteral("operation=compat")));
+}
+
+void TestUserLifecycle::testNativePhysicalWakePreservesDisplayAcrossOff()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    UserLifecycleController controller(dir.path());
+    controller.setActiveProfile(QStringLiteral("week"));
+    controller.setDisplayState(QStringLiteral("off"));
+    controller.setAlarmPresent(false);
+    startWithMce(controller);
+    writeStatus(dir.path(), QStringLiteral("mode"), QStringLiteral("week"));
+    writeStatus(dir.path(), QStringLiteral("applied"), QStringLiteral("off"));
+    const QString path = QDir(dir.path()).filePath(
+        QStringLiteral("transaction.request"));
+
+    controller.handleSystemWake(true);
+    QVERIFY(readFile(path).contains(QStringLiteral("display=preserve\n")));
+    controller.setDisplayState(QStringLiteral("off"));
+    controller.m_lastRequestMs = 0;
+    controller.evaluateNow();
+    QVERIFY(readFile(path).contains(QStringLiteral("display=preserve\n")));
+
+    writeStatus(dir.path(), QStringLiteral("mode"), QStringLiteral("compat"));
+    writeStatus(dir.path(), QStringLiteral("applied"), QStringLiteral("on"));
+    controller.m_lastWeekEvaluationMs = 0;
+    controller.evaluateNow();
+    QVERIFY(readFile(path).contains(QStringLiteral("operation=week-idle\n")));
+    writeStatus(dir.path(), QStringLiteral("mode"), QStringLiteral("week"));
+    writeStatus(dir.path(), QStringLiteral("applied"), QStringLiteral("off"));
+    controller.handleSystemWake();
+    controller.m_lastRequestMs = 0;
+    controller.evaluateNow();
+    QVERIFY(readFile(path).contains(QStringLiteral("display=on\n")));
 }
 
 void TestUserLifecycle::testWarmupDisplayReboundDoesNotCreateUiDemand()

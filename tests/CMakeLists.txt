@@ -42,6 +42,10 @@ add_executable(tst_healthmonitor tst_healthmonitor.cpp)
 target_link_libraries(tst_healthmonitor Qt5::Test powerd-core)
 add_test(NAME tst_healthmonitor COMMAND tst_healthmonitor)
 
+add_executable(tst_healthsummary tst_healthsummary.cpp)
+target_link_libraries(tst_healthsummary Qt5::Test powerd-core)
+add_test(NAME tst_healthsummary COMMAND tst_healthsummary)
+
 add_executable(tst_workoutcontroller tst_workoutcontroller.cpp)
 target_link_libraries(tst_workoutcontroller Qt5::Test powerd-core)
 add_test(NAME tst_workoutcontroller COMMAND tst_workoutcontroller)
@@ -76,9 +80,19 @@ add_executable(tst_rendererhandoff tst_rendererhandoff.cpp
 target_link_libraries(tst_rendererhandoff Qt5::Test powerd-core)
 if(DBUS_RUN_SESSION)
     add_test(NAME tst_rendererhandoff
-        COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:tst_rendererhandoff>)
+        COMMAND ${DBUS_RUN_SESSION} -- ${CMAKE_CROSSCOMPILING_EMULATOR}
+            $<TARGET_FILE:tst_rendererhandoff>)
 else()
     message(WARNING "dbus-run-session not found; tst_rendererhandoff is not registered")
+endif()
+
+add_executable(tst_mcecompat tst_mcecompat.cpp)
+target_link_libraries(tst_mcecompat Qt5::Test Qt5::DBus powerd-core)
+if(DBUS_RUN_SESSION)
+    add_test(NAME tst_mcecompat
+        COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:tst_mcecompat>)
+else()
+    message(WARNING "dbus-run-session not found; tst_mcecompat is not registered")
 endif()
 
 add_executable(tst_unixsignals tst_unixsignals.cpp)

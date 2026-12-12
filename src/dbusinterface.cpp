@@ -12,6 +12,7 @@
 #include <QJsonParseError>
 #include <QDBusMessage>
 #include <QDBusConnection>
+#include <QDateTime>
 #include <QDebug>
 
 DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
@@ -1161,4 +1162,70 @@ QString DBusInterface::GetHealthLatest(const QString &metric, int count)
 
     QJsonDocument doc(data);
     return QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
+}
+
+QString DBusInterface::GetHealthSummary()
+{
+    if (!m_healthStore) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("version"), 1},
+            {QStringLiteral("available"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("health store unavailable")}});
+    }
+
+    const bool wasOpen = m_healthStore->isOpen();
+    if (!wasOpen && !m_healthStore->open()) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("version"), 1},
+            {QStringLiteral("available"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("health store unavailable")}});
+    }
+
+    const qint64 generatedAtMs =
+        QDateTime::currentMSecsSinceEpoch();
+    const QDate today = QDate::currentDate();
+    const qint64 fromTs =
+        QDateTime(today, QTime(0, 0)).toMSecsSinceEpoch();
+    const qint64 toTs =
+        QDateTime(today.addDays(1), QTime(0, 0))
+            .toMSecsSinceEpoch();
+    QJsonObject result = m_healthStore->dailyHealthSummary(
+        fromTs, toTs, generatedAtMs);
+    result[QStringLiteral("day")] =
+        today.toString(Qt::ISODate);
+
+    if (m_healthMonitor) {
+        const QJsonObject health =
+            m_healthMonitor->diagnostics();
+        QJsonObject activity =
+            result.value(QStringLiteral("activity"))
+                .toObject();
+        activity[QStringLiteral("state")] =
+            health.value(
+                QStringLiteral("activity_state"))
+                .toString(QStringLiteral("unknown"));
+        activity[QStringLiteral("confidence")] =
+            health.value(
+                QStringLiteral("activity_confidence"))
+                .toDouble(0.0);
+        activity[QStringLiteral("adaptive_hr_active")] =
+            health.value(
+                QStringLiteral("adaptive_hr_active"))
+                .toBool(false);
+        activity[QStringLiteral("burst_active")] =
+            health.value(
+                QStringLiteral("activity_burst_active"))
+                .toBool(false);
+        activity[QStringLiteral("fault")] =
+            health.value(
+                QStringLiteral("activity_fault"))
+                .toString();
+        result[QStringLiteral("activity")] = activity;
+    }
+
+    if (!wasOpen)
+        m_healthStore->close();
+    return compactJson(result);
 }

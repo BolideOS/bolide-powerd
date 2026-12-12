@@ -13,6 +13,7 @@ static const char *SYSTEMD_MANAGER_INTERFACE = "org.freedesktop.systemd1.Manager
 SystemController::SystemController(QObject *parent)
     : QObject(parent)
     , m_systemd(nullptr)
+    , m_sysRoot(QStringLiteral("/sys"))
     , m_systemdAvailable(false)
     , m_radiosEnabled(false)
     , m_preBoostGovernor(CpuGovernor::Auto)
@@ -128,7 +129,8 @@ bool SystemController::writeSysfs(const QString &path, const QString &value)
     }
     qint64 written = f.write(value.toUtf8());
     bool ok = f.flush();
-    if (written < 0 || !ok || f.error() != QFile::NoError) {
+    if (written != value.toUtf8().size() || !ok ||
+        f.error() != QFile::NoError) {
         qWarning() << "SystemController: Failed to write" << value << "to" << path
                    << "error:" << f.errorString();
         f.close();
@@ -151,7 +153,7 @@ QString SystemController::readSysfs(const QString &path)
 
 QString SystemController::detectBestGovernor()
 {
-    QString avail = readSysfs(QStringLiteral("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"));
+    QString avail = readSysfs(m_sysRoot + QStringLiteral("/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"));
     if (avail.isEmpty()) return QStringLiteral("schedutil");
 
     // Prefer schedutil > ondemand > conservative > powersave
@@ -174,7 +176,7 @@ bool SystemController::setCpuGovernor(CpuGovernor governor)
     }
     
     // Validate that requested governor is actually available on this hardware
-    QString avail = readSysfs(QStringLiteral("/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"));
+    QString avail = readSysfs(m_sysRoot + QStringLiteral("/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"));
     if (!avail.isEmpty() && !avail.contains(govStr)) {
         QString fallback = detectBestGovernor();
         qWarning() << "SystemController: Governor" << govStr << "not available (have:" << avail.trimmed()
@@ -185,10 +187,10 @@ bool SystemController::setCpuGovernor(CpuGovernor governor)
     qDebug() << "SystemController: Setting CPU governor to" << govStr;
 
     bool success = true;
-    QDir cpuDir(QStringLiteral("/sys/devices/system/cpu/"));
+    QDir cpuDir(m_sysRoot + QStringLiteral("/devices/system/cpu/"));
     const auto entries = cpuDir.entryList({QStringLiteral("cpu[0-9]*")}, QDir::Dirs);
     for (const QString &cpu : entries) {
-        QString path = QStringLiteral("/sys/devices/system/cpu/%1/cpufreq/scaling_governor").arg(cpu);
+        QString path = (m_sysRoot + QStringLiteral("/devices/system/cpu/%1/cpufreq/scaling_governor")).arg(cpu);
         if (QFile::exists(path)) {
             if (!writeSysfs(path, govStr)) {
                 qWarning() << "SystemController: Failed to set governor for" << cpu;
@@ -203,6 +205,20 @@ bool SystemController::setCpuGovernor(CpuGovernor governor)
     return success;
 }
 
+bool SystemController::writeVerifiedSysfs(const QString &path, const QString &value)
+{
+    if (!writeSysfs(path, value)) {
+        return false;
+    }
+    const QString actual = readSysfs(path);
+    if (actual != value) {
+        qWarning() << "SystemController: Readback mismatch for" << path
+                   << "wrote" << value << "read" << actual;
+        return false;
+    }
+    return true;
+}
+
 bool SystemController::setCpuMaxCores(int maxCores)
 {
     // 0 = auto (core_ctl manages hotplug), 1-4 = force exactly N cores
@@ -210,47 +226,73 @@ bool SystemController::setCpuMaxCores(int maxCores)
              << (maxCores == 0 ? "(core_ctl auto)" : "(manual)");
 
     bool success = true;
-    const QString coreCtlBase = QStringLiteral("/sys/devices/system/cpu/cpu0/core_ctl/");
-    bool hasCoreCtl = QFile::exists(coreCtlBase + QStringLiteral("enable"));
+    bool wrote = false;
+    const QString cpuBase = m_sysRoot + QStringLiteral("/devices/system/cpu/");
+    const QString coreCtlBase = cpuBase + QStringLiteral("cpu0/core_ctl/");
+    const bool hasCoreCtl = QFile::exists(coreCtlBase + QStringLiteral("enable"));
+    QDir cpuDir(cpuBase);
+    const auto entries = cpuDir.entryList({QStringLiteral("cpu[0-9]*")}, QDir::Dirs | QDir::NoDotAndDotDot);
 
     if (maxCores == 0 && hasCoreCtl) {
-        // Auto mode: let core_ctl dynamically hotplug cores based on load
-        // First bring all cores online so core_ctl can manage them
-        QDir cpuDir(QStringLiteral("/sys/devices/system/cpu/"));
-        const auto entries = cpuDir.entryList({QStringLiteral("cpu[0-9]*")}, QDir::Dirs | QDir::NoDotAndDotDot);
+        // Verify online state before re-enabling autonomous hotplug.
+        if (!writeVerifiedSysfs(coreCtlBase + QStringLiteral("enable"),
+                                QStringLiteral("0"))) {
+            m_currentCpuConfig.max_cores = kCpuCoresUnknown;
+            emit systemError(QStringLiteral("cpu"),
+                             QStringLiteral("Cannot disable core_ctl for setup"));
+            return false;
+        }
+        // Bring all cores online so core_ctl can manage them.
         for (const QString &cpuName : entries) {
-            QString onlinePath = QStringLiteral("/sys/devices/system/cpu/%1/online").arg(cpuName);
+            const QString onlinePath = cpuBase + cpuName + QStringLiteral("/online");
             if (!QFile::exists(onlinePath)) continue;
-            writeSysfs(onlinePath, QStringLiteral("1"));
+            wrote = true;
+            if (!writeVerifiedSysfs(onlinePath, QStringLiteral("1"))) {
+                qWarning() << "SystemController: Failed to set" << cpuName << "online=1";
+                success = false;
+            }
         }
 
-        // Configure core_ctl thresholds for responsive auto-scaling
-        writeSysfs(coreCtlBase + QStringLiteral("min_cpus"), QStringLiteral("1"));
-        writeSysfs(coreCtlBase + QStringLiteral("max_cpus"), QStringLiteral("4"));
+        const QPair<QString, QString> required[] = {
+            {QStringLiteral("min_cpus"), QStringLiteral("1")},
+            {QStringLiteral("max_cpus"), QStringLiteral("4")},
+            {QStringLiteral("enable"), QStringLiteral("1")},
+        };
+        // Thresholds are tuning only; failures are logged but not fatal.
         writeSysfs(coreCtlBase + QStringLiteral("busy_up_thres"), QStringLiteral("60 60 60 60"));
         writeSysfs(coreCtlBase + QStringLiteral("busy_down_thres"), QStringLiteral("25 25 25 25"));
         writeSysfs(coreCtlBase + QStringLiteral("offline_delay_ms"), QStringLiteral("100"));
-        writeSysfs(coreCtlBase + QStringLiteral("enable"), QStringLiteral("1"));
-        qDebug() << "SystemController: core_ctl enabled (min=1, max=4, up=60%, down=25%)";
+        for (const auto &item : required) {
+            wrote = true;
+            if (!writeVerifiedSysfs(coreCtlBase + item.first, item.second)) {
+                qWarning() << "SystemController: Failed to set core_ctl" << item.first;
+                success = false;
+            }
+        }
     } else {
-        // Manual mode: disable core_ctl and force exactly N cores
+        // Manual mode: disable core_ctl and force exactly N cores.
         if (hasCoreCtl) {
-            writeSysfs(coreCtlBase + QStringLiteral("enable"), QStringLiteral("0"));
+            wrote = true;
+            if (!writeVerifiedSysfs(coreCtlBase + QStringLiteral("enable"), QStringLiteral("0"))) {
+                qWarning() << "SystemController: Failed to disable core_ctl";
+                m_currentCpuConfig.max_cores = kCpuCoresUnknown;
+                emit systemError(QStringLiteral("cpu"),
+                                 QStringLiteral("Cannot disable core_ctl"));
+                return false;
+            }
         }
 
-        QDir cpuDir(QStringLiteral("/sys/devices/system/cpu/"));
-        const auto entries = cpuDir.entryList({QStringLiteral("cpu[0-9]*")}, QDir::Dirs | QDir::NoDotAndDotDot);
         for (const QString &cpuName : entries) {
-            QString onlinePath = QStringLiteral("/sys/devices/system/cpu/%1/online").arg(cpuName);
+            const QString onlinePath = cpuBase + cpuName + QStringLiteral("/online");
             if (!QFile::exists(onlinePath)) continue;
 
-            int cpuNum = cpuName.midRef(3).toInt();
+            const int cpuNum = cpuName.midRef(3).toInt();
             if (cpuNum == 0) continue;
 
-            bool shouldBeOnline = (maxCores <= 0) || (cpuNum < maxCores);
-            QString value = shouldBeOnline ? QStringLiteral("1") : QStringLiteral("0");
-
-            if (!writeSysfs(onlinePath, value)) {
+            const bool shouldBeOnline = (maxCores <= 0) || (cpuNum < maxCores);
+            const QString value = shouldBeOnline ? QStringLiteral("1") : QStringLiteral("0");
+            wrote = true;
+            if (!writeVerifiedSysfs(onlinePath, value)) {
                 qWarning() << "SystemController: Failed to set" << cpuName << "online=" << value;
                 success = false;
             }
@@ -259,6 +301,11 @@ bool SystemController::setCpuMaxCores(int maxCores)
 
     if (success) {
         m_currentCpuConfig.max_cores = maxCores;
+    } else if (wrote) {
+        // Hardware may be partially changed; force the next apply to retry.
+        m_currentCpuConfig.max_cores = kCpuCoresUnknown;
+        emit systemError(QStringLiteral("cpu"),
+                         QStringLiteral("CPU policy write or readback failed"));
     }
     return success;
 }
@@ -302,6 +349,11 @@ bool SystemController::requestInteractionBoost(int durationMs)
 {
     const int boundedDuration = qBound(500, durationMs, 10000);
     qDebug() << "SystemController: Screen boost triggered";
+    if (!m_boosting && m_currentCpuConfig.max_cores == kCpuCoresUnknown) {
+        emit systemError(QStringLiteral("cpu"),
+                         QStringLiteral("Cannot boost an unverified CPU policy"));
+        return false;
+    }
     if (!m_boosting) {
         m_boosting = true;
         m_preBoostGovernor = m_currentCpuConfig.governor;

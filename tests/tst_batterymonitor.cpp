@@ -38,6 +38,7 @@ private slots:
     void testHistoryDaysConfiguration();
     void testAdaptivePollInterval();
     void testWorkoutPollSwitch();
+    void testDetachedScreenOffStopsBatteryPolling();
     void testPredictionNoVectorCopy();
     void testBelugaRevisionCapacityMapping();
     void testChargerConnectionIsIndependentOfCharging();
@@ -460,7 +461,7 @@ void TestBatteryMonitor::testHeartbeatSchedulesOnlyOnDemand()
     createMockSysfs(battery, 85, QStringLiteral("Discharging"));
     monitor.pollBattery();
     QVERIFY(!monitor.m_heartbeatTimer->isActive());
-    QVERIFY(monitor.m_pollTimer->isActive());
+    QVERIFY(!monitor.m_pollTimer->isActive());
     QVERIFY(monitor.m_usbUnplugTimer->isActive());
     QVERIFY(!monitor.m_history.last().chargerConnected);
 
@@ -477,6 +478,7 @@ void TestBatteryMonitor::testHeartbeatSchedulesOnlyOnDemand()
     createMockSysfs(battery, 85, QStringLiteral("Not charging"));
     monitor.pollBattery();
     QVERIFY(monitor.m_heartbeatTimer->isActive());
+    QVERIFY(monitor.m_pollTimer->isActive());
     QVERIFY(!monitor.m_usbUnplugTimer->isActive());
     QVERIFY(monitor.m_history.last().chargerConnected);
     QVERIFY(!monitor.m_history.last().charging);
@@ -837,6 +839,51 @@ void TestBatteryMonitor::testWorkoutPollSwitch()
     monitor.setWorkoutActive(false);
     QCOMPARE(monitor.m_pollTimer->interval(), BATTERY_POLL_IDLE_MS);
     
+    monitor.stop();
+}
+
+void TestBatteryMonitor::testDetachedScreenOffStopsBatteryPolling()
+{
+    const QString batteryPath =
+        m_mockSysfsDir + QStringLiteral("/battery");
+    const QString chargerPath =
+        m_mockSysfsDir + QStringLiteral("/usb");
+    createMockSysfs(batteryPath, 100, QStringLiteral("Charging"));
+    QDir().mkpath(chargerPath);
+    QFile type(chargerPath + QStringLiteral("/type"));
+    QVERIFY(type.open(QIODevice::WriteOnly | QIODevice::Text));
+    QVERIFY(type.write("USB\n") == 4);
+    type.close();
+    QFile online(chargerPath + QStringLiteral("/online"));
+    QVERIFY(online.open(QIODevice::WriteOnly | QIODevice::Text));
+    QVERIFY(online.write("1\n") == 2);
+    online.close();
+
+    BatteryMonitor monitor(m_configDir, m_mockSysfsDir);
+    monitor.start();
+    monitor.onDisplayStateChanged(QStringLiteral("off"));
+    QVERIFY(monitor.m_pollTimer->isActive());
+
+    QVERIFY(online.open(
+        QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate));
+    QVERIFY(online.write("0\n") == 2);
+    online.close();
+    createMockSysfs(
+        batteryPath, 99, QStringLiteral("Discharging"));
+    monitor.pollBattery();
+    QVERIFY(!monitor.chargerConnected());
+    QVERIFY(!monitor.m_pollTimer->isActive());
+
+    QVERIFY(online.open(
+        QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate));
+    QVERIFY(online.write("1\n") == 2);
+    online.close();
+    createMockSysfs(
+        batteryPath, 99, QStringLiteral("Charging"));
+    monitor.pollBattery();
+    QVERIFY(monitor.chargerConnected());
+    QVERIFY(monitor.m_pollTimer->isActive());
+    QCOMPARE(monitor.m_pollTimer->interval(), BATTERY_POLL_IDLE_MS);
     monitor.stop();
 }
 

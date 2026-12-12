@@ -59,6 +59,7 @@ bool MicrocoreSync::start()
 
     if (!buildServer()) {
         qWarning() << "MicrocoreSync: buildServer failed";
+        stop();
         return false;
     }
     m_running = true;
@@ -70,11 +71,26 @@ bool MicrocoreSync::start()
 
 void MicrocoreSync::stop()
 {
-    if (!m_running) return;
-    stopAdvertising();
-    if (m_service)    { m_service->deleteLater();    m_service = nullptr; }
-    if (m_controller) { m_controller->deleteLater(); m_controller = nullptr; }
     m_running = false;
+    if (m_controller)
+        m_controller->disconnect(this);
+    if (m_service)
+        m_service->disconnect(this);
+    stopAdvertising();
+    if (m_controller &&
+        m_controller->state() != QLowEnergyController::UnconnectedState)
+        m_controller->disconnectFromDevice();
+    delete m_service;
+    m_service = nullptr;
+    delete m_controller;
+    m_controller = nullptr;
+    m_controlCh = {};
+    m_dataCh = {};
+    m_stateCh = {};
+    m_clientConnected = false;
+    m_controlReasm.reset();
+    m_dataReasm.reset();
+    m_pendingSyncRanges.clear();
 }
 
 void MicrocoreSync::setBleAllowed(bool allowed)

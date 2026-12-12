@@ -1,7 +1,6 @@
 [Unit]
 Description=BolideOS Power Manager Daemon
-Wants=mce.service
-After=dbus.service mce.service bolide-user-lifecycle-init.service
+After=dbus.service
 
 [Service]
 Type=dbus

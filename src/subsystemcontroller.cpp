@@ -12,6 +12,15 @@
 namespace {
 
 constexpr int kStatusTimeoutMs = 5000;
+constexpr int kAsyncRetryDelayMs = 5000;
+constexpr int kTouchAsyncRetryDelayMs = 250;
+// Each status probe forks a shell that forks more. A transaction therefore
+// reuses a recent verified observation instead of re-probing every subsystem:
+// stopped subsystems nobody asks for stay trusted for 30 minutes, and
+// subsystems that stay required are trusted for 2 minutes (enough to cover
+// the acquire and release transactions of one sensor lease burst).
+constexpr qint64 kStoppedObservationTrustMs = 30LL * 60 * 1000;
+constexpr qint64 kActiveObservationTrustMs = 2LL * 60 * 1000;
 
 const QStringList kSubsystems = {
     QStringLiteral("wifi"),
@@ -50,6 +59,8 @@ bool terminalDegradedStop(const QString &subsystem,
         allowedPrefix = QStringLiteral("audio-collapse-");
     } else if (subsystem == QLatin1String("modem")) {
         allowedPrefix = QStringLiteral("modem-collapse-");
+    } else if (subsystem == QLatin1String("bluetooth")) {
+        allowedPrefix = QStringLiteral("bluetooth-collapse-");
     } else {
         return false;
     }
@@ -116,6 +127,13 @@ bool verifiedStart(const QString &subsystem,
         state.hardwareValue == QLatin1String("active");
 }
 
+// A degraded state whose cause cannot clear by waiting or retrying.
+bool permanentStartDegradation(const SubsystemController::State &state)
+{
+    return state.value == QLatin1String("degraded") &&
+        SubsystemController::isPermanentStartFailure(state.reason);
+}
+
 SubsystemController::State readStateWithRunner(
     SubsystemCommandRunner &runner, const QString &subsystem);
 
@@ -143,6 +161,8 @@ SubsystemController::State waitForSubsystemState(
                      terminalUnownedHardwareFault(subsystem, state))) {
             return state;
         }
+        if (start && permanentStartDegradation(state))
+            return state;
         if (QDateTime::currentMSecsSinceEpoch() >= deadline) {
             if (timedOut)
                 *timedOut = true;
@@ -314,6 +334,11 @@ bool SubsystemController::validSubsystem(const QString &subsystem)
     return kSubsystems.contains(subsystem);
 }
 
+bool SubsystemController::isPermanentStartFailure(const QString &reason)
+{
+    return reason == QLatin1String("gnss-provider-not-installed");
+}
+
 bool SubsystemController::setRequirements(
     const QString &owner, const QSet<QString> &subsystems,
     const QString &reason)
@@ -359,9 +384,9 @@ bool SubsystemController::requestRequirements(
         }
         normalized.insert(value);
     }
+    m_initializationRequested = true;
     if (normalized.isEmpty() &&
-        m_appliedRequirements.value(owner).isEmpty() &&
-        m_initialized) {
+        m_appliedRequirements.value(owner).isEmpty()) {
         m_intendedRequirements.remove(owner);
         m_ownerReasons.remove(owner);
         m_appliedRequirements.remove(owner);
@@ -372,7 +397,6 @@ bool SubsystemController::requestRequirements(
         m_asyncAttemptCount = 0;
     m_intendedRequirements[owner] = normalized;
     m_ownerReasons[owner] = reason;
-    m_initializationRequested = true;
     queueAsyncRequirements();
     return true;
 }
@@ -399,7 +423,8 @@ void SubsystemController::beginAsyncRequirements()
     const bool requirementsApplied =
         m_intendedRequirements == m_appliedRequirements;
     if (m_transitioning ||
-        (requirementsApplied && !m_sensorStartupResetPending)) {
+        (requirementsApplied && !m_sensorStartupResetPending &&
+         m_lastError.isEmpty())) {
         if (!m_initialized && m_initializationRequested &&
             requirementsApplied && !m_sensorStartupResetPending) {
             m_initialized = true;
@@ -421,24 +446,29 @@ void SubsystemController::beginAsyncRequirements()
         appliedUnion().contains(touch) != desiredUnion().contains(touch) &&
         withoutTouch(m_appliedRequirements) == withoutTouch(m_asyncSnapshot);
 
+    const QMap<QString, State> trusted =
+        settled && !resetSensors && !touchOnly
+            ? trustedObservations(m_asyncSnapshot) : QMap<QString, State>();
+
     if (!m_asyncTransactions) {
         const AsyncResult result =
             executeAsyncRequirements(
                 m_asyncSnapshot, *m_runner,
-                resetSensors, touchOnly);
+                resetSensors, touchOnly, nullptr, trusted);
         handleAsyncResult(result);
         return;
     }
 
     const auto snapshot = m_asyncSnapshot;
-    m_asyncThread = new std::thread([this, snapshot, resetSensors, touchOnly]() {
+    m_asyncThread = new std::thread(
+        [this, snapshot, resetSensors, touchOnly, trusted]() {
         ProcessSubsystemCommandRunner processRunner;
         SubsystemCommandRunner &runner =
             m_ownsRunner ? processRunner : *m_runner;
         const AsyncResult result =
             executeAsyncRequirements(
                 snapshot, runner, resetSensors, touchOnly,
-                &m_shutdownRequested);
+                &m_shutdownRequested, trusted);
         QMetaObject::invokeMethod(
             this, [this, result]() { handleAsyncResult(result); },
             Qt::QueuedConnection);
@@ -483,7 +513,8 @@ SubsystemController::executeAsyncRequirements(
     const QMap<QString, QSet<QString>> &requirements,
     SubsystemCommandRunner &runner,
     bool resetSensors, bool touchOnly,
-    const std::atomic<bool> *shutdownRequested)
+    const std::atomic<bool> *shutdownRequested,
+    const QMap<QString, State> &trusted)
 {
     AsyncResult result;
     QSet<QString> desired;
@@ -510,12 +541,18 @@ SubsystemController::executeAsyncRequirements(
             result.reason = QStringLiteral("shutdown-requested");
             return result;
         }
+        if (!touchOnly && trusted.contains(subsystem)) {
+            result.states[subsystem] = trusted.value(subsystem);
+            continue;
+        }
         State state = readStateWithRunner(runner, subsystem);
-        const auto unit = runner.run(
-            QStringLiteral("/bin/systemctl"),
-            {QStringLiteral("is-active"), subsystemUnit(subsystem)}, 750);
-        if (unit.success)
-            activeUnits.insert(subsystem);
+        if (!touchOnly) {
+            const auto unit = runner.run(
+                QStringLiteral("/bin/systemctl"),
+                {QStringLiteral("is-active"), subsystemUnit(subsystem)}, 750);
+            if (unit.success)
+                activeUnits.insert(subsystem);
+        }
         result.states[subsystem] = state;
     }
 
@@ -582,7 +619,8 @@ SubsystemController::executeAsyncRequirements(
         }
         const bool restart =
             activeUnits.contains(subsystem);
-        const SubsystemCommandRunner::Result submitted = runner.run(
+        SubsystemCommandRunner::Result submitted;
+        submitted = runner.run(
             QStringLiteral("/bin/systemctl"),
             {QStringLiteral("--no-block"),
              restart ? QStringLiteral("restart")
@@ -657,7 +695,30 @@ SubsystemController::executeAsyncRequirements(
             if (!needsStop)
                 continue;
             SubsystemCommandRunner::Result submitted;
-            if (activeUnits.contains(subsystem)) {
+            if (touchOnly && subsystem == QLatin1String("touch")) {
+                submitted = runner.run(
+                    QStringLiteral("/usr/libexec/bolide-subsystemctl"),
+                    {QStringLiteral("hardware-stop"), subsystem},
+                    runner.jobDeadlineMs());
+                if (submitted.success) {
+                    const auto subsystemStop = runner.run(
+                        QStringLiteral("/bin/systemctl"),
+                        {QStringLiteral("--no-block"),
+                         QStringLiteral("stop"),
+                         subsystemUnit(subsystem)}, 5000);
+                    if (!subsystemStop.success) {
+                        submitted = subsystemStop;
+                    } else {
+                        submitted = runner.run(
+                            QStringLiteral("/bin/systemctl"),
+                            {QStringLiteral("--no-block"),
+                             QStringLiteral("stop"),
+                             QStringLiteral(
+                                 "bolide-hardware@%1.service")
+                                 .arg(subsystem)}, 5000);
+                    }
+                }
+            } else if (activeUnits.contains(subsystem)) {
                 submitted = runner.run(
                     QStringLiteral("/bin/systemctl"),
                     {QStringLiteral("--no-block"), QStringLiteral("stop"),
@@ -726,10 +787,28 @@ SubsystemController::executeAsyncRequirements(
 
     if (!result.success && !result.rollbackBlocked) {
         for (auto it = started.crbegin(); it != started.crend(); ++it) {
-            runner.run(
-                QStringLiteral("/bin/systemctl"),
-                {QStringLiteral("--no-block"), QStringLiteral("stop"),
-                 subsystemUnit(*it)}, 5000);
+            if (touchOnly && *it == QLatin1String("touch")) {
+                runner.run(
+                    QStringLiteral("/usr/libexec/bolide-subsystemctl"),
+                    {QStringLiteral("hardware-stop"), *it},
+                    runner.jobDeadlineMs());
+                runner.run(
+                    QStringLiteral("/bin/systemctl"),
+                    {QStringLiteral("--no-block"),
+                     QStringLiteral("stop"),
+                     subsystemUnit(*it)}, 5000);
+                runner.run(
+                    QStringLiteral("/bin/systemctl"),
+                    {QStringLiteral("--no-block"),
+                     QStringLiteral("stop"),
+                     QStringLiteral("bolide-hardware@touch.service")},
+                    5000);
+            } else {
+                runner.run(
+                    QStringLiteral("/bin/systemctl"),
+                    {QStringLiteral("--no-block"), QStringLiteral("stop"),
+                     subsystemUnit(*it)}, 5000);
+            }
             bool timedOut = false;
             bool cancelled = false;
             result.states[*it] = waitForSubsystemState(
@@ -761,6 +840,70 @@ SubsystemController::executeAsyncRequirements(
     return result;
 }
 
+QMap<QString, SubsystemController::State>
+SubsystemController::trustedObservations(
+    const QMap<QString, QSet<QString>> &requirements) const
+{
+    QSet<QString> desired;
+    for (auto it = requirements.constBegin();
+         it != requirements.constEnd(); ++it)
+        desired.unite(it.value());
+    const QSet<QString> applied = appliedUnion();
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+
+    QMap<QString, State> trusted;
+    for (const QString &subsystem : knownSubsystems()) {
+        const auto cached = m_states.constFind(subsystem);
+        if (cached == m_states.constEnd())
+            continue;
+        const qint64 age = now - cached->verifiedAtMs;
+        if (cached->verifiedAtMs <= 0 || age < 0)
+            continue;
+        const bool wanted = desired.contains(subsystem);
+        const bool running = applied.contains(subsystem);
+        if (!wanted && !running) {
+            if (age <= kStoppedObservationTrustMs &&
+                verifiedStop(subsystem, *cached)) {
+                trusted.insert(subsystem, *cached);
+            }
+        } else if (wanted && running) {
+            if (age <= kActiveObservationTrustMs &&
+                verifiedStart(subsystem, *cached)) {
+                trusted.insert(subsystem, *cached);
+            }
+        }
+    }
+    return trusted;
+}
+
+void SubsystemController::pruneSettledOwners()
+{
+    // Drop owners whose intended and applied demand are both empty. An owner
+    // with newer non-empty intent, or still-applied demand, is kept.
+    for (auto it = m_appliedRequirements.begin();
+         it != m_appliedRequirements.end();) {
+        const QString owner = it.key();
+        if (it.value().isEmpty() &&
+            m_intendedRequirements.value(owner).isEmpty()) {
+            it = m_appliedRequirements.erase(it);
+            m_intendedRequirements.remove(owner);
+            m_ownerReasons.remove(owner);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = m_intendedRequirements.begin();
+         it != m_intendedRequirements.end();) {
+        if (it.value().isEmpty() &&
+            !m_appliedRequirements.contains(it.key())) {
+            m_ownerReasons.remove(it.key());
+            it = m_intendedRequirements.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void SubsystemController::handleAsyncResult(const AsyncResult &result)
 {
     if (m_asyncThread) {
@@ -788,6 +931,7 @@ void SubsystemController::handleAsyncResult(const AsyncResult &result)
         for (auto it = result.applied.constBegin();
              it != result.applied.constEnd(); ++it)
             emit requirementsApplied(it.key());
+        pruneSettledOwners();
     } else {
         m_lastError = result.reason.isEmpty()
             ? QStringLiteral("transition_failed") : result.reason;
@@ -804,10 +948,21 @@ void SubsystemController::handleAsyncResult(const AsyncResult &result)
             emit initializationComplete(false);
         }
     }
-    if (m_intendedRequirements != m_appliedRequirements) {
+    if (m_intendedRequirements != m_appliedRequirements || !result.success) {
+        const auto touch = QStringLiteral("touch");
+        const bool touchOnlyRetry =
+            withoutTouch(m_intendedRequirements) ==
+                withoutTouch(m_appliedRequirements) &&
+            desiredUnion().contains(touch) !=
+                appliedUnion().contains(touch);
         if (result.success ||
             m_asyncAttemptCount < MAX_ASYNC_REQUIREMENTS_ATTEMPTS) {
-            m_asyncKickTimer.start(result.success ? 0 : 5000);
+            m_asyncKickTimer.start(
+                result.success
+                    ? 0
+                    : touchOnlyRetry
+                        ? kTouchAsyncRetryDelayMs
+                        : kAsyncRetryDelayMs);
         } else {
             m_lastError += QStringLiteral(":retry-budget-exhausted");
         }
@@ -872,6 +1027,7 @@ bool SubsystemController::applyRequirements(
     m_appliedRequirements[owner] = subsystems;
     m_lastError.clear();
     m_ownerReasons[owner] = reason;
+    pruneSettledOwners();
     bool pending = false;
     for (auto it = m_intendedRequirements.constBegin();
          it != m_intendedRequirements.constEnd(); ++it) {
@@ -1059,7 +1215,9 @@ bool SubsystemController::hasPendingRequirements(
     const QString &owner) const
 {
     return m_intendedRequirements.value(owner) !=
-        m_appliedRequirements.value(owner);
+        m_appliedRequirements.value(owner) ||
+        (m_transitioning &&
+         m_asyncSnapshot.value(owner) != m_appliedRequirements.value(owner));
 }
 
 QSet<QString> SubsystemController::appliedUnion() const
@@ -1083,22 +1241,28 @@ QSet<QString> SubsystemController::desiredUnion() const
 void SubsystemController::recordFailure(
     const QString &owner, const QString &subsystem, const QString &reason)
 {
-    m_lastError = QStringLiteral("%1:%2:%3").arg(owner, subsystem, reason);
+    // `reason` may alias m_lastError, so copy it before overwriting.
+    const QString failureReason = reason;
+    m_lastError =
+        QStringLiteral("%1:%2:%3").arg(owner, subsystem, failureReason);
     qWarning().noquote() << "SubsystemController: transaction failed"
                          << m_lastError;
-    emit transitionFailed(subsystem, reason);
+    emit transitionFailed(subsystem, failureReason);
 }
 
 bool SubsystemController::retryPending()
 {
     bool success = true;
-    for (auto it = m_intendedRequirements.constBegin();
-         it != m_intendedRequirements.constEnd(); ++it) {
-        if (m_appliedRequirements.value(it.key()) == it.value())
+    const auto owners = m_intendedRequirements.keys();
+    for (const QString &owner : owners) {
+        if (!m_intendedRequirements.contains(owner))
+            continue;
+        const auto intended = m_intendedRequirements.value(owner);
+        if (m_appliedRequirements.value(owner) == intended)
             continue;
         success &= applyRequirements(
-            it.key(), it.value(),
-            m_ownerReasons.value(it.key(), QStringLiteral("retry")));
+            owner, intended,
+            m_ownerReasons.value(owner, QStringLiteral("retry")));
     }
     if (m_intendedRequirements == m_appliedRequirements)
         m_retryTimer.stop();

@@ -37,11 +37,13 @@ public:
     void start();
     void stop();
     void startChargerObserver();
+    void refreshForHealthGate();
     QJsonObject chargerObservationDiagnostics() const;
 
     int level() const;
     bool charging() const;
     bool chargerConnected() const;
+    QString chargerType() const;
     int healthPercent() const;
     int learnedCapacityMah() const;
     int designCapacityMah() const;
@@ -113,6 +115,7 @@ private slots:
 private:
     void readBatteryLevel();
     void readBatteryHealth();
+    void updatePollSchedule();
     bool needsHeartbeat() const;
     void updateHeartbeatSchedule();
     void recordEntry();
@@ -158,6 +161,7 @@ private:
     QVector<BatteryEntry> m_history;
     QTimer *m_pollTimer;
     QTimer *m_heartbeatTimer;
+    QTimer *m_powerSupplyRefreshTimer;
     bool m_running = false;
 
     // Battery health tracking

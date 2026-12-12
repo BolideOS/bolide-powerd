@@ -149,6 +149,7 @@ private slots:
     void testUnavailableSensorAndGnssFaults();
     void testAsyncStartWaitsForVerifiedRequirementsAndLeases();
     void testAsyncStartVerificationTimeoutRollsBack();
+    void testPermanentSubsystemFailureFailsStartImmediately();
     void testWorkoutPersistsGpsAndBarometerSamples();
     void testUnavailableReadbackNeverClaimsVerification();
     void testDbusXmlContract();
@@ -333,10 +334,17 @@ void TestWorkoutController::testStopRetriesPriorProfileRestore()
     QCOMPARE(fixture.workout.state()
                  .value(QStringLiteral("status")).toString(),
              QStringLiteral("stopping"));
+    QCOMPARE(fixture.workout.state()
+                 .value(QStringLiteral("faults")).toObject()
+                 .value(QStringLiteral("profile")).toString(),
+             QStringLiteral("restore_failed"));
 
     fixture.runner.failStarts.clear();
     QTRY_VERIFY_WITH_TIMEOUT(!fixture.workout.active(), 7000);
     QVERIFY(!fixture.workout.active());
+    QVERIFY(!fixture.workout.state()
+                 .value(QStringLiteral("faults")).toObject()
+                 .contains(QStringLiteral("profile")));
     QCOMPARE(fixture.profiles.activeProfileId(), prior.id);
     QCOMPARE(fixture.leases.leaseCount(), 0);
 }
@@ -507,6 +515,40 @@ void TestWorkoutController::
                  .value(QStringLiteral("faults")).toObject()
                  .contains(QStringLiteral("start")));
     QVERIFY(fixture.workout.stopWorkout());
+}
+
+void TestWorkoutController::testPermanentSubsystemFailureFailsStartImmediately()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    WorkoutFixture fixture(dir.path(), false, true);
+    fixture.workout.m_startVerificationTimeoutMs = 60000;
+
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("outdoor_run")));
+    QCOMPARE(fixture.workout.state()
+                 .value(QStringLiteral("status")).toString(),
+             QStringLiteral("starting"));
+
+    emit fixture.subsystems.transitionFailed(
+        QStringLiteral("sensors"), QStringLiteral("start-submission-failed"));
+    QCOMPARE(fixture.workout.state()
+                 .value(QStringLiteral("status")).toString(),
+             QStringLiteral("starting"));
+
+    emit fixture.subsystems.transitionFailed(
+        QStringLiteral("gnss"),
+        QStringLiteral("gnss-provider-not-installed"));
+    QCOMPARE(fixture.workout.state()
+                 .value(QStringLiteral("status")).toString(),
+             QStringLiteral("failed"));
+    QVERIFY(!fixture.workout.active());
+    const QJsonObject faults = fixture.workout.state()
+        .value(QStringLiteral("faults")).toObject();
+    QCOMPARE(faults.value(QStringLiteral("start")).toString(),
+             QStringLiteral("subsystem_unavailable"));
+    QCOMPARE(faults.value(QStringLiteral("gnss")).toString(),
+             QStringLiteral("gnss-provider-not-installed"));
+    QCOMPARE(fixture.leases.leaseCount(), 0);
 }
 
 void TestWorkoutController::

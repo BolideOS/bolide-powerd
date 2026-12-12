@@ -54,6 +54,7 @@ private slots:
     void testGetCurrentState();
     void testChargerObservation_data();
     void testChargerObservation();
+    void testBatteryObservationRefreshesCanonicalState();
     void testChargerObserverFallback();
     void testDisplayDbusContract();
 
@@ -70,6 +71,7 @@ private slots:
     void testSetWorkoutProfile();
     void testSensorAccessLeaseIntegration();
     void testExplicitSensorLeaseApi();
+    void testGetHealthSummary();
     void testHealthSettingsDbusAndFileShareValidationAndSignal();
     void testWorkoutProfileKeepsHighRateHeartRate();
     void testLegacyHealthBatchPersistsAndReadsAllKinds();
@@ -400,7 +402,7 @@ void TestDBusInterface::testGetProfilesReturnsJson()
     QCOMPARE(sampling.value(QStringLiteral("step_counter"))
                  .toObject()
                  .value(QStringLiteral("interval_minutes")).toInt(),
-             5);
+             10);
     QVERIFY(week.value(QStringLiteral("features"))
                 .toObject()
                 .value(QStringLiteral("dedicated_step_counter"))
@@ -777,6 +779,72 @@ void TestDBusInterface::testChargerObservation()
                 .value(QStringLiteral("charger_connected")).toBool());
 }
 
+void TestDBusInterface::testBatteryObservationRefreshesCanonicalState()
+{
+    QTemporaryDir fixture;
+    QVERIFY(fixture.isValid());
+    const QString name = QStringLiteral("battery");
+    const QString devPath =
+        QStringLiteral("/devices/platform/test/power_supply/") + name;
+    const QString node = fixture.path() + devPath;
+    const QString classRoot =
+        fixture.filePath(QStringLiteral("class/power_supply"));
+    QVERIFY(QDir().mkpath(node));
+    QVERIFY(QDir().mkpath(classRoot));
+    QVERIFY(QFile::link(node, classRoot + QLatin1Char('/') + name));
+    auto write = [&node](const QString &attribute,
+                         const QByteArray &value) {
+        QFile file(node + QLatin1Char('/') + attribute);
+        return file.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
+            file.write(value) == value.size();
+    };
+    QVERIFY(write(QStringLiteral("type"), "Battery\n"));
+    QVERIFY(write(QStringLiteral("capacity"), "40\n"));
+    QVERIFY(write(QStringLiteral("status"), "Discharging\n"));
+
+    BatteryMonitor battery(fixture.path(), classRoot);
+    battery.readBatteryLevel();
+    QCOMPARE(battery.level(), 40);
+    QSignalSpy levels(&battery, &BatteryMonitor::levelChanged);
+
+    std::array<int, 2> sockets;
+    QVERIFY(::socketpair(
+        AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+        0, sockets.data()) == 0);
+    QFile sender;
+    QVERIFY(sender.open(
+        sockets[1], QIODevice::WriteOnly,
+        QFileDevice::AutoCloseHandle));
+    PowerSupplyObserver observer(&battery);
+    connect(
+        &observer, &PowerSupplyObserver::supplyChanged,
+        &battery, &BatteryMonitor::pollBattery);
+    observer.start(
+        {}, battery.m_powerSupplyPath, fixture.path(), sockets[0]);
+    QCOMPARE(observer.diagnostics().value(QStringLiteral("state")).toString(),
+             QStringLiteral("listening"));
+
+    QVERIFY(write(QStringLiteral("capacity"), "39\n"));
+    const QByteArray message =
+        QByteArrayLiteral("change@") + devPath.toUtf8() +
+        QByteArrayLiteral(
+            "\0SUBSYSTEM=power_supply\0"
+            "POWER_SUPPLY_CAPACITY=39\0"
+            "POWER_SUPPLY_STATUS=Discharging\0");
+    QVERIFY(::send(
+        sender.handle(), message.constData(), message.size(), 0) ==
+        message.size());
+    QTRY_COMPARE(levels.count(), 1);
+    QCOMPARE(battery.level(), 39);
+    const QJsonObject supply =
+        observer.diagnostics().value(QStringLiteral("supplies"))
+            .toObject().value(name).toObject();
+    QCOMPARE(supply.value(QStringLiteral("type")).toString(),
+             QStringLiteral("battery"));
+    QCOMPARE(supply.value(QStringLiteral("state")).toString(),
+             QStringLiteral("observed"));
+}
+
 void TestDBusInterface::testChargerObserverFallback()
 {
     QTemporaryDir fixture;
@@ -887,6 +955,8 @@ void TestDBusInterface::testDisplayDbusContract()
          QStringLiteral("s->s")},
         {QStringLiteral("GetImportedHealthRecords"),
          QStringLiteral("sii->s")},
+        {QStringLiteral("GetHealthSummary"),
+         QStringLiteral("->s")},
         {QStringLiteral("GetWorkoutSamples"),
          QStringLiteral("sii->s")}};
     for (auto it = expected.constBegin();
@@ -900,6 +970,118 @@ void TestDBusInterface::testDisplayDbusContract()
     QCOMPARE(signalSignatures.value(
         QStringLiteral("DisplayStateChanged")),
         QStringLiteral("s"));
+}
+
+void TestDBusInterface::testGetHealthSummary()
+{
+    QVERIFY(m_healthStore->open());
+    const qint64 now =
+        QDateTime::currentMSecsSinceEpoch();
+    QVector<HealthStore::Sample> samples;
+
+    HealthStore::Sample yesterday;
+    yesterday.ts = now - 25 * 60 * 60 * 1000LL;
+    yesterday.metric = QStringLiteral("steps");
+    yesterday.value = 999;
+    yesterday.quality = 0;
+    yesterday.source = QStringLiteral("sensorfw");
+    samples.append(yesterday);
+
+    HealthStore::Sample steps;
+    steps.ts = now - 5 * 60 * 1000LL;
+    steps.metric = QStringLiteral("steps");
+    steps.value = 420;
+    steps.quality = 0;
+    steps.source = QStringLiteral("sensorfw");
+    steps.sourceTs = steps.ts;
+    samples.append(steps);
+
+    HealthStore::Sample latestSteps = steps;
+    latestSteps.ts = now - 60000;
+    latestSteps.value = 37;
+    latestSteps.sourceTs = latestSteps.ts;
+    samples.append(latestSteps);
+
+    HealthStore::Sample hr;
+    hr.ts = now - 2 * 60 * 1000LL;
+    hr.metric = QStringLiteral("hr");
+    hr.value = 71;
+    hr.quality = 0;
+    hr.source = QStringLiteral("sensorfw");
+    hr.sourceTs = hr.ts;
+    samples.append(hr);
+
+    HealthStore::Sample staleHr = hr;
+    staleHr.ts = now - 60 * 60 * 1000LL;
+    staleHr.value = 63;
+    staleHr.sourceTs = staleHr.ts;
+    samples.append(staleHr);
+    QVERIFY(m_healthStore->writeSamples(samples));
+
+    const QJsonObject sleepPayload{
+        {QStringLiteral("duration_minutes"), 458},
+        {QStringLiteral("deep_minutes"), 88},
+        {QStringLiteral("light_minutes"), 244},
+        {QStringLiteral("rem_minutes"), 104},
+        {QStringLiteral("awake_minutes"), 22},
+        {QStringLiteral("quality_score"), 82.5},
+        {QStringLiteral("start_time"), (now / 1000) - 8 * 3600},
+        {QStringLiteral("end_time"), now / 1000}};
+    const QJsonObject sleepReply =
+        QJsonDocument::fromJson(
+            m_interface->ImportLegacyHealthBatch(
+                legacyBatchJson(
+                    QStringLiteral("sleep_session"),
+                    QJsonArray{
+                        legacyRow(
+                            QStringLiteral("sleep_session"),
+                            QStringLiteral("summary-sleep"),
+                            sleepPayload)}))
+                .toUtf8()).object();
+    QVERIFY(sleepReply.value(
+        QStringLiteral("accepted")).toBool());
+
+    m_healthStore->close();
+    const QJsonObject summary =
+        QJsonDocument::fromJson(
+            m_interface->GetHealthSummary().toUtf8())
+            .object();
+    QCOMPARE(summary.value(
+        QStringLiteral("version")).toInt(), 1);
+    const QJsonObject stepsSummary =
+        summary.value(
+            QStringLiteral("steps")).toObject();
+    QVERIFY(stepsSummary.value(
+        QStringLiteral("available")).toBool());
+    QCOMPARE(stepsSummary.value(
+        QStringLiteral("total")).toInt(), 457);
+    QCOMPARE(stepsSummary.value(
+        QStringLiteral("sample_count")).toInt(), 2);
+    const QJsonObject hrSummary =
+        summary.value(
+            QStringLiteral("heart_rate")).toObject();
+    QVERIFY(hrSummary.value(
+        QStringLiteral("available")).toBool());
+    QCOMPARE(hrSummary.value(
+        QStringLiteral("bpm")).toInt(), 71);
+    const QJsonObject activitySummary =
+        summary.value(
+            QStringLiteral("activity")).toObject();
+    QVERIFY(activitySummary.value(
+        QStringLiteral("available")).toBool());
+    QCOMPARE(activitySummary.value(
+        QStringLiteral("recent_steps")).toInt(), 457);
+    const QJsonObject sleepSummary =
+        summary.value(
+            QStringLiteral("sleep")).toObject();
+    QVERIFY(sleepSummary.value(
+        QStringLiteral("available")).toBool());
+    QCOMPARE(sleepSummary.value(
+        QStringLiteral("duration_minutes")).toInt(), 458);
+    QCOMPARE(sleepSummary.value(
+        QStringLiteral("deep_minutes")).toInt(), 88);
+    QCOMPARE(sleepSummary.value(
+        QStringLiteral("rem_minutes")).toInt(), 104);
 }
 
 void TestDBusInterface::

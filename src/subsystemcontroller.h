@@ -91,6 +91,7 @@ public:
 
     static const QStringList &knownSubsystems();
     static bool validSubsystem(const QString &subsystem);
+    static bool isPermanentStartFailure(const QString &reason);
 
 signals:
     void subsystemStateChanged(const QString &subsystem,
@@ -113,6 +114,7 @@ private:
     bool startSubsystem(const QString &subsystem);
     bool stopSubsystem(const QString &subsystem);
     State readState(const QString &subsystem);
+    void pruneSettledOwners();
     QSet<QString> appliedUnion() const;
     QSet<QString> desiredUnion() const;
     void refreshState(const QString &subsystem);
@@ -148,12 +150,18 @@ private:
         const QString &subsystem, const State &state);
     void queueAsyncRequirements();
     static constexpr int MAX_ASYNC_REQUIREMENTS_ATTEMPTS = 5;
+    QMap<QString, State> trustedObservations(
+        const QMap<QString, QSet<QString>> &requirements) const;
+    // Subsystems present in `trusted` reuse that observation, no probe.
     static AsyncResult executeAsyncRequirements(
         const QMap<QString, QSet<QString>> &requirements,
         SubsystemCommandRunner &runner,
         bool resetSensors, bool touchOnly,
-        const std::atomic<bool> *shutdownRequested = nullptr);
+        const std::atomic<bool> *shutdownRequested = nullptr,
+        const QMap<QString, State> &trusted =
+            QMap<QString, State>());
     friend class TestDisplayController;
+    friend class TestSubsystems;
 };
 
 #endif // SUBSYSTEMCONTROLLER_H

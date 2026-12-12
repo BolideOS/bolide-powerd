@@ -30,6 +30,13 @@ public:
         const SystemConfig &config, const QString &profileId);
     quint64 setPolicy(const QJsonObject &policy);
     quint64 requestDisplayState(bool on);
+    bool handlePhysicalButtonInput(
+        qint64 physicalInputMonotonicNs,
+        qint64 lifecycleRequestMonotonicNs = 0);
+    void noteUserInteraction();
+    void notePhysicalWakeInput(
+        qint64 physicalInputMonotonicNs,
+        qint64 lifecycleRequestMonotonicNs = 0);
     quint64 acquireInputLease(
         const QString &owner, const QString &purpose, int ttlMs);
     quint64 renewInputLease(
@@ -69,6 +76,8 @@ private slots:
     void onLeaseExpiryTimer();
     void onRetryTimer();
     void onInitialQueryRetry();
+    void onNativeInactivityTimeout();
+    void onBlankWatchdog();
 
 private:
     enum class OperationType {
@@ -125,6 +134,7 @@ private:
         OperationType type = OperationType::Reconcile;
         PolicyPatch policy;
         bool displayOn = false;
+        bool physicalOff = false;
         QString owner;
         QString purpose;
         QString leaseId;
@@ -132,6 +142,8 @@ private:
         bool internal = false;
         qint64 startedAtMs = 0;
         QString pendingDisplayTarget;
+        qint64 physicalInputMonotonicNs = 0;
+        qint64 lifecycleRequestMonotonicNs = 0;
     };
 
     struct Lease {
@@ -153,7 +165,8 @@ private:
         qint64 verifiedAtMs = 0;
     };
 
-    quint64 enqueueOperation(const Operation &operation);
+    quint64 enqueueOperation(
+        const Operation &operation, bool startImmediately = false);
     static int operationTimeoutMs(const Operation &operation);
     quint64 rejectOperation(
         OperationType type, const QString &owner,
@@ -193,6 +206,8 @@ private:
     void issueDisplayProbe();
     bool backendCallInFlight() const;
     bool supportsInputPolicy() const;
+    bool supportsDisplayLeases() const;
+    bool supportsTouchControl() const;
     bool policySupported(const PolicyPatch &patch) const;
     QString backendError(const QString &suffix) const;
     void invalidateDisplayObservation();
@@ -227,6 +242,9 @@ private:
     QJsonObject touchDiagnosticsJson() const;
     QString status() const;
     void publishState(bool force = false);
+    void scheduleNativeInactivity();
+    void setBlankOwed(bool owed);
+    void armBlankWatchdog(int delayMs = 0);
     void markStateUnknown(const QString &reason);
     void markStateFault(const QString &reason, bool retryable);
     void clearFaultIfApplied();
@@ -245,6 +263,7 @@ private:
     bool m_displayKnown;
     bool m_backendAvailable;
     bool m_started;
+    bool m_nativeInactivityArmed;
     quint64 m_serviceGeneration;
     quint64 m_snapshotGeneration;
     int m_initialQueriesPending;
@@ -267,6 +286,13 @@ private:
     QTimer m_leaseExpiryTimer;
     QTimer m_retryTimer;
     QTimer m_initialQueryRetryTimer;
+    QTimer m_nativeInactivityTimer;
+    QTimer m_blankWatchdogTimer;
+    bool m_blankOwed;
+    int m_blankRetries;
+    int m_blankReissues;
+    int m_blankFailures;
+    QString m_lastBlankFailure;
     bool m_recoveryQueued;
     friend class TestDisplayController;
 };

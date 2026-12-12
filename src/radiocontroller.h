@@ -39,6 +39,7 @@ public:
     // Sleep mode (set by automation engine)
     void setSleepMode(bool sleeping);
     void syncCompleted();
+    void stop();
 
 signals:
     void radioError(const QString &radio, const QString &error);

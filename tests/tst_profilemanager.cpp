@@ -174,7 +174,7 @@ void TestProfileManager::testDefaultActiveProfile()
              ProfileSamplingMode::TenMinuteBurst);
     QCOMPARE(active.sampling.heart_rate.interval_minutes, 10);
     QCOMPARE(active.sampling.heart_rate.interval_ms, 0);
-    QCOMPARE(active.sampling.step_counter.interval_minutes, 5);
+    QCOMPARE(active.sampling.step_counter.interval_minutes, 10);
     QVERIFY(active.features.dedicated_step_counter);
     QCOMPARE(active.radios.ble.state, RadioState::Off);
     QCOMPARE(active.radios.wifi.state, RadioState::Off);
@@ -639,7 +639,7 @@ void TestProfileManager::testLegacyWeekSamplingContractIsMerged()
     QCOMPARE(week.sampling.heart_rate.mode,
              ProfileSamplingMode::TenMinuteBurst);
     QCOMPARE(week.sampling.heart_rate.interval_minutes, 10);
-    QCOMPARE(week.sampling.step_counter.interval_minutes, 5);
+    QCOMPARE(week.sampling.step_counter.interval_minutes, 10);
     QVERIFY(week.features.dedicated_step_counter);
     QVERIFY(reopened.saveProfiles());
 

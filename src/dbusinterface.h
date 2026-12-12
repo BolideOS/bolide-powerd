@@ -79,6 +79,7 @@ public Q_SLOTS:
     QString GetHealthDataAggregated(const QString &metric, qint64 fromTs,
                                     qint64 toTs, int bucketMinutes);
     QString GetHealthLatest(const QString &metric, int count);
+    QString GetHealthSummary();
 
     // ── Sensor access coordination ─────────────────────────────────────
     // Called by fitness/health apps to ensure a sensor stays active at the

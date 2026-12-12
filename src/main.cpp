@@ -4,16 +4,16 @@
 #include <QDir>
 #include <QDateTime>
 #include <QDebug>
-#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <glob.h>
 #include <linux/input.h>
-#include <poll.h>
+#include <memory>
 #include <sys/ioctl.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 #include "profilemanager.h"
 #include "dbusinterface.h"
@@ -31,9 +31,14 @@
 #include "workoutcontroller.h"
 #include "userlifecyclecontroller.h"
 #include "microcoresync.h"
+#include "displaybrightness.h"
+#include "mcecompatibilitybridge.h"
 #include "renderdisplaybackend.h"
 #include "displaycontroller.h"
 #include "unixsignalnotifier.h"
+#include "physicalinputreader.h"
+#include "monotonic.h"
+#include "kernelwakelock.h"
 #include "common.h"
 
 namespace {
@@ -43,9 +48,9 @@ bool eventTypesContain(const unsigned char *types, int type)
     return types[type / 8] & (1U << (type % 8));
 }
 
-std::vector<int> openPhysicalWakeInputs()
+std::vector<PhysicalWakeInput> openPhysicalWakeInputs()
 {
-    std::vector<int> result;
+    std::vector<PhysicalWakeInput> result;
     glob_t matches = {};
     if (glob("/dev/input/event*", 0, nullptr, &matches) != 0) {
         qWarning() << "Cannot enumerate physical wake inputs";
@@ -73,7 +78,7 @@ std::vector<int> openPhysicalWakeInputs()
         const bool pointerDevice =
             eventTypesContain(types, EV_REL) ||
             eventTypesContain(types, EV_ABS);
-        if (!keyDevice || pointerDevice) {
+        if (!keyDevice) {
             ::close(fd);
             continue;
         }
@@ -83,7 +88,14 @@ std::vector<int> openPhysicalWakeInputs()
             qInfo() << "Monitoring physical wake input" << path << name;
         else
             qInfo() << "Monitoring physical wake input" << path;
-        result.push_back(fd);
+        int clockId = CLOCK_MONOTONIC;
+        const bool monotonicTimestamp =
+            ::ioctl(fd, EVIOCSCLOCKID, &clockId) == 0;
+        if (!monotonicTimestamp) {
+            qWarning() << "Physical wake input uses read-time timestamps"
+                       << path << strerror(errno);
+        }
+        result.push_back({fd, monotonicTimestamp, !pointerDevice});
     }
     globfree(&matches);
     return result;
@@ -131,7 +143,7 @@ int main(int argc, char *argv[])
     // Battery monitor
     BatteryMonitor batteryMonitor(configDir);
     batteryMonitor.start();
-    if (qEnvironmentVariable("BOLIDE_POWERD_CHARGER_OBSERVER") == QLatin1String("1"))
+    if (qEnvironmentVariable("BOLIDE_POWERD_CHARGER_OBSERVER") != QLatin1String("0"))
         batteryMonitor.startChargerObserver();
     qInfo() << "Battery monitor started, level:" << batteryMonitor.level()
             << "% charging:" << batteryMonitor.charging();
@@ -155,7 +167,13 @@ int main(int argc, char *argv[])
     qInfo() << "Radio controller initialized, BLE available:" << radioController.isBleAvailable()
             << "WiFi available:" << radioController.isWifiAvailable();
 
-    const auto displayBackend = selectDisplayBackend();
+    std::unique_ptr<RendererDisplayBackend> nativeDisplayCandidate;
+    if (qEnvironmentVariableIntValue("BOLIDE_NATIVE_DISPLAY") == 1)
+        nativeDisplayCandidate = RendererDisplayBackend::prepareBeluga();
+    RendererDisplayBackend *nativeDisplayBackend =
+        nativeDisplayCandidate.get();
+    auto displayBackend =
+        selectDisplayBackend(std::move(nativeDisplayCandidate));
     DisplayController displayController(
         displayBackend.get(), &subsystems, &batteryMonitor, &app);
     SystemController systemController(&app);
@@ -176,6 +194,7 @@ int main(int argc, char *argv[])
 
     // Connect automation engine profile switch to setActiveProfile
     QObject::connect(&automationEngine, &AutomationEngine::profileSwitchRequested,
+                     &automationEngine,
                      [&](const QString &profileId, const QString &reason) {
         qInfo() << "Automation switching to profile:" << profileId << "reason:" << reason;
         const QString previousProfileId = profileManager.activeProfileId();
@@ -210,6 +229,7 @@ int main(int argc, char *argv[])
 
     QObject::connect(&workoutController,
                      &WorkoutController::workoutActiveChanged,
+                     &automationEngine,
                      [&](bool active, const QString &workoutType) {
         automationEngine.setExternalWorkoutState(active, workoutType);
         batteryMonitor.setWorkoutActive(active);
@@ -266,6 +286,7 @@ int main(int argc, char *argv[])
     };
 
     QObject::connect(&profileManager, &ProfileManager::activeProfileChanged,
+                     &userLifecycle,
                      [&](const QString &id, const QString &name) {
         qInfo() << "Active profile changed to:" << name << "(" << id << ")";
         userLifecycle.setActiveProfile(id);
@@ -274,6 +295,7 @@ int main(int argc, char *argv[])
     });
 
     QObject::connect(&profileManager, &ProfileManager::profilesChanged,
+                     &userLifecycle,
                      [&]() {
         const PowerProfile active = profileManager.activeProfile();
         applyProfileConfiguration(
@@ -315,9 +337,10 @@ int main(int argc, char *argv[])
     };
     QObject::connect(
         &displayController, &DisplayController::displayStateChanged,
-        applyLifecycleDisplayState);
+        &userLifecycle, applyLifecycleDisplayState);
     QObject::connect(
         &displayController, &DisplayController::displayKnownChanged,
+        &userLifecycle,
         [&](bool known) {
             if (known) {
                 applyLifecycleDisplayState(displayController.displayState());
@@ -325,6 +348,7 @@ int main(int argc, char *argv[])
         });
     QObject::connect(
         &displayController, &DisplayController::stateChanged,
+        &userLifecycle,
         [&](const QJsonObject &state) {
         userLifecycle.setDisplayInputDemand(
             state.value(QStringLiteral("interactive_display_demand")).toBool());
@@ -333,11 +357,13 @@ int main(int argc, char *argv[])
 
     // When health monitor changes effective sensor config, re-apply it
     QObject::connect(&healthMonitor, &HealthMonitor::effectiveSensorConfigChanged,
+                     &sensorLeases,
                      [&sensorLeases](const SensorConfig &effective) {
         sensorLeases.applyProfileConfig(effective);
     });
 
     QObject::connect(&healthMonitor, &HealthMonitor::settingsChanged,
+                     &subsystems,
                      [&](const HealthSettings &settings) {
         if (!subsystems.requestRequirements(
                 QStringLiteral("health"),
@@ -349,6 +375,7 @@ int main(int argc, char *argv[])
     });
     QObject::connect(&radioController,
                      &RadioController::syncWindowChanged,
+                     &userLifecycle,
                      [&](bool active) {
         userLifecycle.setDemand(QStringLiteral("sync"), active);
     });
@@ -368,6 +395,7 @@ int main(int argc, char *argv[])
     };
     QObject::connect(
         &subsystems, &SubsystemController::subsystemStateChanged,
+        &userLifecycle,
         [&](const QString &subsystem, const QString &,
             const QString &) {
         if (subsystem == QLatin1String("audio") ||
@@ -378,6 +406,7 @@ int main(int argc, char *argv[])
     });
     QObject::connect(
         &subsystems, &SubsystemController::transitionStateChanged,
+        &userLifecycle,
         [&](bool, const QString &) {
         updateLifecycleSubsystemDemands();
     });
@@ -388,6 +417,7 @@ int main(int argc, char *argv[])
     bool workoutRecoveryAttempted = false;
     QObject::connect(
         &subsystems, &SubsystemController::initializationComplete,
+        &workoutController,
         [&](bool success) {
         if (!success || workoutRecoveryAttempted)
             return;
@@ -419,15 +449,42 @@ int main(int argc, char *argv[])
 
     // Relay battery changes to D-Bus signal (must be after dbusIface construction)
     QObject::connect(&batteryMonitor, &BatteryMonitor::significantChange,
-                     [&dbusIface](int level, bool charging) {
+                     &dbusIface,
+                     [&dbusIface, &healthMonitor](int level, bool charging) {
         qInfo() << "Battery significant change: level=" << level << "% charging=" << charging;
+        healthMonitor.setBatteryState(level, charging);
         emit dbusIface.BatteryLevelChanged(level, charging);
     });
+
+    DisplayBrightness displayBrightness;
+    std::unique_ptr<MceCompatibilityBridge> mceCompatibility;
+    if (nativeDisplayBackend) {
+        mceCompatibility = std::make_unique<MceCompatibilityBridge>(
+            bus, &displayController, &batteryMonitor, &radioController,
+            &app);
+        mceCompatibility->setBrightness(&displayBrightness);
+        auto *bridge = mceCompatibility.get();
+        QObject::connect(
+            nativeDisplayBackend,
+            &DisplayBackend::availabilityChanged,
+            bridge,
+            [bridge, &app](bool available) {
+                if (available) {
+                    if (!bridge->start())
+                        QCoreApplication::exit(1);
+                } else {
+                    bridge->stop();
+                }
+            });
+    }
 
     if (!bus.registerService(QLatin1String(POWERD_SERVICE))) {
         qCritical() << "Failed to register D-Bus service:" << bus.lastError().message();
         return 1;
     }
+
+    if (nativeDisplayBackend)
+        nativeDisplayBackend->start();
 
     if (!bus.registerObject(QLatin1String(POWERD_PATH), &profileManager,
             QDBusConnection::ExportAdaptors)) {
@@ -453,6 +510,9 @@ int main(int argc, char *argv[])
     qInfo() << "Battery level:" << batteryMonitor.level() << "%";
 
     // Start health monitoring
+    healthMonitor.setBatteryMonitor(&batteryMonitor);
+    healthMonitor.setBatteryState(
+        batteryMonitor.level(), batteryMonitor.charging());
     healthMonitor.start();
 
     // ── Microcore phone-companion GATT server ──────────────────────────────
@@ -488,79 +548,118 @@ int main(int argc, char *argv[])
     applyBleGate();
 
     QObject::connect(&profileManager, &ProfileManager::activeProfileChanged,
-                     applyBleGate);
+                     &microcoreSync, applyBleGate);
     QObject::connect(&profileManager, &ProfileManager::profilesChanged,
-                     applyBleGate);
+                     &microcoreSync, applyBleGate);
     QObject::connect(&subsystems,
                      &SubsystemController::subsystemStateChanged,
+                     &microcoreSync,
                      [&](const QString &subsystem, const QString &,
                          const QString &) {
         if (subsystem == QLatin1String("bluetooth"))
             applyBleGate();
     });
 
-    // MCE receives all physical key devices, including qpnp_pon and gpio_keys.
-    // Monitor the same pure-key set so a Week wake is promoted before the
-    // display-off policy can rebound a physical button press. Exclude touch
-    // devices with EV_ABS/EV_REL to avoid reading their high-frequency stream.
-    std::vector<int> wakeInputFds = openPhysicalWakeInputs();
+    // Physical buttons control wake/toggle. Pointer devices are observed only
+    // while active to extend the current on-screen interaction window; their
+    // key edges never wake a powered-off display.
+    MceCompatibilityBridge *mceBridge = mceCompatibility.get();
     int wakeInputStopPipe[2] = {-1, -1};
-    std::atomic<bool> wakeInputRunning(false);
     std::thread wakeInputThread;
-    if (wakeInputFds.empty()) {
-        qCritical() << "Cannot observe any physical wake key input";
-    } else if (::pipe2(wakeInputStopPipe, O_CLOEXEC) < 0) {
+    if (::pipe2(wakeInputStopPipe, O_CLOEXEC) < 0) {
         qWarning() << "Cannot create physical wake stop pipe:"
                    << strerror(errno);
     } else {
-        wakeInputRunning.store(true);
-        wakeInputThread = std::thread([&userLifecycle, &wakeInputFds,
-                                       &wakeInputRunning,
-                                       &wakeInputStopPipe]() {
-            std::vector<pollfd> fds;
-            fds.reserve(wakeInputFds.size() + 1);
-            for (int fd : wakeInputFds)
-                fds.push_back({fd, POLLIN, 0});
-            fds.push_back({wakeInputStopPipe[0], POLLIN, 0});
-            const size_t stopIndex = fds.size() - 1;
-            while (wakeInputRunning.load()) {
-                const int ready = ::poll(
-                    fds.data(), fds.size(), -1);
-                if (ready < 0) {
-                    if (errno == EINTR)
-                        continue;
-                    qWarning() << "Physical wake input poll failed:"
-                               << strerror(errno);
-                    break;
-                }
-                if (fds[stopIndex].revents & POLLIN)
-                    break;
-                for (size_t i = 0; i < wakeInputFds.size(); ++i) {
-                    if (!(fds[i].revents & POLLIN))
-                        continue;
-                    input_event event;
-                    const ssize_t bytes =
-                        ::read(wakeInputFds[i], &event, sizeof(event));
-                    if (bytes != static_cast<ssize_t>(sizeof(event))) {
-                        if (bytes < 0 && errno != EINTR)
-                            qWarning()
-                                << "Physical wake input read failed:"
-                                << strerror(errno);
-                        continue;
+        wakeInputThread = std::thread([&userLifecycle, &displayController,
+                                       mceBridge,
+                                       &wakeInputStopPipe,
+                                       nativeDisplayBackend]() {
+            runPhysicalInputReader(
+                wakeInputStopPipe[0], QStringLiteral("/dev/input"),
+                openPhysicalWakeInputs,
+                [&](PhysicalWakeInput &input, const input_event &event) {
+                    if (!input.physicalButton) {
+                        if (event.type != EV_SYN &&
+                            event.type != EV_ABS &&
+                            event.type != EV_REL &&
+                            event.type != EV_KEY)
+                            return;
+                        const qint64 timestampNs =
+                            input.monotonicTimestamp
+                                ? static_cast<qint64>(event.input_event_sec) *
+                                      1000000000LL +
+                                      static_cast<qint64>(event.input_event_usec) *
+                                          1000
+                                : monotonicNanoseconds();
+                        if (timestampNs -
+                                input.lastInteractionNs <
+                            250000000LL)
+                            return;
+                        input.lastInteractionNs = timestampNs;
+                        QMetaObject::invokeMethod(
+                            &displayController,
+                            [&displayController]() {
+                                displayController.noteUserInteraction();
+                            },
+                            Qt::QueuedConnection);
+                        return;
                     }
                     if (event.type == EV_KEY && event.value == 1) {
-                        // MCE's display signal can arrive before the queued
-                        // lifecycle callback. Do not blank a real key wake.
-                        userLifecycle.notePhysicalWakeInput();
+                        if (nativeDisplayBackend) {
+                            QString error;
+                            // Cover the reader-to-Qt handoff without touching
+                            // QObject state from this input thread.
+                            if (!KernelWakeLock::acquire(
+                                    QStringLiteral("/sys/power"),
+                                    QByteArrayLiteral("bolide_native_input"),
+                                    2000, &error)) {
+                                qWarning() << "Physical input suspend hold failed:"
+                                           << error;
+                            }
+                        }
+                        const bool physicalButton = true;
+                        const qint64 timestampNs =
+                            input.monotonicTimestamp
+                                ? static_cast<qint64>(event.input_event_sec) *
+                                      1000000000LL +
+                                      static_cast<qint64>(event.input_event_usec) *
+                                          1000
+                                : monotonicNanoseconds();
                         QMetaObject::invokeMethod(
                             &userLifecycle,
-                            [&userLifecycle]() {
-                                userLifecycle.handleSystemWake();
+                            [&userLifecycle, &displayController,
+                             mceBridge,
+                             nativeDisplayBackend,
+                             physicalButton,
+                             timestampNs]() {
+                                const qint64 lifecycleRequestNs =
+                                    monotonicNanoseconds();
+                                const bool wake =
+                                    physicalButton
+                                    ? displayController
+                                        .handlePhysicalButtonInput(
+                                            timestampNs,
+                                            lifecycleRequestNs)
+                                    : true;
+                                if (wake) {
+                                    if (!physicalButton) {
+                                        displayController.notePhysicalWakeInput(
+                                            timestampNs,
+                                            lifecycleRequestNs);
+                                    }
+                                    userLifecycle.notePhysicalWakeInput();
+                                    if (mceBridge &&
+                                        physicalButton) {
+                                        mceBridge->notePhysicalWakeInput();
+                                    }
+                                    userLifecycle.handleSystemWake(
+                                        nativeDisplayBackend &&
+                                        displayController.available());
+                                }
                             },
                             Qt::QueuedConnection);
                     }
-                }
-            }
+                });
         });
     }
 
@@ -572,23 +671,41 @@ int main(int argc, char *argv[])
     int ret = app.exec();
     unixSignals.close();
     if (wakeInputThread.joinable()) {
-        wakeInputRunning.store(false);
         const char stop = 1;
-        ::write(wakeInputStopPipe[1], &stop, sizeof(stop));
+        ssize_t written;
+        do {
+            written = ::write(wakeInputStopPipe[1], &stop, sizeof(stop));
+        } while (written < 0 && errno == EINTR);
+        if (written != sizeof(stop)) {
+            qCritical() << "Physical input stop notification failed:"
+                        << strerror(errno);
+            ::close(wakeInputStopPipe[1]);
+            wakeInputStopPipe[1] = -1;
+        }
         wakeInputThread.join();
     }
     if (wakeInputStopPipe[0] >= 0)
         ::close(wakeInputStopPipe[0]);
     if (wakeInputStopPipe[1] >= 0)
         ::close(wakeInputStopPipe[1]);
-    for (int wakeInputFd : wakeInputFds)
-        ::close(wakeInputFd);
 
     // Cleanup
     automationEngine.stop();
-    healthMonitor.stop();
+    microcoreSync.setBleAllowed(false);
+    microcoreSync.stop();
+    radioController.stop();
+    const auto healthStop = healthMonitor.stop();
+    if (healthStop != HealthMonitor::StopResult::Flushed) {
+        ret = 1;
+        if (healthStop == HealthMonitor::StopResult::Journaled)
+            qWarning() << "Health shutdown degraded: pending data journaled";
+        else
+            qCritical() << "Health shutdown failed: pending data is not durable";
+    }
     batteryMonitor.stop();
-    
+    if (mceCompatibility)
+        mceCompatibility->stop();
+
     bus.unregisterObject(QLatin1String(POWERD_PATH));
     bus.unregisterService(QLatin1String(POWERD_SERVICE));
 

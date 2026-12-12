@@ -1,21 +1,106 @@
 #include "subsystemcontroller.h"
 #include "unixsignalnotifier.h"
+#include "physicalinputreader.h"
 
 #include <QCoreApplication>
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QTimer>
+#include <QThread>
+#include <QFile>
+#include <QDir>
+#include <QTemporaryDir>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
 namespace {
+
+bool waitForCount(const std::atomic<int> &count, int wanted)
+{
+    for (int i = 0; i < 200; ++i) {
+        if (count.load() >= wanted)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+}
+
+bool testInputRetirementAndRecovery()
+{
+    const auto descriptorCount = []() {
+        return QDir(QStringLiteral("/proc/self/fd")).entryList(
+            QDir::AllEntries | QDir::System | QDir::NoDotAndDotDot).size();
+    };
+    const int initialDescriptors = descriptorCount();
+    QTemporaryDir directory;
+    int stop[2], first[2], replacement[2];
+    if (!directory.isValid() || ::pipe2(stop, O_CLOEXEC) ||
+        ::pipe2(first, O_CLOEXEC | O_NONBLOCK) ||
+        ::pipe2(replacement, O_CLOEXEC | O_NONBLOCK)) {
+        qCritical() << "Input fixture initialization failed";
+        return false;
+    }
+    std::atomic<int> discoveries{0}, received{0}, watchedFd{-1};
+    std::thread reader([&]() {
+        runPhysicalInputReader(
+            stop[0], directory.path(),
+            [&]() {
+                const int cycle = discoveries.fetch_add(1);
+                const int fd = ::dup(cycle ? replacement[0] : first[0]);
+                watchedFd.store(fd);
+                return std::vector<PhysicalWakeInput>{
+                    {fd, true, true}};
+            },
+            [&](PhysicalWakeInput &, const input_event &) { ++received; });
+    });
+    bool ok = waitForCount(discoveries, 1);
+    input_event event = {};
+    event.type = EV_KEY;
+    event.value = 1;
+    ok = ok && ::write(first[1], &event, sizeof(event)) == sizeof(event);
+    ok = ok && waitForCount(received, 1);
+    // EOF/HUP must retire the descriptor, not spin or rediscover repeatedly.
+    ::close(first[1]);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ok = ok && discoveries.load() == 1 && received.load() == 1;
+    ok = (::fcntl(watchedFd.load(), F_GETFD) == -1 && errno == EBADF) && ok;
+    QFile hotplug(directory.filePath(QStringLiteral("event-new")));
+    ok = hotplug.open(QIODevice::WriteOnly) && ok;
+    hotplug.close();
+    ok = waitForCount(discoveries, 2) && ok;
+    ok = (::write(replacement[1], &event, sizeof(event)) == sizeof(event)) && ok;
+    ok = waitForCount(received, 2) && ok;
+    // A readable truncated event is a permanent stream fault too.
+    const char truncated = 0;
+    ok = (::write(replacement[1], &truncated, 1) == 1) && ok;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ok = (::fcntl(watchedFd.load(), F_GETFD) == -1 && errno == EBADF) && ok;
+    const int settledDiscoveries = discoveries.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ok = discoveries.load() == settledDiscoveries && received.load() == 2 && ok;
+    const auto stopStart = std::chrono::steady_clock::now();
+    ::write(stop[1], "S", 1);
+    reader.join();
+    ok = std::chrono::steady_clock::now() - stopStart <
+             std::chrono::seconds(1) && ok;
+    ::close(stop[0]);
+    ::close(stop[1]);
+    ::close(first[0]);
+    ::close(replacement[0]);
+    ::close(replacement[1]);
+    ok = descriptorCount() == initialDescriptors && ok;
+    if (!ok)
+        qCritical() << "Physical input retirement/recovery regression failed";
+    return ok;
+}
 
 class NeverCompletingRunner : public SubsystemCommandRunner
 {
@@ -185,7 +270,10 @@ bool waitForCleanExit(int signal, const char *name)
 
 int main()
 {
-    if (!waitForCleanExit(SIGTERM, "SIGTERM") ||
+    qputenv("QT_FORCE_STDERR_LOGGING", "1");
+    QThread::currentThread();
+    if (!testInputRetirementAndRecovery() ||
+        !waitForCleanExit(SIGTERM, "SIGTERM") ||
         !waitForCleanExit(SIGINT, "SIGINT"))
         return 1;
     return 0;

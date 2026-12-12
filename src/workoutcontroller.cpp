@@ -145,6 +145,8 @@ WorkoutController::WorkoutController(
     if (m_subsystems) {
         connect(m_subsystems, &SubsystemController::requirementsApplied,
                 this, &WorkoutController::onRequirementsApplied);
+        connect(m_subsystems, &SubsystemController::transitionFailed,
+                this, &WorkoutController::onSubsystemTransitionFailed);
     }
     if (m_sensors) {
         connect(m_sensors, &SensorController::backendChanged,
@@ -803,12 +805,15 @@ bool WorkoutController::retryStopTransition()
         publishState(true);
         return false;
     }
+    // These two faults only describe a pending retry, not a failed stop.
+    m_faults.remove(QStringLiteral("leases"));
     if (!restoreProfileTransaction()) {
         recordFault(QStringLiteral("profile"), QStringLiteral("restore_failed"));
         persistTransition(QStringLiteral("stopping"), m_active, m_paused);
         publishState(true);
         return false;
     }
+    m_faults.remove(QStringLiteral("profile"));
     if (m_health) {
         m_health->setWorkoutActive(false);
         m_health->onProfileChanged(m_profiles->activeProfile().sensors);
@@ -938,6 +943,19 @@ void WorkoutController::onRequirementsApplied(const QString &owner)
         m_profileRequirementsVerified = true;
     }
     advanceStartTransition();
+}
+
+void WorkoutController::onSubsystemTransitionFailed(
+    const QString &subsystem, const QString &reason)
+{
+    // A start that depends on a subsystem that can never come up should fail
+    // now instead of holding the profile transition until the deadline.
+    if (m_startPhase != StartPhase::ProfileRequirementsPending ||
+        !SubsystemController::isPermanentStartFailure(reason)) {
+        return;
+    }
+    recordFault(subsystem, reason);
+    failStartVerification(QStringLiteral("subsystem_unavailable"));
 }
 
 void WorkoutController::onLeaseStateChanged()

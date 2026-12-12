@@ -88,28 +88,41 @@ PowerSupplyObserver::~PowerSupplyObserver()
     closeListener();
 }
 
-void PowerSupplyObserver::start(const QStringList &chargerPaths)
+void PowerSupplyObserver::start(
+    const QStringList &chargerPaths, const QString &batteryPath)
 {
-    start(chargerPaths, QStringLiteral("/sys"), -1);
+    start(chargerPaths, batteryPath, QStringLiteral("/sys"), -1);
 }
 
-void PowerSupplyObserver::start(const QStringList &chargerPaths,
-                                const QString &sysfsRoot, int testSocket)
+void PowerSupplyObserver::start(
+    const QStringList &chargerPaths, const QString &batteryPath,
+    const QString &sysfsRoot, int testSocket)
 {
     if (m_state != QLatin1String("not_started"))
         return;
     m_fd = testSocket;
     m_kernelSenderRequired = testSocket < 0;
 
-    if (chargerPaths.size() > kMaxSupplies) {
+    const int supplyCount =
+        chargerPaths.size() + (batteryPath.isEmpty() ? 0 : 1);
+    if (supplyCount > kMaxSupplies) {
         fail(QStringLiteral("unsupported"), QStringLiteral("too-many-supplies"));
         return;
     }
     const QString devices = sysfsRoot + QStringLiteral("/devices/");
-    for (const QString &path : chargerPaths) {
+    QStringList observedPaths = chargerPaths;
+    if (!batteryPath.isEmpty() && !observedPaths.contains(batteryPath))
+        observedPaths.append(batteryPath);
+    for (const QString &path : observedPaths) {
+        const bool battery = path == batteryPath;
         const bool online = QFileInfo::exists(path + QStringLiteral("/online"));
         const bool present = QFileInfo::exists(path + QStringLiteral("/present"));
-        if (!online && !present) {
+        const bool capacity =
+            QFileInfo::exists(path + QStringLiteral("/capacity"));
+        const bool status =
+            QFileInfo::exists(path + QStringLiteral("/status"));
+        if ((!battery && !online && !present) ||
+            (battery && !capacity && !status)) {
             m_unobservableSupplies.append(QFileInfo(path).fileName());
             continue;
         }
@@ -125,10 +138,14 @@ void PowerSupplyObserver::start(const QStringList &chargerPaths,
             fail(QStringLiteral("unsupported"), QStringLiteral("supply-path-too-long"));
             return;
         }
-        m_supplies.insert(devpath, {node.fileName(), online, present});
+        m_supplies.insert(
+            devpath, {node.fileName(), online, present, battery});
     }
     if (m_supplies.isEmpty()) {
-        fail(QStringLiteral("unsupported"), QStringLiteral("no-online-or-present-supply"));
+        fail(QStringLiteral("unsupported"),
+             batteryPath.isEmpty()
+                 ? QStringLiteral("no-online-or-present-supply")
+                 : QStringLiteral("no-observable-power-supply"));
         return;
     }
     if (m_kernelSenderRequired) {
@@ -228,6 +245,8 @@ void PowerSupplyObserver::observe(const QByteArray &message)
     bool subsystem = false;
     bool seenOnline = false;
     bool seenPresent = false;
+    bool seenCapacity = false;
+    bool seenStatus = false;
     int online = -1;
     int present = -1;
     for (int begin = endOfHeader + 1; begin < message.size();) {
@@ -248,13 +267,31 @@ void PowerSupplyObserver::observe(const QByteArray &message)
                 return;
             seenPresent = true;
             present = readFlag(field, sizeof(presentKey) - 1);
+        } else if (supply.battery &&
+                   field.startsWith("POWER_SUPPLY_CAPACITY=")) {
+            seenCapacity = true;
+        } else if (supply.battery &&
+                   field.startsWith("POWER_SUPPLY_STATUS=")) {
+            seenStatus = true;
         }
         begin = end + 1;
     }
-    if (!subsystem || (supply.hasOnline && online < 0) ||
+    if (!subsystem)
+        return;
+    if (supply.battery) {
+        if (!seenCapacity && !seenStatus)
+            return;
+        supply.connected = 1;
+        emit supplyChanged();
+        return;
+    }
+    if ((supply.hasOnline && online < 0) ||
         (supply.hasPresent && present < 0))
         return;
     supply.connected = online == 1 || present == 1;
+    emit chargerStateObserved(
+        supply.name, supply.connected != 0,
+        supply.observedBoottimeMs);
 }
 
 void PowerSupplyObserver::fail(const QString &state, const QString &reason)
@@ -296,7 +333,11 @@ QJsonObject PowerSupplyObserver::diagnostics() const
                 ? QStringLiteral("invalid_event") : QStringLiteral("awaiting_event")},
             {QStringLiteral("events"), static_cast<double>(supply.events)},
         };
-        if (supply.connected >= 0)
+        if (supply.battery)
+            entry[QStringLiteral("type")] = QStringLiteral("battery");
+        else
+            entry[QStringLiteral("type")] = QStringLiteral("charger");
+        if (!supply.battery && supply.connected >= 0)
             entry[QStringLiteral("charger_connected")] = supply.connected != 0;
         if (supply.observedBoottimeMs >= 0)
             entry[QStringLiteral("observed_boottime_ms")] =

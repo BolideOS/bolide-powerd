@@ -1,3 +1,6 @@
+#include <QFileInfo>
+#include <QDir>
+#include <QPointer>
 #include <QtTest/QtTest>
 #include <QTemporaryDir>
 #include <QFile>
@@ -6,6 +9,7 @@
 #include <QJsonObject>
 #include <QDBusConnection>
 #include <QDBusInterface>
+#include <cstring>
 #include "sensorcontroller.h"
 #include "sensorfwbackend.h"
 #include "sysfsbackend.h"
@@ -28,11 +32,13 @@ private slots:
     // SensorController tests
     void testSensorConfigModeMapping();
     void testSensorFwBackendAvailability();
+    void testMotionGateCapabilitiesStayConservative();
     void testSensorFwReadinessGate();
     void testSensorFwCanonicalIds();
     void testSensorFwLiveServiceContract();
     void testHeartRateFreshnessPerSession();
     void testStepCounterRequiresReportAndKeepsSourceOrder();
+    void testSensorFwAccelerometerSocketFrameDecoding();
     void testGpsLocationReadingValidation();
     void testBarometerReadingMapping();
     void testSensorFwBackendGenerationReset();
@@ -44,6 +50,7 @@ private slots:
     void testGpsStopRetriesUntilConfirmed();
     void testMicrocoreAdvertisingAndSyncCompletion();
     void testMicrocoreAckCommitsOnlyExactRange();
+    void testMicrocoreStopCleansPartialStartWhenNotRunning();
 
     // RadioController tests
     void testRadioControllerBleState();
@@ -54,6 +61,7 @@ private slots:
 
     // SystemController tests
     void testSystemControllerBackgroundSync();
+    void testCpuMaxCoresSysfsWrites();
     void testSystemConfigApplication();
     void testScreenBoostDurationPreservesWakeBudget();
 
@@ -92,6 +100,90 @@ void TestControllers::cleanup()
 {
     delete m_tempDir;
     m_tempDir = nullptr;
+}
+
+void TestControllers::testSensorFwAccelerometerSocketFrameDecoding()
+{
+    SensorFwBackend backend;
+    backend.m_sensorfwAvailable = true;
+    SensorFwTimedXyz first;
+    first.timestamp = 123000ULL;
+    first.x = 100.0f;
+    first.y = 200.0f;
+    first.z = 1000.0f;
+    SensorFwTimedXyz second;
+    second.timestamp = 123500ULL;
+    second.x = 180.0f;
+    second.y = 220.0f;
+    second.z = 1040.0f;
+
+    const quint32 frameCount = 2;
+    QByteArray wire;
+    wire.append(
+        reinterpret_cast<const char *>(&frameCount),
+        static_cast<int>(sizeof frameCount));
+    wire.append(
+        reinterpret_cast<const char *>(&first),
+        static_cast<int>(sizeof first));
+    wire.append(
+        reinterpret_cast<const char *>(&second),
+        static_cast<int>(sizeof second));
+    QByteArray remainder;
+    QCOMPARE(
+        backend.parseAccelerometerData(
+            &remainder, wire.constData(), 10).size(), 0);
+    QCOMPARE(remainder.size(), 10);
+    const QList<SensorFwTimedXyz> samples =
+        backend.parseAccelerometerData(
+            &remainder, wire.constData() + 10,
+            wire.size() - 10);
+    QCOMPARE(samples.size(), 2);
+    QVERIFY(remainder.isEmpty());
+
+    QList<SensorController::SensorReading> received;
+    connect(
+        &backend, &SensorController::accelerometerReadingAvailable,
+        [&received](const SensorController::SensorReading &reading) {
+            received.append(reading);
+        });
+    for (const SensorFwTimedXyz &sample : samples)
+        backend.processAccelerometerSample(
+            sample.timestamp, sample.x, sample.y, sample.z);
+    QCOMPARE(received.size(), 2);
+    QCOMPARE(received.last().hardwareTimestampUs,
+             static_cast<qulonglong>(123500));
+    QCOMPARE(received.last().x, 180.0);
+    QCOMPARE(received.last().y, 220.0);
+    QCOMPARE(received.last().z, 1040.0);
+    QCOMPARE(received.last().timestampOrigin,
+             QStringLiteral("sensorfw_socket_observation"));
+
+    backend.processAccelerometerSample(
+        122000ULL, 500.0f, 500.0f, 1000.0f);
+    QCOMPARE(received.size(), 2);
+}
+
+void TestControllers::testMotionGateCapabilitiesStayConservative()
+{
+    SensorFwBackend sensorFw;
+    const SensorController::MotionGateCapabilities sensorFwCapabilities =
+        sensorFw.motionGateCapabilities();
+    QCOMPARE(sensorFwCapabilities.source,
+             SensorController::MotionGateSource::ApRaw);
+    QVERIFY(!sensorFwCapabilities.qualifiedForSuspendGate());
+    QVERIFY(!sensorFwCapabilities.hardwareResident);
+    QVERIFY(!sensorFwCapabilities.retainedWhileApSuspended);
+    QVERIFY(!sensorFwCapabilities.lowPowerQualified);
+
+    SysfsBackend sysfs;
+    const SensorController::MotionGateCapabilities sysfsCapabilities =
+        sysfs.motionGateCapabilities();
+    QCOMPARE(sysfsCapabilities.source,
+             SensorController::MotionGateSource::ApRaw);
+    QVERIFY(!sysfsCapabilities.qualifiedForSuspendGate());
+    QVERIFY(!sysfsCapabilities.hardwareResident);
+    QVERIFY(!sysfsCapabilities.retainedWhileApSuspended);
+    QVERIFY(!sysfsCapabilities.lowPowerQualified);
 }
 
 void TestControllers::createFakeSysfs()
@@ -338,6 +430,12 @@ void TestControllers::testHeartRateFreshnessPerSession()
 void TestControllers::testStepCounterRequiresReportAndKeepsSourceOrder()
 {
     SensorFwBackend backend;
+    backend.m_sensorfwAvailable = true;
+    backend.m_discoveryComplete = true;
+    QVERIFY(backend.isAvailable(QStringLiteral("step_count")));
+    QVERIFY(backend.isAvailable(QStringLiteral("heart_rate")));
+    QVERIFY(backend.availableSensors().contains(QStringLiteral("step_count")));
+    QVERIFY(backend.availableSensors().contains(QStringLiteral("heart_rate")));
     auto reading = backend.stepReadingFromValues(0, 0, 1000);
     QVERIFY(!reading.valid);
     QCOMPARE(reading.fault, QStringLiteral("step_counter_not_reported"));
@@ -357,6 +455,31 @@ void TestControllers::testStepCounterRequiresReportAndKeepsSourceOrder()
     reading = backend.stepReadingFromValues(15, 11, 1400);
     QVERIFY(!reading.valid);
     QCOMPARE(reading.fault, QStringLiteral("step_timestamp_regressed"));
+
+    SensorFwBackend::SensorSession &session =
+        backend.m_activeSensors[
+            SensorFwBackend::sensorIdFor(QStringLiteral("step_count"))];
+    session.sensorId =
+        SensorFwBackend::sensorIdFor(QStringLiteral("step_count"));
+    session.running = true;
+    session.signalsConnected = true;
+    int stepSignals = 0;
+    SensorController::SensorReading signaled;
+    connect(&backend, &SensorController::stepCountReadingAvailable,
+            [&](const SensorController::SensorReading &reading) {
+        ++stepSignals;
+        signaled = reading;
+    });
+    SensorFwTimedUnsigned signal;
+    signal.timestamp = 30;
+    signal.value = 18;
+    backend.onStepCounterChanged(signal);
+    QCOMPARE(stepSignals, 1);
+    QVERIFY(signaled.valid);
+    QVERIFY(signaled.fresh);
+    QCOMPARE(signaled.value, 18.0);
+    QCOMPARE(signaled.timestampOrigin,
+             QStringLiteral("sensorfw_signal_observation"));
 }
 
 void TestControllers::testGpsLocationReadingValidation()
@@ -658,6 +781,46 @@ void TestControllers::testMicrocoreAdvertisingAndSyncCompletion()
     QCOMPARE(completed.count(), 1);
 }
 
+void TestControllers::testMicrocoreStopCleansPartialStartWhenNotRunning()
+{
+    MicrocoreSync sync(nullptr, nullptr, m_tempDir->path());
+    for (int cycle = 0; cycle < 5; ++cycle) {
+        // Partial start: controller exists but start() never reached running.
+        QLowEnergyController *controller =
+            QLowEnergyController::createPeripheral(&sync);
+        if (!controller)
+            QSKIP("Qt cannot create a BLE peripheral controller here");
+        QPointer<QLowEnergyController> guard(controller);
+        sync.m_controller = controller;
+        sync.m_running = false;
+        sync.m_advertising = true;
+        sync.m_clientConnected = true;
+        sync.m_controlReasm.buffer = QByteArray("partial");
+        sync.m_controlReasm.active = true;
+        sync.m_dataReasm.buffer = QByteArray("partial");
+        sync.m_dataReasm.active = true;
+        MicrocoreSync::SyncRange range;
+        range.category = QStringLiteral("hr");
+        sync.m_pendingSyncRanges.insert(QStringLiteral("r1"), range);
+
+        sync.stop();
+        QVERIFY(guard.isNull());
+        QVERIFY(!sync.m_controller);
+        QVERIFY(!sync.m_service);
+        QVERIFY(!sync.m_advertising);
+        QVERIFY(!sync.m_clientConnected);
+        QVERIFY(sync.m_controlReasm.buffer.isEmpty());
+        QVERIFY(!sync.m_controlReasm.active);
+        QVERIFY(sync.m_dataReasm.buffer.isEmpty());
+        QVERIFY(!sync.m_dataReasm.active);
+        QVERIFY(sync.m_pendingSyncRanges.isEmpty());
+
+        sync.stop();
+        QVERIFY(!sync.m_controller);
+        QVERIFY(sync.findChildren<QLowEnergyController *>().isEmpty());
+    }
+}
+
 void TestControllers::testMicrocoreAckCommitsOnlyExactRange()
 {
     HealthStore store(m_tempDir->path() + QStringLiteral("/health.db"));
@@ -803,6 +966,75 @@ void TestControllers::testSystemControllerBackgroundSync()
     
     result = controller.setBackgroundSync(BackgroundSyncMode::WhenRadiosOn);
     QVERIFY(result == true || result == false);
+}
+
+void TestControllers::testCpuMaxCoresSysfsWrites()
+{
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    const QString cpu = root.path() + QStringLiteral("/devices/system/cpu");
+    auto put = [](const QString &path, const QString &v) {
+        QVERIFY(QDir().mkpath(QFileInfo(path).absolutePath()));
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(v.toUtf8());
+    };
+    auto read = [](const QString &path) {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).trimmed() : QString();
+    };
+    for (int i = 1; i < 4; ++i) put(cpu + QStringLiteral("/cpu%1/online").arg(i), QStringLiteral("1"));
+    put(cpu + QStringLiteral("/cpu0/cpufreq/scaling_available_governors"), QStringLiteral("schedutil"));
+    put(cpu + QStringLiteral("/cpu0/cpufreq/scaling_governor"), QStringLiteral("ondemand"));
+    for (const char *n : {"enable", "min_cpus", "max_cpus"})
+        put(cpu + QStringLiteral("/cpu0/core_ctl/") + QLatin1String(n), QStringLiteral("0"));
+
+    SystemController c;
+    c.m_sysRoot = root.path();
+    const QString ctl = cpu + QStringLiteral("/cpu0/core_ctl/");
+
+    // Manual success
+    QVERIFY(c.setCpuMaxCores(2));
+    QCOMPARE(c.m_currentCpuConfig.max_cores, 2);
+    QCOMPARE(read(cpu + QStringLiteral("/cpu1/online")), QStringLiteral("1"));
+    QCOMPARE(read(cpu + QStringLiteral("/cpu2/online")), QStringLiteral("0"));
+
+    // Auto success
+    QVERIFY(c.setCpuMaxCores(0));
+    QCOMPARE(c.m_currentCpuConfig.max_cores, 0);
+    QCOMPARE(read(ctl + QStringLiteral("enable")), QStringLiteral("1"));
+    QCOMPARE(read(ctl + QStringLiteral("max_cpus")), QStringLiteral("4"));
+
+    // Governor unaffected by core writes, and still works through the seam
+    QVERIFY(c.setCpuGovernor(CpuGovernor::Schedutil));
+    QCOMPARE(read(cpu + QStringLiteral("/cpu0/cpufreq/scaling_governor")), QStringLiteral("schedutil"));
+
+    // Auto-mode partial failure: min_cpus unwritable (directory)
+    QVERIFY(QFile::remove(ctl + QStringLiteral("min_cpus")));
+    QVERIFY(QDir().mkdir(ctl + QStringLiteral("min_cpus")));
+    QVERIFY(!c.setCpuMaxCores(0));
+    QCOMPARE(c.m_currentCpuConfig.max_cores, SystemController::kCpuCoresUnknown);
+    QVERIFY(QDir().rmdir(ctl + QStringLiteral("min_cpus")));
+    put(ctl + QStringLiteral("min_cpus"), QStringLiteral("0"));
+    QVERIFY(c.setCpuMaxCores(0));
+    QCOMPARE(c.m_currentCpuConfig.max_cores, 0);
+
+    // Manual-disable failure: enable unwritable, state must not claim 3
+    QVERIFY(QFile::remove(ctl + QStringLiteral("enable")));
+    QVERIFY(QDir().mkdir(ctl + QStringLiteral("enable")));
+    QVERIFY(!c.setCpuMaxCores(3));
+    QVERIFY(c.m_currentCpuConfig.max_cores != 3);
+    CpuConfig cfg = c.m_currentCpuConfig;
+    cfg.max_cores = 3;
+    QVERIFY(!c.applyCpuConfig(cfg));
+
+    // Online write failure
+    QVERIFY(QDir().rmdir(ctl + QStringLiteral("enable")));
+    put(ctl + QStringLiteral("enable"), QStringLiteral("1"));
+    QVERIFY(QFile::remove(cpu + QStringLiteral("/cpu3/online")));
+    QVERIFY(QDir().mkdir(cpu + QStringLiteral("/cpu3/online")));
+    QVERIFY(!c.setCpuMaxCores(2));
+    QVERIFY(c.m_currentCpuConfig.max_cores != 2);
 }
 
 void TestControllers::testSystemConfigApplication()

@@ -2,6 +2,7 @@
 #define USERLIFECYCLECONTROLLER_H
 
 #include <QObject>
+#include <QFileSystemWatcher>
 #include <QJsonObject>
 #include <QMap>
 #include <QString>
@@ -28,7 +29,7 @@ public:
                    int ttlSeconds = 0);
     void setAlarmPresent(bool present);
     void notePhysicalWakeInput() noexcept;
-    void handleSystemWake();
+    void handleSystemWake(bool displayHandled = false);
     bool reassertDisplayOffForWeekStop() const;
     QJsonObject diagnostics() const;
     void evaluateNow();
@@ -40,6 +41,7 @@ public slots:
     void setDisplayState(const QString &state);
 
 private slots:
+    void onStateDirectoryChanged(const QString &path);
     void evaluatePolicy();
     void renewLeases();
     void onTimedAlarmPresentChanged(bool present);
@@ -65,6 +67,8 @@ private:
         bool ownerUnavailable, const QString &errorName);
     void finishStartupReconstruction(
         const QString &displayState, bool completed);
+    bool ensureStateWatchers();
+    void schedulePolicyRetry(int delayMs);
     void observeLastRequestResult();
     bool expectedTimedStopAfterWeek() const;
     bool preStopTimedLossMarkerValid() const;
@@ -112,6 +116,7 @@ private:
     bool m_timedQueryPending;
     bool m_alarmStatePreservedForWeek;
     std::atomic<bool> m_systemWakePending;
+    bool m_nativeWakeDisplayHandled;
     bool m_leaseStorageReady;
     bool m_started;
     qint64 m_alarmLastVerifiedMs;
@@ -130,7 +135,8 @@ private:
     QString m_mceDecision;
     QMap<QString, bool> m_demands;
     QMap<QString, qint64> m_demandExpiryMs;
-    QTimer m_evaluateTimer;
+    QFileSystemWatcher m_stateWatcher;
+    QTimer m_policyRetryTimer;
     QTimer m_leaseTimer;
     QTimer m_mceRetryTimer;
     QDBusServiceWatcher m_timedWatcher;

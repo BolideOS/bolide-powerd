@@ -136,7 +136,11 @@ RadioController::RadioController(SubsystemController *subsystems,
 
 RadioController::~RadioController()
 {
-    stopSyncBundle();
+    stop();
+}
+
+void RadioController::stop()
+{
     stopSyncSchedule();
     if (m_subsystems &&
         (m_manualBleRequested || m_manualWifiRequested)) {
@@ -144,6 +148,8 @@ RadioController::~RadioController()
             QStringLiteral("radio-manual"), QSet<QString>(),
             QStringLiteral("radio controller shutdown"));
     }
+    m_manualBleRequested = false;
+    m_manualWifiRequested = false;
 }
 
 bool RadioController::applyConfig(const RadioConfig &config)
@@ -172,9 +178,13 @@ bool RadioController::setBleState(bool enabled)
         requirements.insert(QStringLiteral("bluetooth"));
     if (m_manualWifiRequested)
         requirements.insert(QStringLiteral("wifi"));
-    return m_subsystems->requestRequirements(
+    const bool applied = m_subsystems->requestRequirements(
         QStringLiteral("radio-manual"), requirements,
         QStringLiteral("manual radio request"));
+    if (applied)
+        m_currentConfig.ble.state =
+            enabled ? RadioState::On : RadioState::Off;
+    return applied;
 }
 
 bool RadioController::setWifiState(bool enabled)
@@ -189,20 +199,27 @@ bool RadioController::setWifiState(bool enabled)
         requirements.insert(QStringLiteral("bluetooth"));
     if (m_manualWifiRequested)
         requirements.insert(QStringLiteral("wifi"));
-    return m_subsystems->requestRequirements(
+    const bool applied = m_subsystems->requestRequirements(
         QStringLiteral("radio-manual"), requirements,
         QStringLiteral("manual radio request"));
+    if (applied)
+        m_currentConfig.wifi.state =
+            enabled ? RadioState::On : RadioState::Off;
+    return applied;
 }
 
 bool RadioController::setLteState(const QString &state)
 {
     // LTE/modem control varies by hardware — no generic solution exists yet
     qDebug() << "RadioController: LTE control not available (requested:" << state << ")";
+    m_currentConfig.lte.state = lteStateFromString(state);
     return true;
 }
 
 bool RadioController::setNfcState(bool enabled)
 {
+    m_currentConfig.nfc.state =
+        enabled ? RadioState::On : RadioState::Off;
     if (!m_neardAvailable || !m_neardManager || !m_neardManager->isValid()) {
         qDebug() << "RadioController: Neard not available, NFC control not supported";
         return true;  // Not an error - NFC might not be present

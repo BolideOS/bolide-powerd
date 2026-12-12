@@ -49,11 +49,16 @@ signals:
 
 private:
     bool writeSysfs(const QString &path, const QString &value);
+    bool writeVerifiedSysfs(const QString &path, const QString &value);
     QString readSysfs(const QString &path);
     QString detectBestGovernor();
 
     // systemd D-Bus for system service control
     QDBusInterface *m_systemd;
+
+    // Overridden only by tests to avoid live /sys writes
+    QString m_sysRoot;
+    static constexpr int kCpuCoresUnknown = -1;
 
     SystemConfig m_currentConfig;
     CpuConfig m_currentCpuConfig;

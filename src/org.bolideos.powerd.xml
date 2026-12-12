@@ -162,6 +162,34 @@
       <arg name="diagnostics" type="s" direction="out"/>
       <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QString"/>
     </method>
+    <method name="GetHealthSettings">
+      <arg name="settings" type="s" direction="out"/>
+    </method>
+    <method name="SetHealthSettings">
+      <arg name="settingsJson" type="s" direction="in"/>
+      <arg name="success" type="b" direction="out"/>
+    </method>
+    <method name="GetHealthData">
+      <arg name="metric" type="s" direction="in"/>
+      <arg name="fromTs" type="x" direction="in"/>
+      <arg name="toTs" type="x" direction="in"/>
+      <arg name="data" type="s" direction="out"/>
+    </method>
+    <method name="GetHealthDataAggregated">
+      <arg name="metric" type="s" direction="in"/>
+      <arg name="fromTs" type="x" direction="in"/>
+      <arg name="toTs" type="x" direction="in"/>
+      <arg name="bucketMinutes" type="i" direction="in"/>
+      <arg name="data" type="s" direction="out"/>
+    </method>
+    <method name="GetHealthLatest">
+      <arg name="metric" type="s" direction="in"/>
+      <arg name="count" type="i" direction="in"/>
+      <arg name="data" type="s" direction="out"/>
+    </method>
+    <method name="GetHealthSummary">
+      <arg name="summary" type="s" direction="out"/>
+    </method>
 
     <method name="ImportLegacyHealthBatch">
       <arg name="batchJson" type="s" direction="in"/>

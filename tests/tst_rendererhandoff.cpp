@@ -2,6 +2,8 @@
 #include "dbusinterface.h"
 #include "displaycontroller.h"
 #include "mcedisplayadapter.h"
+#include "monotonic.h"
+#include "kernelwakelock.h"
 #include "profilemanager.h"
 #include "renderdisplaybackend.h"
 
@@ -10,7 +12,9 @@
 #include <QDBusVirtualObject>
 #include <QFile>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QtTest>
+#include <thread>
 
 namespace {
 
@@ -22,6 +26,14 @@ bool writeAttribute(const QString &path, const QByteArray &value)
     QFile file(path);
     return file.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
         file.write(value) == value.size();
+}
+
+QString readAttribute(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    return QString::fromLatin1(file.read(64)).trimmed();
 }
 
 class Fixture : public QDBusVirtualObject
@@ -36,6 +48,10 @@ public:
             ++grantRequests;
             if (!offersGrant)
                 return bus.send(message.createErrorReply(QDBusError::UnknownMethod, "no grant API"));
+            if (message.signature() != QLatin1String("b") ||
+                message.arguments().size() != 1)
+                return bus.send(message.createErrorReply(QDBusError::InvalidArgs, "trace flag required"));
+            traceWake = message.arguments().first().toBool();
             const bool grant = holder.isEmpty();
             if (grant)
                 holder = message.service();
@@ -48,12 +64,23 @@ public:
             message.signature() != QLatin1String("b"))
             return bus.send(message.createErrorReply(QDBusError::AccessDenied, "grant required"));
         ++updateRequests;
+        const bool on = message.arguments().first().toBool();
+        events.append(on ? QStringLiteral("renderer-on")
+                         : QStringLiteral("renderer-off"));
         if (updatePanel &&
-            !writeAttribute(panelPath, message.arguments().first().toBool()
-                ? "panel_power_on = 1\n" : "panel_power_on = 0\n"))
+            !writeAttribute(panelPath, on ? "panel_power_on = 1\n"
+                                          : "panel_power_on = 2\n"))
             return bus.send(message.createErrorReply(QDBusError::Failed, "readback unavailable"));
         if (holdReply) {
             heldRequest = message;
+            return true;
+        }
+        if (replyDelayMs > 0) {
+            const QDBusConnection replyBus = bus;
+            QTimer::singleShot(
+                replyDelayMs, [replyBus, message]() {
+                    replyBus.send(message.createReply());
+                });
             return true;
         }
         return bus.send(message.createReply());
@@ -64,8 +91,13 @@ public:
     bool offersGrant = true;
     bool updatePanel = true;
     bool holdReply = false;
+    int replyDelayMs = 0;
+    bool traceWake = false;
     int grantRequests = 0;
     int updateRequests = 0;
+    int panelControlRequests = 0;
+    QString stateBeforePowerdown;
+    QStringList events;
     QDBusMessage heldRequest;
 };
 
@@ -78,14 +110,27 @@ class TestRendererHandoff : public QObject
 private slots:
     void init();
     void cleanup();
-    void defaultsAndPreflightFallback();
+    void nativeSelectionNeverFallsBack();
+    void deferredStartUsesSharedPowerdConnection();
+    void missingRendererWaitsForAppearance();
+    void sameOwnerCompatibilityNamePreservesGrant();
     void grantExcludesOtherControllerAndVerifiesReadback();
-    void ownerLossDiscardsPendingCompletionWithoutFallback();
+    void nativeWakeTimingTracksAcknowledgementAndFirstReadback();
+    void ownerLossReacquiresNewCompositor();
     void ambiguousUpdateFailsClosed();
+    void slowCompositorBlankAcknowledgementCompletes();
+    void timedOutCompositorBlankUsesFramebufferRecovery();
     void legacyOwnerAppearanceRevokesNativeSelection();
+    void missingPanelControlFailsStartup();
+    void framebufferPowerdownCompletesRendererBlank();
+    void nativePhysicalWakeProtectsRenderingAndReleasesOnBlank();
+    void missingSuspendHoldRejectsWake();
+    void failedSuspendReleaseFaultsAfterPowerdown();
 
 private:
-    std::unique_ptr<RendererDisplayBackend> native();
+    std::unique_ptr<RendererDisplayBackend> native(
+        bool traceWake = false, bool start = true);
+    RendererDisplayBackend::PanelControl panelControl();
     QTemporaryDir m_dir;
     QDBusConnection m_server{QStringLiteral("renderer-handoff-fixture")};
     Fixture m_fixture;
@@ -96,6 +141,9 @@ void TestRendererHandoff::init()
     QVERIFY(m_dir.isValid());
     QDir graphics(m_dir.path());
     QVERIFY(graphics.mkpath(QStringLiteral("fb3")));
+    QVERIFY(graphics.mkpath(QStringLiteral("wake")));
+    QVERIFY(writeAttribute(m_dir.filePath(QStringLiteral("wake/wake_lock")), {}));
+    QVERIFY(writeAttribute(m_dir.filePath(QStringLiteral("wake/wake_unlock")), {}));
     const QString fb = graphics.filePath(QStringLiteral("fb3/"));
     QVERIFY(writeAttribute(fb + QStringLiteral("msm_fb_type"), "mipi dsi cmd panel\n"));
     m_fixture.panelPath = fb + QStringLiteral("show_blank_event");
@@ -105,13 +153,18 @@ void TestRendererHandoff::init()
     QVERIFY2(m_server.isConnected(), "Run this test in dbus-run-session");
     QVERIFY(m_server.registerVirtualObject(QStringLiteral("/"), &m_fixture));
     QVERIFY(m_server.registerService(kRenderer));
+    QVERIFY(QDBusConnection::sessionBus().registerService(
+        QLatin1String(POWERD_SERVICE)));
 }
 
 void TestRendererHandoff::cleanup()
 {
+    QDBusConnection shared = QDBusConnection::sessionBus();
+    shared.unregisterService(kLegacy);
+    shared.unregisterObject(QLatin1String(POWERD_PATH));
+    shared.unregisterService(QLatin1String(POWERD_SERVICE));
     m_server.unregisterService(kRenderer);
     m_server.unregisterService(kLegacy);
-    m_server.unregisterService(QLatin1String(POWERD_SERVICE));
     m_server.unregisterObject(QStringLiteral("/"));
     QDBusConnection::disconnectFromBus(m_server.name());
     m_server = QDBusConnection(QStringLiteral("renderer-handoff-fixture"));
@@ -119,18 +172,48 @@ void TestRendererHandoff::cleanup()
     m_fixture.offersGrant = true;
     m_fixture.updatePanel = true;
     m_fixture.holdReply = false;
+    m_fixture.replyDelayMs = 0;
+    m_fixture.traceWake = false;
     m_fixture.grantRequests = 0;
     m_fixture.updateRequests = 0;
+    m_fixture.panelControlRequests = 0;
+    m_fixture.stateBeforePowerdown.clear();
+    m_fixture.events.clear();
     m_fixture.heldRequest = {};
 }
 
-std::unique_ptr<RendererDisplayBackend> TestRendererHandoff::native()
+std::unique_ptr<RendererDisplayBackend> TestRendererHandoff::native(
+    bool traceWake, bool start)
 {
-    return std::make_unique<RendererDisplayBackend>(
-        BelugaPanelState::discover(m_dir.path()), QDBusConnection::SessionBus);
+    auto backend = std::make_unique<RendererDisplayBackend>(
+        BelugaPanelState::discover(m_dir.path()),
+        panelControl(), QDBusConnection::sessionBus(), traceWake,
+        m_dir.filePath(QStringLiteral("wake")));
+    if (start)
+        backend->start();
+    return backend;
 }
 
-void TestRendererHandoff::defaultsAndPreflightFallback()
+RendererDisplayBackend::PanelControl TestRendererHandoff::panelControl()
+{
+    return [this](bool on) {
+        ++m_fixture.panelControlRequests;
+        if (on) {
+            m_fixture.events.append(QStringLiteral("framebuffer-unblank"));
+        } else {
+            m_fixture.stateBeforePowerdown =
+                readAttribute(m_fixture.panelPath);
+            m_fixture.events.append(QStringLiteral("framebuffer-powerdown"));
+        }
+        if (!m_fixture.updatePanel)
+            return true;
+        return writeAttribute(
+            m_fixture.panelPath, on ? "panel_power_on = 1\n"
+                                    : "panel_power_on = 0\n");
+    };
+}
+
+void TestRendererHandoff::nativeSelectionNeverFallsBack()
 {
     const auto legacyBus = QDBusConnection::sessionBus();
     auto defaults = selectDisplayBackend(nullptr, legacyBus);
@@ -139,30 +222,75 @@ void TestRendererHandoff::defaultsAndPreflightFallback()
 
     QVERIFY(writeAttribute(m_fixture.panelPath, "panel_power_on = 2\n"));
     auto unsupported = native();
-    QVERIFY(unsupported->mayUseLegacy());
     QCOMPARE(unsupported->unavailableReason(), QStringLiteral("renderer-panel-readback-unavailable"));
-    auto fallback = selectDisplayBackend(std::move(unsupported), legacyBus);
-    QVERIFY(qobject_cast<DBusMceDisplayAdapter *>(fallback.get()));
+    auto selected = selectDisplayBackend(std::move(unsupported), legacyBus);
+    QVERIFY(qobject_cast<RendererDisplayBackend *>(selected.get()));
     QCOMPARE(m_fixture.grantRequests, 0);
     QVERIFY(writeAttribute(m_fixture.panelPath, "panel_power_on = 0\n"));
 
     QVERIFY(m_server.registerService(kLegacy));
     auto mceActive = native();
-    QTRY_VERIFY(mceActive->mayUseLegacy());
-    QCOMPARE(mceActive->unavailableReason(), QStringLiteral("renderer-legacy-owner-present"));
-    auto mceFallback = selectDisplayBackend(std::move(mceActive), legacyBus);
-    QTRY_VERIFY(mceFallback->available());
+    QTRY_COMPARE(mceActive->unavailableReason(),
+                 QStringLiteral("renderer-legacy-owner-present"));
+    QVERIFY(qobject_cast<RendererDisplayBackend *>(
+        selectDisplayBackend(std::move(mceActive), legacyBus).get()));
     QCOMPARE(m_fixture.grantRequests, 0);
     QVERIFY(m_server.unregisterService(kLegacy));
 
     m_fixture.offersGrant = false;
     auto stockCompositor = native();
-    QTRY_VERIFY(stockCompositor->mayUseLegacy());
-    QCOMPARE(stockCompositor->unavailableReason(), QStringLiteral("renderer-grant-not-supported"));
-    QVERIFY(qobject_cast<DBusMceDisplayAdapter *>(
+    QTRY_COMPARE(stockCompositor->unavailableReason(),
+                 QStringLiteral("renderer-grant-not-supported"));
+    QVERIFY(qobject_cast<RendererDisplayBackend *>(
         selectDisplayBackend(std::move(stockCompositor), legacyBus).get()));
     QCOMPARE(m_fixture.grantRequests, 1);
     QCOMPARE(m_fixture.updateRequests, 0);
+}
+
+void TestRendererHandoff::deferredStartUsesSharedPowerdConnection()
+{
+    QDBusConnection shared = QDBusConnection::sessionBus();
+    QVERIFY(shared.unregisterService(QLatin1String(POWERD_SERVICE)));
+    auto backend = native(false, false);
+    QCOMPARE(backend->unavailableReason(),
+             QStringLiteral("renderer-handoff-pending"));
+    QCOMPARE(m_fixture.grantRequests, 0);
+
+    QVERIFY(shared.registerService(QLatin1String(POWERD_SERVICE)));
+    backend->start();
+    QTRY_VERIFY(backend->available());
+    QCOMPARE(m_fixture.grantRequests, 1);
+    QCOMPARE(m_fixture.holder, shared.baseService());
+}
+
+void TestRendererHandoff::missingRendererWaitsForAppearance()
+{
+    QVERIFY(m_server.unregisterService(kRenderer));
+    auto backend = native();
+    QTRY_COMPARE(backend->unavailableReason(),
+                 QStringLiteral("renderer-owner-missing"));
+    QCOMPARE(m_fixture.grantRequests, 0);
+
+    QVERIFY(m_server.registerService(kRenderer));
+    QTRY_VERIFY(backend->available());
+    QCOMPARE(m_fixture.grantRequests, 1);
+}
+
+void TestRendererHandoff::sameOwnerCompatibilityNamePreservesGrant()
+{
+    auto backend = native();
+    QTRY_VERIFY(backend->available());
+    QDBusConnection shared = QDBusConnection::sessionBus();
+    QVERIFY(shared.registerService(kLegacy));
+
+    QSignalSpy operations(backend.get(), &DisplayBackend::operationFinished);
+    const quint64 request =
+        backend->requestDisplayState(QStringLiteral("on"));
+    QVERIFY(request != 0);
+    QTRY_COMPARE(operations.size(), 1);
+    QVERIFY(operations.first().at(1).toBool());
+    QVERIFY(backend->available());
+    QCOMPARE(m_fixture.updateRequests, 1);
 }
 
 void TestRendererHandoff::grantExcludesOtherControllerAndVerifiesReadback()
@@ -170,25 +298,41 @@ void TestRendererHandoff::grantExcludesOtherControllerAndVerifiesReadback()
     auto renderer = native();
     QTRY_VERIFY(renderer->available());
     auto backend = selectDisplayBackend(std::move(renderer), QDBusConnection::sessionBus());
-    auto competitor = native();
-    QTRY_COMPARE(competitor->unavailableReason(), QStringLiteral("renderer-grant-denied"));
+    const QString connectionName =
+        QStringLiteral("renderer-handoff-competitor");
+    QDBusConnection competitorBus = QDBusConnection::connectToBus(
+        QDBusConnection::SessionBus, connectionName);
+    QVERIFY(competitorBus.isConnected());
+    auto competitor = std::make_unique<RendererDisplayBackend>(
+        BelugaPanelState::discover(m_dir.path()), panelControl(),
+        competitorBus);
+    competitor->start();
+    QTRY_COMPARE(competitor->unavailableReason(),
+                 QStringLiteral("renderer-powerd-owner-unverified"));
     QCOMPARE(competitor->requestDisplayState(QStringLiteral("on")), quint64(0));
-    QVERIFY(!selectDisplayBackend(std::move(competitor), QDBusConnection::sessionBus())->available());
+    competitor.reset();
+    QDBusConnection::disconnectFromBus(connectionName);
+    QCOMPARE(m_fixture.grantRequests, 1);
     QCOMPARE(m_fixture.updateRequests, 0);
 
     DisplayController controller(backend.get(), nullptr);
     ProfileManager profiles(m_dir.path());
     DBusInterface api(&profiles, nullptr, nullptr, nullptr, nullptr,
                       nullptr, nullptr, nullptr, &controller);
-    QVERIFY(m_server.registerObject(QLatin1String(POWERD_PATH), &profiles,
-                                    QDBusConnection::ExportAdaptors));
-    QVERIFY(m_server.registerService(QLatin1String(POWERD_SERVICE)));
-    auto callPowerd = [](const QString &method, const QVariantList &args = {}) {
+    QVERIFY(QDBusConnection::sessionBus().registerObject(
+        QLatin1String(POWERD_PATH), &profiles,
+        QDBusConnection::ExportAdaptors));
+    QDBusConnection caller = QDBusConnection::connectToBus(
+        QDBusConnection::SessionBus,
+        QStringLiteral("renderer-handoff-api-client"));
+    QVERIFY(caller.isConnected());
+    auto callPowerd = [&caller](const QString &method,
+                                const QVariantList &args = {}) {
         QDBusMessage request = QDBusMessage::createMethodCall(
             QLatin1String(POWERD_SERVICE), QLatin1String(POWERD_PATH),
             QLatin1String(POWERD_INTERFACE), method);
         request.setArguments(args);
-        return QDBusPendingReply<QString>(QDBusConnection::sessionBus().asyncCall(request));
+        return QDBusPendingReply<QString>(caller.asyncCall(request));
     };
     QSignalSpy operations(&controller, &DisplayController::operationFinished);
     controller.start();
@@ -200,11 +344,13 @@ void TestRendererHandoff::grantExcludesOtherControllerAndVerifiesReadback()
     auto result = operations.takeFirst().at(1).toJsonObject();
     QCOMPARE(result.value(QStringLiteral("outcome")).toString(), QStringLiteral("applied"));
     QCOMPARE(m_fixture.updateRequests, 1);
+    QVERIFY(!controller.diagnostics().contains(QStringLiteral("native_wake_timing")));
     auto state = callPowerd(QStringLiteral("GetDisplayState"));
     QTRY_VERIFY(state.isFinished());
     QVERIFY2(!state.isError(), qPrintable(state.error().message()));
     QVERIFY(QJsonDocument::fromJson(state.value().toUtf8())
                 .object().value(QStringLiteral("display_on")).toBool());
+    QDBusConnection::disconnectFromBus(caller.name());
 
     m_fixture.updatePanel = false;
     controller.requestDisplayState(false);
@@ -227,13 +373,98 @@ void TestRendererHandoff::grantExcludesOtherControllerAndVerifiesReadback()
     controller.acquireInputLease(QStringLiteral(":1.1"), QStringLiteral("touch"), 3000);
     controller.setPolicy(QJsonObject{{QStringLiteral("aod_enabled"), true}});
     QTRY_COMPARE(operations.size(), 2);
-    for (const auto &operation : operations)
-        QCOMPARE(operation.at(1).toJsonObject().value(QStringLiteral("outcome")).toString(),
-                 QStringLiteral("rejected"));
-    QCOMPARE(m_fixture.updateRequests, 3);
+    int applied = 0;
+    int rejected = 0;
+    for (const auto &operation : operations) {
+        const QString outcome =
+            operation.at(1).toJsonObject().value(
+                QStringLiteral("outcome")).toString();
+        applied += outcome == QLatin1String("applied");
+        rejected += outcome == QLatin1String("rejected");
+    }
+    QCOMPARE(applied, 1);
+    QCOMPARE(rejected, 1);
+    QCOMPARE(controller.state().value(QStringLiteral("lease_count")).toInt(), 1);
+    QCOMPARE(m_fixture.updateRequests, 4);
 }
 
-void TestRendererHandoff::ownerLossDiscardsPendingCompletionWithoutFallback()
+void TestRendererHandoff::nativeWakeTimingTracksAcknowledgementAndFirstReadback()
+{
+    const auto timingKey = QStringLiteral("native_wake_timing");
+    auto backend = native(true);
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    QSignalSpy operations(&controller, &DisplayController::operationFinished);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    QVERIFY(!controller.diagnostics().contains(timingKey));
+
+    m_fixture.holdReply = true;
+    const qint64 inputNs = monotonicNanoseconds() - 5 * 1000 * 1000;
+    const qint64 lifecycleNs =
+        monotonicNanoseconds() - 2 * 1000 * 1000;
+    controller.notePhysicalWakeInput(inputNs, lifecycleNs);
+    QTRY_COMPARE(m_fixture.updateRequests, 1);
+    const auto pending = controller.diagnostics().value(timingKey).toObject();
+    QVERIFY(!pending.value(QStringLiteral("renderer_request_id")).toString().isEmpty());
+    QCOMPARE(pending.value(QStringLiteral("timing_origin")).toString(),
+             QStringLiteral("physical_input"));
+    QCOMPARE(pending.value(QStringLiteral("physical_input_monotonic_ns")).toString(),
+             QString::number(inputNs));
+    QVERIFY(!pending.contains(QStringLiteral("renderer_ack_us")));
+    QVERIFY(!pending.contains(QStringLiteral("panel_readback_us")));
+    QVERIFY(!pending.contains(QStringLiteral("first_frame_us")));
+
+    QSignalSpy readbacks(backend.get(), &DisplayBackend::operationFinished);
+    QVERIFY(backend->queryDisplayState() != 0);
+    QTRY_COMPARE(readbacks.size(), 1);
+    QCOMPARE(controller.diagnostics().value(timingKey).toObject(), pending);
+
+    QVERIFY(m_server.send(m_fixture.heldRequest.createReply()));
+    QTRY_COMPARE(operations.size(), 1);
+    const auto applied = operations.first().at(1).toJsonObject();
+    QCOMPARE(applied.value(QStringLiteral("outcome")).toString(), QStringLiteral("applied"));
+    const auto observed = controller.diagnostics().value(timingKey).toObject();
+    QCOMPARE(observed.value(QStringLiteral("renderer_request_id")),
+             pending.value(QStringLiteral("renderer_request_id")));
+    const double ack = observed.value(QStringLiteral("renderer_ack_us")).toDouble(-1);
+    QVERIFY(ack >= 0);
+    QVERIFY(observed.value(QStringLiteral("panel_readback_us")).toDouble(-1) >= ack);
+    QVERIFY(observed.value(QStringLiteral("lifecycle_request_us")).toDouble(-1) >= 0);
+    QVERIFY(observed.value(QStringLiteral("renderer_dispatch_us")).toDouble(-1) >=
+            observed.value(QStringLiteral("lifecycle_request_us")).toDouble(-1));
+    QVERIFY(observed.value(QStringLiteral("panel_on")).toBool());
+    QCOMPARE(m_fixture.updateRequests, 1);
+
+    QDBusMessage frame = QDBusMessage::createSignal(
+        QStringLiteral("/"), QStringLiteral("org.bolideos.Compositor.Power1"),
+        QStringLiteral("FramePresented"));
+    frame << static_cast<qlonglong>(monotonicNanoseconds());
+    QVERIFY(m_server.send(frame));
+    QTRY_VERIFY(controller.diagnostics().value(timingKey).toObject()
+                    .contains(QStringLiteral("first_frame_us")));
+    QVERIFY(controller.diagnostics().value(timingKey).toObject()
+                .value(QStringLiteral("first_frame_us")).toDouble(-1) >= ack);
+    const auto framed = controller.diagnostics().value(timingKey).toObject();
+
+    readbacks.clear();
+    QVERIFY(writeAttribute(m_fixture.panelPath, "panel_power_on = 0\n"));
+    QVERIFY(backend->queryDisplayState() != 0);
+    QTRY_COMPARE(readbacks.size(), 1);
+    QCOMPARE(controller.diagnostics().value(timingKey).toObject(), framed);
+
+    m_fixture.holdReply = false;
+    readbacks.clear();
+    QVERIFY(backend->requestDisplayState(QStringLiteral("on")) != 0);
+    QTRY_COMPARE(readbacks.size(), 1);
+    const auto softwareWake = backend->wakeTiming();
+    QCOMPARE(softwareWake.value(QStringLiteral("timing_origin")).toString(),
+             QStringLiteral("renderer_dispatch"));
+    QCOMPARE(softwareWake.value(QStringLiteral("previous_wakes"))
+                 .toArray().first().toObject(), framed);
+}
+
+void TestRendererHandoff::ownerLossReacquiresNewCompositor()
 {
     auto backend = native();
     QTRY_VERIFY(backend->available());
@@ -245,16 +476,20 @@ void TestRendererHandoff::ownerLossDiscardsPendingCompletionWithoutFallback()
     controller.requestDisplayState(true);
     QTRY_COMPARE(m_fixture.updateRequests, 1);
     QVERIFY(m_server.unregisterService(kRenderer));
+    m_fixture.holder.clear();
     QTRY_COMPARE(operations.size(), 1);
     QCOMPARE(controller.displayState(), QStringLiteral("unknown"));
-    QCOMPARE(backend->unavailableReason(), QStringLiteral("renderer-owner-lost"));
+    QTRY_COMPARE(backend->unavailableReason(),
+                 QStringLiteral("renderer-owner-missing"));
     QVERIFY(m_server.send(m_fixture.heldRequest.createReply()));
     QVERIFY(m_server.registerService(kRenderer));
-    controller.requestDisplayState(true);
+    QTRY_VERIFY(backend->available());
+    QCOMPARE(m_fixture.grantRequests, 2);
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("on"));
+    controller.requestDisplayState(false);
     QTRY_COMPARE(operations.size(), 2);
-    QCOMPARE(m_fixture.updateRequests, 1);
-    QVERIFY(!backend->mayUseLegacy());
-    QVERIFY(!backend->available());
+    QCOMPARE(m_fixture.updateRequests, 2);
+    QVERIFY(backend->available());
 }
 
 void TestRendererHandoff::ambiguousUpdateFailsClosed()
@@ -271,7 +506,58 @@ void TestRendererHandoff::ambiguousUpdateFailsClosed()
     QCOMPARE(controller.displayState(), QStringLiteral("unknown"));
     QCOMPARE(backend->unavailableReason(), QStringLiteral("renderer-update-unverified"));
     QCOMPARE(m_fixture.updateRequests, 1);
-    QVERIFY(!backend->mayUseLegacy());
+}
+
+void TestRendererHandoff::slowCompositorBlankAcknowledgementCompletes()
+{
+    auto backend = native();
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    QSignalSpy operations(
+        &controller, &DisplayController::operationFinished);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+
+    controller.requestDisplayState(true);
+    QTRY_COMPARE(operations.size(), 1);
+    operations.clear();
+    m_fixture.replyDelayMs = 1500;
+    controller.requestDisplayState(false);
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 1, 4000);
+    QCOMPARE(operations.first().at(1).toJsonObject()
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
+    QCOMPARE(controller.displayState(), QStringLiteral("off"));
+    QCOMPARE(readAttribute(m_fixture.panelPath),
+             QStringLiteral("panel_power_on = 0"));
+    QVERIFY(backend->available());
+}
+
+void TestRendererHandoff::timedOutCompositorBlankUsesFramebufferRecovery()
+{
+    auto backend = native();
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    QSignalSpy operations(
+        &controller, &DisplayController::operationFinished);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+
+    controller.requestDisplayState(true);
+    QTRY_COMPARE(operations.size(), 1);
+    operations.clear();
+    m_fixture.holdReply = true;
+    controller.requestDisplayState(false);
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 1, 5000);
+    QCOMPARE(operations.first().at(1).toJsonObject()
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
+    QCOMPARE(controller.displayState(), QStringLiteral("off"));
+    QCOMPARE(readAttribute(m_fixture.panelPath),
+             QStringLiteral("panel_power_on = 0"));
+    QTRY_COMPARE(readAttribute(m_dir.filePath(QStringLiteral("wake/wake_unlock"))),
+                 QStringLiteral("bolide_native_display"));
+    QVERIFY(backend->available());
 }
 
 void TestRendererHandoff::legacyOwnerAppearanceRevokesNativeSelection()
@@ -285,12 +571,135 @@ void TestRendererHandoff::legacyOwnerAppearanceRevokesNativeSelection()
 
     QVERIFY(m_server.registerService(kLegacy));
     QTRY_COMPARE(controller.displayState(), QStringLiteral("unknown"));
-    QVERIFY(!backend->mayUseLegacy());
     controller.requestDisplayState(true);
     QTRY_COMPARE(operations.size(), 1);
     QCOMPARE(operations.first().at(1).toJsonObject().value(QStringLiteral("error")).toString(),
              QStringLiteral("renderer-legacy-owner-present"));
     QCOMPARE(m_fixture.updateRequests, 0);
+}
+
+void TestRendererHandoff::missingPanelControlFailsStartup()
+{
+    auto backend = std::make_unique<RendererDisplayBackend>(
+        BelugaPanelState::discover(m_dir.path()),
+        RendererDisplayBackend::PanelControl(),
+        QDBusConnection::sessionBus());
+    backend->start();
+    QCOMPARE(backend->unavailableReason(),
+             QStringLiteral("renderer-panel-control-unavailable"));
+    QCOMPARE(m_fixture.grantRequests, 0);
+}
+
+void TestRendererHandoff::framebufferPowerdownCompletesRendererBlank()
+{
+    auto backend = native();
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+
+    QSignalSpy operations(&controller, &DisplayController::operationFinished);
+    controller.requestDisplayState(true);
+    QTRY_COMPARE(operations.size(), 1);
+    QCOMPARE(operations.takeFirst().at(1).toJsonObject()
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
+    QCOMPARE(controller.displayState(), QStringLiteral("on"));
+
+    controller.requestDisplayState(false);
+    QTRY_COMPARE(operations.size(), 1);
+    QCOMPARE(operations.takeFirst().at(1).toJsonObject()
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
+    QCOMPARE(controller.displayState(), QStringLiteral("off"));
+    QCOMPARE(readAttribute(m_fixture.panelPath),
+             QStringLiteral("panel_power_on = 0"));
+    QCOMPARE(m_fixture.stateBeforePowerdown,
+             QStringLiteral("panel_power_on = 2"));
+    QCOMPARE(m_fixture.events,
+             QStringList({QStringLiteral("framebuffer-unblank"),
+                          QStringLiteral("renderer-on"),
+                          QStringLiteral("renderer-off"),
+                          QStringLiteral("framebuffer-powerdown")}));
+}
+
+void TestRendererHandoff::nativePhysicalWakeProtectsRenderingAndReleasesOnBlank()
+{
+    auto backend = native();
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+
+    bool held = false;
+    bool queued = false;
+    std::thread input([&]() {
+        QString error;
+        held = KernelWakeLock::acquire(
+            m_dir.filePath(QStringLiteral("wake")),
+            QByteArrayLiteral("bolide_native_input"), 2000, &error);
+        const qint64 timestamp = monotonicNanoseconds();
+        queued = QMetaObject::invokeMethod(
+            &controller, [&controller, timestamp]() {
+                controller.handlePhysicalButtonInput(timestamp);
+            }, Qt::QueuedConnection);
+    });
+    input.join();
+    QVERIFY(held);
+    QVERIFY(queued);
+    QCOMPARE(readAttribute(m_dir.filePath(QStringLiteral("wake/wake_lock"))),
+             QStringLiteral("bolide_native_input 2000000000"));
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("on"));
+    const QString wakeLockPath = m_dir.filePath(QStringLiteral("wake/wake_lock"));
+    const QString displayHold = readAttribute(wakeLockPath);
+    QVERIFY(displayHold.startsWith(QLatin1String("bolide_native_display ")));
+    QVERIFY(displayHold.section(QLatin1Char(' '), 1).toLongLong() > 7000000000LL);
+
+    QVERIFY(writeAttribute(wakeLockPath, {}));
+    QTRY_VERIFY_WITH_TIMEOUT(!readAttribute(wakeLockPath).isEmpty(), 6000);
+    QCOMPARE(controller.displayState(), QStringLiteral("on"));
+    QVERIFY(!controller.handlePhysicalButtonInput(monotonicNanoseconds()));
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    QCOMPARE(readAttribute(m_fixture.panelPath), QStringLiteral("panel_power_on = 0"));
+    QCOMPARE(readAttribute(m_dir.filePath(QStringLiteral("wake/wake_unlock"))),
+             QStringLiteral("bolide_native_display"));
+    QVERIFY(writeAttribute(wakeLockPath, {}));
+    QTest::qWait(5200);
+    QVERIFY(readAttribute(wakeLockPath).isEmpty());
+}
+
+void TestRendererHandoff::missingSuspendHoldRejectsWake()
+{
+    auto backend = native();
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    QVERIFY(QFile::remove(m_dir.filePath(QStringLiteral("wake/wake_lock"))));
+    controller.requestDisplayState(true);
+    QTRY_VERIFY(!backend->available());
+    QVERIFY(backend->unavailableReason().startsWith(
+        QLatin1String("renderer-suspend-hold-failed: ")));
+    QCOMPARE(m_fixture.panelControlRequests, 0);
+    QCOMPARE(m_fixture.updateRequests, 0);
+    QCOMPARE(readAttribute(m_fixture.panelPath), QStringLiteral("panel_power_on = 0"));
+}
+
+void TestRendererHandoff::failedSuspendReleaseFaultsAfterPowerdown()
+{
+    auto backend = native();
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    controller.requestDisplayState(true);
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("on"));
+    QVERIFY(QFile::remove(m_dir.filePath(QStringLiteral("wake/wake_unlock"))));
+    controller.requestDisplayState(false);
+    QTRY_VERIFY(!backend->available());
+    QCOMPARE(backend->unavailableReason(),
+             QStringLiteral("renderer-suspend-release-failed"));
+    QCOMPARE(readAttribute(m_fixture.panelPath), QStringLiteral("panel_power_on = 0"));
 }
 
 QTEST_GUILESS_MAIN(TestRendererHandoff)

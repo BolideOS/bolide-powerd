@@ -68,6 +68,8 @@ private slots:
     void onLeaseExpired(const QString &leaseId, const QString &sensorName);
     void onStartVerificationTick();
     void onRequirementsApplied(const QString &owner);
+    void onSubsystemTransitionFailed(const QString &subsystem,
+                                     const QString &reason);
     void onLeaseStateChanged();
     void onBackendChanged(const QString &backendName);
 
