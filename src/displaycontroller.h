@@ -138,6 +138,9 @@ private:
         PolicyPatch policy;
         bool displayOn = false;
         bool physicalOff = false;
+        // Blank decided by the inactivity timer; touch input may cancel it
+        // until the panel request is issued.
+        bool inactivityBlank = false;
         QString owner;
         QString purpose;
         QString leaseId;
@@ -246,6 +249,7 @@ private:
     QString status() const;
     void publishState(bool force = false);
     void scheduleNativeInactivity();
+    bool cancelPendingInactivityBlank();
     void setBlankOwed(bool owed);
     void armBlankWatchdog(int delayMs = 0);
     void markStateUnknown(const QString &reason);
@@ -295,6 +299,7 @@ private:
     int m_blankRetries;
     int m_blankReissues;
     int m_blankFailures;
+    int m_blankCancels = 0;
     QString m_lastBlankFailure;
     bool m_recoveryQueued;
     bool m_touchContactDown = false;

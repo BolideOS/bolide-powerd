@@ -342,6 +342,9 @@ private slots:
     void userInteractionExtendsArmedInactivity();
     void heldTouchContactDefersNativeInactivity();
     void heldTouchContactIsBounded();
+    void touchBeforeBlankStartsCancelsIt();
+    void touchWhileTouchStopsCancelsBlankAndRestoresTouch();
+    void touchAfterPanelRequestDoesNotCancelBlank();
     void touchContactTrackerFollowsSlotsAndOverflow();
     void expiredLeaseStopsTouchBeforeBlank();
     void mceOutageExpiresLeaseLogically();
@@ -1171,6 +1174,115 @@ void TestDisplayController::heldTouchContactIsBounded()
     QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
     QVERIFY(!m_display->diagnostics()
                  .value(QStringLiteral("touch_contact_down")).toBool());
+}
+
+void TestDisplayController::touchBeforeBlankStartsCancelsIt()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    finishInitial(QStringLiteral("off"));
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+
+    m_display->m_nativeInactivityTimer.stop();
+    m_display->onNativeInactivityTimeout();
+    QVERIFY(!m_display->diagnostics()
+                 .value(QStringLiteral("native_inactivity_armed")).toBool());
+
+    // A tap that lands after the timer fired but before the blank began
+    // must behave like any other tap.
+    m_display->noteTouchContact(true);
+    const QJsonObject diagnostics = m_display->diagnostics();
+    QVERIFY(diagnostics.value(
+        QStringLiteral("native_inactivity_armed")).toBool());
+    QVERIFY(!diagnostics.value(QStringLiteral("blank_owed")).toBool());
+    QCOMPARE(diagnostics.value(QStringLiteral("blank_cancels")).toInt(), 1);
+    QVERIFY(m_display->m_nativeInactivityTimer.isActive());
+
+    QTest::qWait(500);
+    QVERIFY(m_display->displayOn());
+    QCOMPARE(m_runner->touchStops, 0);
+    QCOMPARE(m_mce->nextPending(
+                 FakeMceDisplayAdapter::Kind::DisplaySet), quint64(0));
+
+    // The re-armed timer still blanks once the user is idle.
+    m_display->noteTouchContact(false);
+    m_display->m_nativeInactivityTimer.stop();
+    m_display->onNativeInactivityTimeout();
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
+}
+
+void TestDisplayController::touchWhileTouchStopsCancelsBlankAndRestoresTouch()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    finishInitial(QStringLiteral("off"));
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+
+    // The touch controller is slow to stop, so the blank is still waiting
+    // for it when the user touches the screen.
+    m_runner->holdStop = true;
+    m_display->m_nativeInactivityTimer.stop();
+    m_display->onNativeInactivityTimeout();
+    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStops >= 1, 1000);
+    QCOMPARE(m_mce->nextPending(
+                 FakeMceDisplayAdapter::Kind::DisplaySet), quint64(0));
+
+    m_display->noteTouchContact(true);
+    QCOMPARE(m_display->diagnostics()
+                 .value(QStringLiteral("blank_cancels")).toInt(), 1);
+    QVERIFY(m_display->diagnostics()
+                .value(QStringLiteral("native_inactivity_armed")).toBool());
+
+    // Touch is wanted again: no further stop is attempted and the panel is
+    // never asked to turn off.
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->touchStateApplied(true), 3000);
+    const int stopsAfterCancel = m_runner->touchStops;
+    QTest::qWait(1500);
+    QCOMPARE(m_runner->touchStops, stopsAfterCancel);
+    QVERIFY(m_display->displayOn());
+    QCOMPARE(m_mce->nextPending(
+                 FakeMceDisplayAdapter::Kind::DisplaySet), quint64(0));
+    QVERIFY(m_display->m_nativeInactivityTimer.isActive());
+}
+
+void TestDisplayController::touchAfterPanelRequestDoesNotCancelBlank()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    finishInitial(QStringLiteral("off"));
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+
+    m_display->m_nativeInactivityTimer.stop();
+    m_display->onNativeInactivityTimeout();
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
+    quint64 setId = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (setId = m_mce->nextPending(
+             FakeMceDisplayAdapter::Kind::DisplaySet)) != 0, 3000);
+
+    // Touch is already off and the panel request is out: too late.
+    m_display->noteUserInteraction();
+    QCOMPARE(m_display->diagnostics()
+                 .value(QStringLiteral("blank_cancels")).toInt(), 0);
+    m_mce->finish(setId, true, QVariant());
+    quint64 queryId = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (queryId = m_mce->nextPending(
+             FakeMceDisplayAdapter::Kind::DisplayQuery)) != 0, 1000);
+    m_mce->finish(queryId, true, QStringLiteral("off"));
+    QTRY_VERIFY_WITH_TIMEOUT(!m_display->displayOn(), 1000);
 }
 
 void TestDisplayController::touchContactTrackerFollowsSlotsAndOverflow()

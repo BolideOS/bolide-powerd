@@ -313,11 +313,64 @@ bool DisplayController::handlePhysicalButtonInput(
 
 void DisplayController::noteUserInteraction()
 {
+    cancelPendingInactivityBlank();
     if (supportsInputPolicy() || !m_nativeInactivityArmed ||
         !m_backendAvailable || !m_displayKnown || !displayOn() ||
         !m_leases.isEmpty())
         return;
     m_nativeInactivityTimer.start(kNativeInactivityTimeoutMs);
+}
+
+bool DisplayController::cancelPendingInactivityBlank()
+{
+    if (supportsInputPolicy() || !supportsDisplayLeases() ||
+        !m_backendAvailable || !m_displayKnown || !displayOn() ||
+        m_nativeInactivityArmed || !m_blankOwed || !m_leases.isEmpty())
+        return false;
+    quint64 blankId = 0;
+    for (const Operation &operation : m_operations) {
+        if (operation.inactivityBlank) {
+            blankId = operation.id;
+            break;
+        }
+    }
+    if (blankId == 0)
+        return false;
+    // Once the panel request is out the touch controller is already stopped
+    // or stopping and the blank can no longer be taken back.
+    for (const BackendCall &call : m_backendCalls) {
+        if (call.operationId == blankId &&
+            call.kind == BackendCallKind::DisplaySet)
+            return false;
+    }
+    if (m_currentOperationId == blankId) {
+        m_operationTimer.stop();
+        m_currentOperationId = 0;
+    }
+    m_operations.remove(blankId);
+    m_operationQueue.removeAll(blankId);
+    for (auto it = m_backendCalls.begin(); it != m_backendCalls.end();) {
+        if (it->operationId == blankId)
+            it = m_backendCalls.erase(it);
+        else
+            ++it;
+    }
+    ++m_blankCancels;
+    m_nativeInactivityArmed = true;
+    setBlankOwed(false);
+    if (supportsTouchControl() && !touchStateApplied(true)) {
+        // The blank had already asked for touch to stop: bring it back.
+        Operation restore;
+        restore.type = OperationType::Display;
+        restore.displayOn = true;
+        restore.internal = true;
+        enqueueOperation(restore);
+    } else {
+        QTimer::singleShot(
+            0, this, &DisplayController::beginNextOperation);
+    }
+    publishState(true);
+    return true;
 }
 
 void DisplayController::noteTouchContact(bool down)
@@ -533,6 +586,7 @@ QJsonObject DisplayController::diagnostics() const
         m_blankWatchdogTimer.isActive();
     result[QStringLiteral("blank_reissues")] = m_blankReissues;
     result[QStringLiteral("blank_failures")] = m_blankFailures;
+    result[QStringLiteral("blank_cancels")] = m_blankCancels;
     result[QStringLiteral("last_blank_failure")] = m_lastBlankFailure;
     result[QStringLiteral("refresh_attempts")] = m_refreshAttempts;
     return result;
@@ -1495,6 +1549,7 @@ void DisplayController::onNativeInactivityTimeout()
     blank.type = OperationType::Display;
     blank.displayOn = false;
     blank.internal = true;
+    blank.inactivityBlank = true;
     enqueueOperation(blank);
 }
 
