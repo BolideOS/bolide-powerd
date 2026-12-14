@@ -64,6 +64,7 @@ private slots:
     void testCpuMaxCoresSysfsWrites();
     void testSystemConfigApplication();
     void testScreenBoostDurationPreservesWakeBudget();
+    void testBoostRaisesAndRestoresMemoryBandwidth();
 
     // Integration tests
     void testControllerErrorHandling();
@@ -1060,6 +1061,49 @@ void TestControllers::testScreenBoostDurationPreservesWakeBudget()
 {
     QCOMPARE(SystemController::SCREEN_BOOST_DURATION_MS, 1000);
     QVERIFY(SystemController::SCREEN_BOOST_DURATION_MS <= 1000);
+}
+
+void TestControllers::testBoostRaisesAndRestoresMemoryBandwidth()
+{
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    const QString cpu = root.path() + QStringLiteral("/devices/system/cpu");
+    const QString bw = root.path() + QStringLiteral("/class/devfreq/soc:qcom,cpubw");
+    const QString gpu = root.path() + QStringLiteral("/class/devfreq/soc:qcom,gpubw");
+    auto put = [](const QString &path, const QString &v) {
+        QVERIFY(QDir().mkpath(QFileInfo(path).absolutePath()));
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(v.toUtf8());
+    };
+    auto read = [](const QString &path) {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).trimmed() : QString();
+    };
+    for (int i = 1; i < 4; ++i) put(cpu + QStringLiteral("/cpu%1/online").arg(i), QStringLiteral("1"));
+    put(cpu + QStringLiteral("/cpu0/cpufreq/scaling_available_governors"),
+        QStringLiteral("schedutil performance"));
+    put(cpu + QStringLiteral("/cpu0/cpufreq/scaling_governor"), QStringLiteral("schedutil"));
+    for (const char *n : {"enable", "min_cpus", "max_cpus"})
+        put(cpu + QStringLiteral("/cpu0/core_ctl/") + QLatin1String(n), QStringLiteral("0"));
+    put(bw + QStringLiteral("/governor"), QStringLiteral("powersave"));
+    put(bw + QStringLiteral("/available_governors"), QStringLiteral("powersave performance"));
+    put(gpu + QStringLiteral("/governor"), QStringLiteral("powersave"));
+    put(gpu + QStringLiteral("/available_governors"), QStringLiteral("powersave performance"));
+
+    SystemController c;
+    c.m_sysRoot = root.path();
+    QVERIFY(c.setCpuMaxCores(0));
+
+    QVERIFY(c.requestInteractionBoost(500));
+    QCOMPARE(read(bw + QStringLiteral("/governor")), QStringLiteral("performance"));
+    // Only the CPU memory vote is raised
+    QCOMPARE(read(gpu + QStringLiteral("/governor")), QStringLiteral("powersave"));
+
+    // A re-armed boost must not capture "performance" as the idle policy
+    QVERIFY(c.requestInteractionBoost(500));
+    QVERIFY(QTest::qWaitFor([&] { return read(bw + QStringLiteral("/governor")) == QLatin1String("powersave"); }, 3000));
+    QCOMPARE(read(gpu + QStringLiteral("/governor")), QStringLiteral("powersave"));
 }
 
 // ============================================================================

@@ -3,6 +3,7 @@
 
 #include <QObject>
 #include <QDBusInterface>
+#include <QMap>
 #include <QTimer>
 #include "profilemodel.h"
 
@@ -52,6 +53,9 @@ private:
     bool writeVerifiedSysfs(const QString &path, const QString &value);
     QString readSysfs(const QString &path);
     QString detectBestGovernor();
+    // CPU-to-DDR bandwidth votes (devfreq "*cpubw*"); idle policy pins them to powersave
+    void raiseBoostBandwidth(bool remember);
+    void restoreBoostBandwidth();
 
     // systemd D-Bus for system service control
     QDBusInterface *m_systemd;
@@ -72,6 +76,7 @@ private:
     QTimer m_boostTimer;
     CpuGovernor m_preBoostGovernor;
     int m_preBoostCores;
+    QMap<QString, QString> m_preBoostBandwidth;
     bool m_boosting;
     static constexpr int SCREEN_BOOST_DURATION_MS = 1000;
 

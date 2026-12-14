@@ -31,6 +31,7 @@ SystemController::SystemController(QObject *parent)
                      << cpuGovernorToString(m_preBoostGovernor);
             setCpuGovernor(m_preBoostGovernor);
             setCpuMaxCores(m_preBoostCores);
+            restoreBoostBandwidth();
         }
     });
     // Initialize system systemd D-Bus interface
@@ -354,7 +355,8 @@ bool SystemController::requestInteractionBoost(int durationMs)
                          QStringLiteral("Cannot boost an unverified CPU policy"));
         return false;
     }
-    if (!m_boosting) {
+    const bool firstBoost = !m_boosting;
+    if (firstBoost) {
         m_boosting = true;
         m_preBoostGovernor = m_currentCpuConfig.governor;
         m_preBoostCores = m_currentCpuConfig.max_cores;
@@ -363,8 +365,40 @@ bool SystemController::requestInteractionBoost(int durationMs)
     const bool governorApplied =
         setCpuGovernor(CpuGovernor::Performance);
     const bool coresApplied = setCpuMaxCores(4);
+    raiseBoostBandwidth(firstBoost);
     m_boostTimer.start(boundedDuration);
     return governorApplied && coresApplied;
+}
+
+void SystemController::raiseBoostBandwidth(bool remember)
+{
+    // Cold app start is memory-bound; the idle bandwidth floor costs ~300 ms
+    const QString base = m_sysRoot + QStringLiteral("/class/devfreq/");
+    const auto devices = QDir(base).entryList({QStringLiteral("*cpubw*")},
+                                              QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString &device : devices) {
+        const QString gov = base + device + QStringLiteral("/governor");
+        const QString current = readSysfs(gov);
+        if (current.isEmpty() ||
+            !readSysfs(base + device + QStringLiteral("/available_governors"))
+                 .split(QLatin1Char(' ')).contains(QStringLiteral("performance"))) {
+            continue;
+        }
+        if (remember && current != QLatin1String("performance")) {
+            m_preBoostBandwidth.insert(gov, current);
+        }
+        if (current != QLatin1String("performance")) {
+            writeSysfs(gov, QStringLiteral("performance"));
+        }
+    }
+}
+
+void SystemController::restoreBoostBandwidth()
+{
+    for (auto it = m_preBoostBandwidth.cbegin(); it != m_preBoostBandwidth.cend(); ++it) {
+        writeSysfs(it.key(), it.value());
+    }
+    m_preBoostBandwidth.clear();
 }
 
 // ─── Audio module control ───────────────────────────────────────────────────
