@@ -55,8 +55,14 @@ target_link_libraries(tst_userlifecycle Qt5::Test powerd-core)
 add_test(NAME tst_userlifecycle COMMAND tst_userlifecycle)
 
 add_executable(tst_subsystems tst_subsystems.cpp)
-target_link_libraries(tst_subsystems Qt5::Test powerd-core)
-add_test(NAME tst_subsystems COMMAND tst_subsystems)
+target_link_libraries(tst_subsystems Qt5::Test Qt5::DBus powerd-core)
+if(DBUS_RUN_SESSION)
+    add_test(NAME tst_subsystems
+        COMMAND ${DBUS_RUN_SESSION} -- ${CMAKE_CROSSCOMPILING_EMULATOR}
+            $<TARGET_FILE:tst_subsystems>)
+else()
+    add_test(NAME tst_subsystems COMMAND tst_subsystems)
+endif()
 
 add_executable(tst_dbusinterface tst_dbusinterface.cpp
     ${CMAKE_SOURCE_DIR}/src/dbusinterface.cpp)

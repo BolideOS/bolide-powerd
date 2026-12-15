@@ -231,6 +231,28 @@
       <arg name="leaseId" type="s" direction="in"/>
       <arg name="result" type="s" direction="out"/>
     </method>
+    <method name="AcquireAudioLease">
+      <arg name="purpose" type="s" direction="in"/>
+      <arg name="ttlMs" type="i" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="AcquireDetachedAudioLease">
+      <arg name="purpose" type="s" direction="in"/>
+      <arg name="ttlMs" type="i" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="RenewAudioLease">
+      <arg name="leaseId" type="s" direction="in"/>
+      <arg name="ttlMs" type="i" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="ReleaseAudioLease">
+      <arg name="leaseId" type="s" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="GetAudioLeaseState">
+      <arg name="result" type="s" direction="out"/>
+    </method>
     <method name="RequestInteractionBoost">
       <arg name="durationMs" type="i" direction="in"/>
       <arg name="accepted" type="b" direction="out"/>

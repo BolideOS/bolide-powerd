@@ -1,6 +1,8 @@
 #include <QtTest/QtTest>
+#include <QDBusConnection>
 #include <functional>
 
+#include "audioleasemanager.h"
 #include "fakesensorcontroller.h"
 #include "radiocontroller.h"
 #include "sensorcontrollerrouter.h"
@@ -478,6 +480,15 @@ private slots:
     void testCancelledInflightStartRemainsPending();
     void testReplacementDuringInflightKeepsNewDemand();
     void testRejectedLeaseCancelsSubsystemIntent();
+    void testAudioLeaseAcquireAndReleaseDriveAudio();
+    void testAudioLeaseRenewAndExpiry();
+    void testAudioLeaseRejectsInvalidArguments();
+    void testAudioLeaseDetachedClampExpiryAndCrossSender();
+    void testAudioLeaseDetachedSurvivesCallerLoss();
+    void testAudioLeaseLimitsConcurrentLeases();
+    void testAudioLeaseLeavesProfileAudioRunning();
+    void testAudioLeaseDroppedWhenCallerVanishes();
+    void testAudioLeaseAuditRingIsBounded();
     void testSensorRouterClearsPreexistingStateBeforeLeases();
     void testProfileReapplyKeepsActiveSensorLeases();
     void testSensorRouterRejectsFailedReplay();
@@ -1565,6 +1576,533 @@ void TestSubsystems::testLeaseOwnsSubsystemUntilRelease()
     QTRY_VERIFY(!controller.isActive(QStringLiteral("sensors")));
     QCOMPARE(runner.states.value(QStringLiteral("sensors")),
              QStringLiteral("inactive"));
+}
+
+void TestSubsystems::testAudioLeaseAcquireAndReleaseDriveAudio()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+    const QString subsystem = QStringLiteral("audio");
+    const QString owner = QStringLiteral("audio-lease");
+    const auto stoppedAudio = [&runner]() {
+        for (const auto &command : runner.commands) {
+            const QString text = command.second.join(QLatin1Char(' '));
+            if (text.contains(QLatin1String("stop")) &&
+                text.contains(QLatin1String("audio")))
+                return true;
+        }
+        return false;
+    };
+
+    // Nothing is armed or requested while no lease exists.
+    QVERIFY(!audio.m_expiryTimer.isActive());
+    QVERIFY(!audio.leaseState().value(QStringLiteral("active")).toBool());
+    QVERIFY(controller.m_intendedRequirements.isEmpty());
+
+    const QJsonObject first = audio.acquire(
+        QStringLiteral("client-a"), QStringLiteral("alarm"), 60000);
+    QVERIFY(first.value(QStringLiteral("ok")).toBool());
+    const QString firstId = first.value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!firstId.isEmpty());
+    QCOMPARE(first.value(QStringLiteral("ttlMs")).toInt(), 60000);
+    QVERIFY(audio.m_expiryTimer.isActive());
+    QCOMPARE(controller.m_ownerReasons.value(owner),
+             QStringLiteral("audio-lease:alarm"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        controller.isApplied(owner, subsystem) &&
+            !controller.isTransitioning(), 5000);
+    QVERIFY(controller.isActive(subsystem));
+    QCOMPARE(runner.states.value(subsystem), QStringLiteral("active"));
+
+    const QJsonObject state = audio.leaseState();
+    QVERIFY(state.value(QStringLiteral("active")).toBool());
+    QCOMPARE(state.value(QStringLiteral("audioState")).toString(),
+             QStringLiteral("active"));
+    QVERIFY(state.value(QStringLiteral("audioReady")).toBool());
+    const QJsonArray leases = state.value(QStringLiteral("leases")).toArray();
+    QCOMPARE(leases.size(), 1);
+    const QJsonObject item = leases.first().toObject();
+    QCOMPARE(item.value(QStringLiteral("id")).toString(), firstId);
+    QCOMPARE(item.value(QStringLiteral("caller")).toString(),
+             QStringLiteral("client-a"));
+    QCOMPARE(item.value(QStringLiteral("purpose")).toString(),
+             QStringLiteral("alarm"));
+    const double remaining =
+        item.value(QStringLiteral("expiresInMs")).toDouble();
+    QVERIFY(remaining > 0 && remaining <= 60000);
+
+    // A second lease keeps audio up; releasing one of two changes nothing.
+    const QJsonObject second = audio.acquire(
+        QStringLiteral("client-b"), QStringLiteral("music"), 60000);
+    QVERIFY(second.value(QStringLiteral("ok")).toBool());
+    const QString secondId =
+        second.value(QStringLiteral("leaseId")).toString();
+    QVERIFY(secondId != firstId);
+    QCOMPARE(audio.leaseCount(), 2);
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.isTransitioning(), 5000);
+
+    const QJsonObject released = audio.release(
+        QStringLiteral("client-a"), firstId);
+    QVERIFY(released.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(audio.leaseCount(), 1);
+    QTest::qWait(50);
+    QVERIFY(!controller.isTransitioning());
+    QVERIFY(controller.isActive(subsystem));
+    QVERIFY(controller.isApplied(owner, subsystem));
+    QVERIFY(!stoppedAudio());
+    QVERIFY(audio.m_expiryTimer.isActive());
+
+    // The last release lets audio stop again and disarms the timer.
+    QVERIFY(audio.release(QStringLiteral("client-b"), secondId)
+                .value(QStringLiteral("ok")).toBool());
+    QCOMPARE(audio.leaseCount(), 0);
+    QVERIFY(!audio.m_expiryTimer.isActive());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !controller.isActive(subsystem) && !controller.isTransitioning(),
+        5000);
+    QCOMPARE(runner.states.value(subsystem), QStringLiteral("inactive"));
+    QVERIFY(stoppedAudio());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        controller.m_intendedRequirements.isEmpty(), 2000);
+    QVERIFY(!audio.leaseState().value(QStringLiteral("active")).toBool());
+
+    // Releasing again is rejected without touching the subsystem.
+    QVERIFY(!audio.release(QStringLiteral("client-b"), secondId)
+                 .value(QStringLiteral("ok")).toBool());
+}
+
+void TestSubsystems::testAudioLeaseRenewAndExpiry()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+    const QString subsystem = QStringLiteral("audio");
+    const QString owner = QStringLiteral("audio-lease");
+
+    // The TTL is clamped to 1 s..10 min and reported back.
+    const QJsonObject shortLease = audio.acquire(
+        QStringLiteral("client"), QStringLiteral("alarm"), 10);
+    QCOMPARE(shortLease.value(QStringLiteral("ttlMs")).toInt(), 1000);
+    const QString id = shortLease.value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!id.isEmpty());
+    const qint64 shortExpiry = audio.m_leases.value(id).expiresAtMs;
+
+    const QJsonObject renewed = audio.renew(
+        QStringLiteral("client"), id, 120000);
+    QVERIFY(renewed.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(renewed.value(QStringLiteral("ttlMs")).toInt(), 120000);
+    QVERIFY(audio.m_leases.value(id).expiresAtMs > shortExpiry + 100000);
+    QVERIFY(audio.m_expiryTimer.isActive());
+    QVERIFY(audio.m_expiryTimer.remainingTime() > 100000);
+
+    const QJsonObject clamped = audio.renew(
+        QStringLiteral("client"), id, 24 * 60 * 60 * 1000);
+    QCOMPARE(clamped.value(QStringLiteral("ttlMs")).toInt(), 10 * 60 * 1000);
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        controller.isApplied(owner, subsystem) &&
+            !controller.isTransitioning(), 5000);
+    QVERIFY(controller.isActive(subsystem));
+
+    // The timer re-arms to the earliest expiry; expiry releases audio.
+    QSignalSpy expired(&audio, &AudioLeaseManager::leaseExpired);
+    audio.m_leases[id].expiresAtMs = AudioLeaseManager::nowMs() + 50;
+    audio.scheduleExpiry();
+    QVERIFY(audio.m_expiryTimer.remainingTime() <= 60);
+    QTRY_COMPARE_WITH_TIMEOUT(audio.leaseCount(), 0, 3000);
+    QCOMPARE(expired.count(), 1);
+    QCOMPARE(expired.constFirst().constFirst().toString(), id);
+    QVERIFY(!audio.m_expiryTimer.isActive());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !controller.isActive(subsystem) && !controller.isTransitioning(),
+        5000);
+    QCOMPARE(runner.states.value(subsystem), QStringLiteral("inactive"));
+
+    // An expired lease can be neither renewed nor released.
+    QVERIFY(!audio.renew(QStringLiteral("client"), id, 5000)
+                 .value(QStringLiteral("ok")).toBool());
+    QVERIFY(!audio.release(QStringLiteral("client"), id)
+                 .value(QStringLiteral("ok")).toBool());
+}
+
+void TestSubsystems::testAudioLeaseRejectsInvalidArguments()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+    const auto ok = [](const QJsonObject &reply) {
+        return reply.value(QStringLiteral("ok")).toBool();
+    };
+    const auto reason = [](const QJsonObject &reply) {
+        return reply.value(QStringLiteral("reason")).toString();
+    };
+
+    const QStringList badPurposes = {
+        QString(), QStringLiteral("   "), QStringLiteral("two words"),
+        QStringLiteral("line\nbreak"), QStringLiteral("quote\""),
+        QString(AudioLeaseManager::MAX_PURPOSE_LENGTH + 1, QLatin1Char('a')),
+        QStringLiteral("-leading")};
+    for (const QString &purpose : badPurposes) {
+        const QJsonObject reply = audio.acquire(
+            QStringLiteral("client"), purpose, 5000);
+        QVERIFY2(!ok(reply), qPrintable(purpose));
+        QCOMPARE(reason(reply), QStringLiteral("invalid-purpose"));
+        QVERIFY(reply.value(QStringLiteral("leaseId")).toString().isEmpty());
+    }
+    QVERIFY(!ok(audio.acquire(QString(), QStringLiteral("alarm"), 5000)));
+
+    const QString longId = audio.acquire(
+        QStringLiteral("client"),
+        QString(AudioLeaseManager::MAX_PURPOSE_LENGTH, QLatin1Char('a')),
+        5000).value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!longId.isEmpty());
+    const QJsonObject negative = audio.acquire(
+        QStringLiteral("client"), QStringLiteral("alarm"), -5);
+    QCOMPARE(negative.value(QStringLiteral("ttlMs")).toInt(), 1000);
+    QVERIFY(audio.release(QStringLiteral("client"), longId)
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(audio.release(
+        QStringLiteral("client"),
+        negative.value(QStringLiteral("leaseId")).toString())
+                .value(QStringLiteral("ok")).toBool());
+    QCOMPARE(audio.leaseCount(), 0);
+
+    // Lease ids work from any connection; only unknown ids are refused.
+    const QString id = audio.acquire(
+        QStringLiteral("owner"), QStringLiteral("alarm"), 5000)
+        .value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!id.isEmpty());
+    QCOMPARE(reason(audio.renew(QStringLiteral("owner"),
+                                QStringLiteral("missing"), 5000)),
+             QStringLiteral("unknown-lease"));
+    QCOMPARE(reason(audio.release(QStringLiteral("owner"), QString())),
+             QStringLiteral("unknown-lease"));
+    QVERIFY(audio.hasLease(id));
+
+    // The detached variant validates identically.
+    for (const QString &purpose : badPurposes) {
+        const QJsonObject reply = audio.acquireDetached(
+            QStringLiteral("client"), purpose, 5000);
+        QVERIFY2(!ok(reply), qPrintable(purpose));
+        QCOMPARE(reason(reply), QStringLiteral("invalid-purpose"));
+    }
+    QVERIFY(!ok(audio.acquireDetached(QString(), QStringLiteral("alarm"),
+                                      5000)));
+    QCOMPARE(audio.leaseCount(), 1);
+
+    // With no subsystem controller there is nothing to lease.
+    AudioLeaseManager unavailable(nullptr);
+    QCOMPARE(reason(unavailable.acquire(
+                 QStringLiteral("client"), QStringLiteral("alarm"), 5000)),
+             QStringLiteral("audio-subsystem-unavailable"));
+    QCOMPARE(reason(unavailable.acquireDetached(
+                 QStringLiteral("client"), QStringLiteral("alarm"), 5000)),
+             QStringLiteral("audio-subsystem-unavailable"));
+    QVERIFY(!unavailable.m_expiryTimer.isActive());
+}
+
+void TestSubsystems::testAudioLeaseDetachedClampExpiryAndCrossSender()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+    const QString subsystem = QStringLiteral("audio");
+    const QString owner = QStringLiteral("audio-lease");
+
+    // Detached leases clamp to 1 s..5 min instead of 10 min.
+    const QJsonObject longLease = audio.acquireDetached(
+        QStringLiteral(":1.10"), QStringLiteral("alarm"), 60 * 60 * 1000);
+    QVERIFY(longLease.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(longLease.value(QStringLiteral("ttlMs")).toInt(), 5 * 60 * 1000);
+    const QString id = longLease.value(QStringLiteral("leaseId")).toString();
+    const QJsonObject shortLease = audio.acquireDetached(
+        QStringLiteral(":1.10"), QStringLiteral("alarm"), 1);
+    QCOMPARE(shortLease.value(QStringLiteral("ttlMs")).toInt(), 1000);
+    QVERIFY(audio.release(QStringLiteral(":1.99"),
+                          shortLease.value(QStringLiteral("leaseId")).toString())
+                .value(QStringLiteral("ok")).toBool());
+
+    // Never watched: no D-Bus name is tracked for a detached lease.
+    QVERIFY(audio.m_callerWatcher.watchedServices().isEmpty());
+    QVERIFY(audio.m_leases.value(id).detached);
+
+    const QJsonObject state = audio.leaseState();
+    QVERIFY(state.value(QStringLiteral("active")).toBool());
+    const QJsonObject item = state.value(QStringLiteral("leases")).toArray()
+        .first().toObject();
+    QVERIFY(item.value(QStringLiteral("detached")).toBool());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        controller.isApplied(owner, subsystem) &&
+            !controller.isTransitioning(), 5000);
+    QVERIFY(controller.isActive(subsystem));
+
+    // A different sender can renew; the clamp stays 5 minutes.
+    const QJsonObject renewed = audio.renew(
+        QStringLiteral(":1.77"), id, 24 * 60 * 60 * 1000);
+    QVERIFY(renewed.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(renewed.value(QStringLiteral("ttlMs")).toInt(), 5 * 60 * 1000);
+
+    // It expires on its TTL with no further call and releases audio.
+    QSignalSpy expired(&audio, &AudioLeaseManager::leaseExpired);
+    audio.m_leases[id].expiresAtMs = AudioLeaseManager::nowMs() + 50;
+    audio.scheduleExpiry();
+    QTRY_COMPARE_WITH_TIMEOUT(audio.leaseCount(), 0, 3000);
+    QCOMPARE(expired.count(), 1);
+    QVERIFY(!audio.m_expiryTimer.isActive());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !controller.isActive(subsystem) && !controller.isTransitioning(),
+        5000);
+    QCOMPARE(runner.states.value(subsystem), QStringLiteral("inactive"));
+
+    // A different sender can release both kinds; the last release stops audio.
+    const QString detachedId = audio.acquireDetached(
+        QStringLiteral(":1.10"), QStringLiteral("alarm"), 60000)
+        .value(QStringLiteral("leaseId")).toString();
+    const QString normalId = audio.acquire(
+        QStringLiteral(":1.11"), QStringLiteral("music"), 60000)
+        .value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!detachedId.isEmpty() && !normalId.isEmpty());
+    QCOMPARE(audio.leaseCount(), 2);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        controller.isActive(subsystem) && !controller.isTransitioning(), 5000);
+    QVERIFY(audio.release(QStringLiteral(":1.55"), normalId)
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(audio.hasLease(detachedId));
+    QVERIFY(audio.release(QStringLiteral(":1.56"), detachedId)
+                .value(QStringLiteral("ok")).toBool());
+    QCOMPARE(audio.leaseCount(), 0);
+    QVERIFY(!audio.m_expiryTimer.isActive());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !controller.isActive(subsystem) && !controller.isTransitioning(),
+        5000);
+
+    // Both kinds count against the shared cap of eight.
+    for (int i = 0; i < AudioLeaseManager::MAX_LEASES; ++i) {
+        const QString caller = QStringLiteral(":1.%1").arg(i);
+        const QJsonObject reply = i % 2
+            ? audio.acquire(caller, QStringLiteral("alarm"), 60000)
+            : audio.acquireDetached(caller, QStringLiteral("alarm"), 60000);
+        QVERIFY(reply.value(QStringLiteral("ok")).toBool());
+    }
+    const QJsonObject full = audio.acquireDetached(
+        QStringLiteral(":1.9"), QStringLiteral("alarm"), 60000);
+    QVERIFY(!full.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(full.value(QStringLiteral("reason")).toString(),
+             QStringLiteral("too-many-leases"));
+    QCOMPARE(audio.diagnostics().value(QStringLiteral("detached_count"))
+                 .toInt(), 4);
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.isTransitioning(), 5000);
+}
+
+void TestSubsystems::testAudioLeaseDetachedSurvivesCallerLoss()
+{
+    QDBusConnection session = QDBusConnection::sessionBus();
+    if (!session.isConnected())
+        QSKIP("no D-Bus session bus (run under dbus-run-session)");
+
+    const QString connectionName = QStringLiteral("audio-lease-oneshot");
+    QString caller;
+    {
+        QDBusConnection transient = QDBusConnection::connectToBus(
+            QDBusConnection::SessionBus, connectionName);
+        QVERIFY(transient.isConnected());
+        caller = transient.baseService();
+    }
+    QVERIFY(caller.startsWith(QLatin1Char(':')));
+
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+    audio.setBusConnection(session);
+    const QString subsystem = QStringLiteral("audio");
+
+    // One caller holds a detached and a normal lease; losing the caller
+    // drops only the normal one and keeps audio on for the detached one.
+    const QString detachedId = audio.acquireDetached(
+        caller, QStringLiteral("alarm"), 60000)
+        .value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!detachedId.isEmpty());
+    QVERIFY(audio.m_callerWatcher.watchedServices().isEmpty());
+    const QString normalId = audio.acquire(
+        caller, QStringLiteral("music"), 60000)
+        .value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!normalId.isEmpty());
+    QCOMPARE(audio.m_callerWatcher.watchedServices().size(), 1);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        controller.isActive(subsystem) && !controller.isTransitioning(), 5000);
+
+    QDBusConnection::disconnectFromBus(connectionName);
+    QTRY_VERIFY_WITH_TIMEOUT(!audio.hasLease(normalId), 5000);
+    QVERIFY(audio.hasLease(detachedId));
+    QVERIFY(audio.m_callerWatcher.watchedServices().isEmpty());
+    QVERIFY(audio.m_expiryTimer.isActive());
+    QTest::qWait(100);
+    QVERIFY(controller.isActive(subsystem));
+    QVERIFY(controller.isApplied(QStringLiteral("audio-lease"), subsystem));
+
+    // A later release, from any sender, lets audio stop.
+    QVERIFY(audio.release(QStringLiteral(":1.999"), detachedId)
+                .value(QStringLiteral("ok")).toBool());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !controller.isActive(subsystem) && !controller.isTransitioning(),
+        5000);
+}
+
+void TestSubsystems::testAudioLeaseLimitsConcurrentLeases()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+
+    QStringList ids;
+    for (int i = 0; i < AudioLeaseManager::MAX_LEASES; ++i) {
+        const QJsonObject reply = audio.acquire(
+            QStringLiteral("client-%1").arg(i), QStringLiteral("alarm"),
+            60000);
+        QVERIFY(reply.value(QStringLiteral("ok")).toBool());
+        ids.append(reply.value(QStringLiteral("leaseId")).toString());
+    }
+    QCOMPARE(audio.leaseCount(), 8);
+
+    const QJsonObject rejected = audio.acquire(
+        QStringLiteral("client-9"), QStringLiteral("alarm"), 60000);
+    QVERIFY(!rejected.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(rejected.value(QStringLiteral("reason")).toString(),
+             QStringLiteral("too-many-leases"));
+    QVERIFY(rejected.value(QStringLiteral("leaseId")).toString().isEmpty());
+    QCOMPARE(audio.leaseCount(), 8);
+
+    QVERIFY(audio.release(QStringLiteral("client-0"), ids.first())
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(audio.acquire(QStringLiteral("client-9"),
+                          QStringLiteral("alarm"), 60000)
+                .value(QStringLiteral("ok")).toBool());
+    QCOMPARE(audio.leaseCount(), 8);
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.isTransitioning(), 5000);
+}
+
+void TestSubsystems::testAudioLeaseLeavesProfileAudioRunning()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+    const QString subsystem = QStringLiteral("audio");
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("profile"), {subsystem}, QStringLiteral("profile")));
+    QVERIFY(controller.isActive(subsystem));
+    runner.commands.clear();
+
+    const QString id = audio.acquire(
+        QStringLiteral("client"), QStringLiteral("alarm"), 60000)
+        .value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!id.isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        controller.isApplied(QStringLiteral("audio-lease"), subsystem) &&
+            !controller.isTransitioning(), 5000);
+    QVERIFY(audio.release(QStringLiteral("client"), id)
+                .value(QStringLiteral("ok")).toBool());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !controller.isApplied(QStringLiteral("audio-lease"), subsystem) &&
+            !controller.isTransitioning(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        controller.m_intendedRequirements.size() == 1, 2000);
+
+    // The profile still owns audio, so it was never stopped.
+    QVERIFY(controller.isActive(subsystem));
+    QCOMPARE(runner.states.value(subsystem), QStringLiteral("active"));
+    QVERIFY(controller.isApplied(QStringLiteral("profile"), subsystem));
+    for (const auto &command : runner.commands) {
+        const QString text = command.second.join(QLatin1Char(' '));
+        QVERIFY2(!(text.contains(QLatin1String("stop")) &&
+                   text.contains(QLatin1String("audio"))),
+                 qPrintable(text));
+    }
+}
+
+void TestSubsystems::testAudioLeaseDroppedWhenCallerVanishes()
+{
+    QDBusConnection session = QDBusConnection::sessionBus();
+    if (!session.isConnected())
+        QSKIP("no D-Bus session bus (run under dbus-run-session)");
+
+    const QString connectionA = QStringLiteral("audio-lease-caller-a");
+    const QString connectionB = QStringLiteral("audio-lease-caller-b");
+    QString callerA;
+    QString callerB;
+    {
+        QDBusConnection a = QDBusConnection::connectToBus(
+            QDBusConnection::SessionBus, connectionA);
+        QDBusConnection b = QDBusConnection::connectToBus(
+            QDBusConnection::SessionBus, connectionB);
+        QVERIFY(a.isConnected() && b.isConnected());
+        callerA = a.baseService();
+        callerB = b.baseService();
+    }
+    QVERIFY(callerA.startsWith(QLatin1Char(':')));
+    QVERIFY(callerA != callerB);
+
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+    audio.setBusConnection(session);
+    const QString subsystem = QStringLiteral("audio");
+
+    QVERIFY(audio.acquire(callerA, QStringLiteral("alarm"), 60000)
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(audio.acquire(callerA, QStringLiteral("music"), 60000)
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(audio.acquire(callerB, QStringLiteral("call"), 60000)
+                .value(QStringLiteral("ok")).toBool());
+    QCOMPARE(audio.m_callerWatcher.watchedServices().size(), 2);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        controller.isActive(subsystem) && !controller.isTransitioning(),
+        5000);
+
+    // A crashed caller loses its leases; another caller keeps audio up.
+    QDBusConnection::disconnectFromBus(connectionA);
+    QTRY_COMPARE_WITH_TIMEOUT(audio.leaseCount(), 1, 5000);
+    QCOMPARE(audio.leaseState().value(QStringLiteral("leases")).toArray()
+                 .first().toObject().value(QStringLiteral("caller"))
+                 .toString(), callerB);
+    QVERIFY(!audio.m_callerWatcher.watchedServices().contains(callerA));
+    QVERIFY(controller.isActive(subsystem));
+
+    QDBusConnection::disconnectFromBus(connectionB);
+    QTRY_COMPARE_WITH_TIMEOUT(audio.leaseCount(), 0, 5000);
+    QVERIFY(!audio.m_expiryTimer.isActive());
+    QVERIFY(audio.m_callerWatcher.watchedServices().isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !controller.isActive(subsystem) && !controller.isTransitioning(),
+        5000);
+    QCOMPARE(runner.states.value(subsystem), QStringLiteral("inactive"));
+}
+
+void TestSubsystems::testAudioLeaseAuditRingIsBounded()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+
+    for (int i = 0; i < 100; ++i) {
+        const QString id = audio.acquire(
+            QStringLiteral("client"), QStringLiteral("alarm"), 5000)
+            .value(QStringLiteral("leaseId")).toString();
+        QVERIFY(audio.release(QStringLiteral("client"), id)
+                    .value(QStringLiteral("ok")).toBool());
+    }
+    QCOMPARE(audio.m_auditEvents.size(), 128);
+
+    const QJsonObject diagnostics = audio.diagnostics();
+    QCOMPARE(diagnostics.value(QStringLiteral("audit")).toArray().size(),
+             128);
+    QCOMPARE(diagnostics.value(QStringLiteral("lease_count")).toInt(), 0);
+    QCOMPARE(diagnostics.value(QStringLiteral("max_leases")).toInt(), 8);
+    QVERIFY(!diagnostics.value(QStringLiteral("requirement_held")).toBool());
+    QVERIFY(!diagnostics.value(QStringLiteral("expiry_timer_active")).toBool());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !controller.isTransitioning() &&
+            controller.m_intendedRequirements.isEmpty(), 5000);
 }
 
 void TestSubsystems::testRejectedLeaseCancelsSubsystemIntent()

@@ -1221,6 +1221,11 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `AcquireDisplayInputLease` | `purpose, ttlMs` | JSON result string | Acquire a caller-owned 1..300 second display-input/touch lease |
 | `RenewDisplayInputLease` | `leaseId, ttlMs` | JSON result string | Renew an owned display-input lease |
 | `ReleaseDisplayInputLease` | `leaseId` | JSON result string | Release an owned lease; the final release stops touch while ON |
+| `AcquireAudioLease` | `purpose: string, ttlMs: int` | JSON result string | Acquire a connection-bound audio lease (dropped if the caller leaves the bus); powerd starts the audio subsystem while any lease exists |
+| `AcquireDetachedAudioLease` | `purpose: string, ttlMs: int` | JSON result string | Acquire an audio lease not tied to the caller's bus name (for `busctl` scripts); TTL clamp 1 s..5 min |
+| `RenewAudioLease` | `leaseId, ttlMs` | JSON result string | Extend an audio lease (either kind, from any connection) to `now + ttlMs` |
+| `ReleaseAudioLease` | `leaseId` | JSON result string | Release an audio lease (either kind, from any connection); the last release lets audio stop |
+| `GetAudioLeaseState` | none | JSON string | Whether leases exist, the audio subsystem state, and each lease's expiry |
 | `ImportLegacyHealthBatch` | `batchJson: string` | JSON result string | Atomically import a read-only fitness migration batch |
 | `GetImportedHealthRecord` | `destinationId: string` | JSON string | Exact authoritative payload readback |
 | `GetImportedHealthRecords` | `kind, offset, limit` | JSON string | Bounded ordered imported-record cursor, at most 500 |
@@ -1324,6 +1329,89 @@ shape and exposes a first bounded raw page, but a truncated result is never a
 complete readback. Recent authoritative history is deduplicated by
 `legacy_source_id`, and a different migration key cannot duplicate the same
 legacy workout identity.
+
+#### On-demand audio lease
+
+No power profile keeps audio on by default, so a user-session app that needs
+sound (alarm presenter, music, a call app) leases it from powerd. While at
+least one lease exists powerd adds the owner `audio-lease` with requirement
+`audio` to the `SubsystemController`, which starts `bolide-subsystem@audio.service`
+(ADSP, PulseAudio, ngfd). When the last lease is released, expires, or its
+owner leaves the bus, the owner is cleared and audio stops, unless an active
+profile or another owner still requires it. Subsystem requirements are a union,
+so a lease never turns off audio that a profile wants.
+
+- `purpose` is a short token: 1..64 characters of `A-Z a-z 0-9 . _ : -`,
+  starting with a letter or digit (for example `alarm`, `music`, `call`).
+- `ttlMs` is clamped to 1000..600000 (1 s..10 min); the effective value is
+  returned. Renew before expiry for longer playback; a crashed client can
+  never hold audio on for more than the TTL.
+- At most 8 leases exist at once; further acquires fail with `too-many-leases`.
+- A normal lease belongs to the D-Bus unique name that acquired it: powerd
+  drops it as soon as that name leaves the bus (client crash or exit), so
+  **keep the connection open for as long as you need sound**. Use
+  `AcquireDetachedAudioLease` instead when the caller cannot hold a
+  connection, such as a shell script running `busctl`.
+- A detached lease (`AcquireDetachedAudioLease`) is not tied to any bus name
+  and no name watch is created for it. It lasts until its TTL runs out (clamped
+  to 1000..300000, 1 s..5 min) or someone calls `ReleaseAudioLease`.
+- Renew and release work by `leaseId` from any connection, for both kinds. A
+  lease id is therefore a capability: any local bus client that has it, or reads
+  it from `GetAudioLeaseState`, can renew or release that lease.
+- Detached and normal leases share the cap of 8.
+- Nothing polls and no timer runs while there are no leases. With leases,
+  one single-shot timer is armed for the earliest expiry (monotonic clock, so
+  wall-clock changes cannot cut a lease short or extend it).
+- Starting audio is asynchronous: the acquire reply only confirms the lease and
+  reports the current audio state. Poll `GetAudioLeaseState` until `audioReady`
+  is `true` before playing.
+
+Acquire/renew/release replies share one shape:
+
+```json
+{"ok":true,"leaseId":"3f2b8c1e-5a0d-4b6e-9c77-1d2e3f4a5b6c","ttlMs":120000,"state":"inactive","reason":"not-active"}
+```
+
+`state`/`reason` are the audio subsystem's current state. On failure `ok` is
+`false` and `reason` is one of `invalid-purpose`, `too-many-leases`,
+`caller-required`, `unknown-lease` (never existed, released or expired),
+`audio-requirement-rejected`, `audio-subsystem-unavailable` or
+`audio-lease-unavailable`.
+
+`GetAudioLeaseState` returns:
+
+```json
+{"active":true,"audioState":"active","audioReason":"ready","audioReady":true,
+ "leases":[{"id":"3f2b8c1e-5a0d-4b6e-9c77-1d2e3f4a5b6c","caller":":1.42","purpose":"alarm","detached":false,"expiresInMs":119870}]}
+```
+
+`active` means at least one lease exists; `audioReady` means the audio
+subsystem is verified active. The same data plus `lease_count`,
+`detached_count`, `max_leases`, `requirement_held`, `expiry_timer_active` and a
+bounded (128 entry) audit ring appears under `audio_lease` in `GetCurrentState`
+and `GetSensorDiagnostics`.
+
+From a shell script, take a detached lease, wait for audio, then release it
+(the TTL is the safety net if the script dies):
+
+```sh
+busctl --system call org.bolideos.powerd /org/bolideos/powerd \
+    org.bolideos.powerd.ProfileManager AcquireDetachedAudioLease si alarm 120000
+busctl --system call org.bolideos.powerd /org/bolideos/powerd \
+    org.bolideos.powerd.ProfileManager GetAudioLeaseState
+busctl --system call org.bolideos.powerd /org/bolideos/powerd \
+    org.bolideos.powerd.ProfileManager ReleaseAudioLease s \
+    3f2b8c1e-5a0d-4b6e-9c77-1d2e3f4a5b6c
+```
+
+`busctl` prints the reply as a quoted, escaped JSON string; take `leaseId` from
+it. A plain `AcquireAudioLease` from `busctl` is dropped again as soon as
+`busctl` exits, because its connection disappears. Long-running clients should
+hold one connection open and use `AcquireAudioLease`.
+
+The system-bus policy (`data/org.bolideos.powerd.conf`) allows every user to
+send to `org.bolideos.powerd`, so no per-method entry is needed for these five
+methods.
 
 ## Battery capacity provenance
 

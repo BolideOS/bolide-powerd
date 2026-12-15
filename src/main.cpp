@@ -21,6 +21,7 @@
 #include "sensorcontroller.h"
 #include "sensorcontrollerrouter.h"
 #include "sensorleasemanager.h"
+#include "audioleasemanager.h"
 #include "subsystemcontroller.h"
 #include "subsystempolicy.h"
 #include "radiocontroller.h"
@@ -169,6 +170,7 @@ int main(int argc, char *argv[])
     SensorController *sensorController = &sensorRouter;
     SensorLeaseManager sensorLeases(sensorController);
     sensorLeases.setSubsystemController(&subsystems);
+    AudioLeaseManager audioLeases(&subsystems, &app);
 
     RadioController radioController(&subsystems, &app);
     qInfo() << "Radio controller initialized, BLE available:" << radioController.isBleAvailable()
@@ -448,11 +450,13 @@ int main(int argc, char *argv[])
         qCritical() << "Cannot connect to system D-Bus:" << bus.lastError().message();
         return 1;
     }
+    audioLeases.setBusConnection(bus);
 
     DBusInterface dbusIface(&profileManager, &batteryMonitor, &healthMonitor,
                             &healthStore, &sensorLeases, &subsystems,
                             &workoutController, &userLifecycle,
-                            &displayController, &systemController);
+                            &displayController, &systemController,
+                            &audioLeases);
 
     // Relay battery changes to D-Bus signal (must be after dbusIface construction)
     QObject::connect(&batteryMonitor, &BatteryMonitor::significantChange,

@@ -16,6 +16,7 @@
 #include "common.h"
 
 class SubsystemController;
+class AudioLeaseManager;
 class WorkoutController;
 class UserLifecycleController;
 class DisplayController;
@@ -34,7 +35,8 @@ public:
                            WorkoutController *workout = nullptr,
                            UserLifecycleController *lifecycle = nullptr,
                            DisplayController *display = nullptr,
-                           SystemController *system = nullptr);
+                           SystemController *system = nullptr,
+                           AudioLeaseManager *audioLeases = nullptr);
 
 public Q_SLOTS:
     // Profile management
@@ -110,6 +112,13 @@ public Q_SLOTS:
     QString ReleaseDisplayInputLease(const QString &leaseId);
     bool RequestInteractionBoost(int durationMs);
 
+    // On-demand audio subsystem (ADSP, pulseaudio, ngfd) leases
+    QString AcquireAudioLease(const QString &purpose, int ttlMs);
+    QString AcquireDetachedAudioLease(const QString &purpose, int ttlMs);
+    QString RenewAudioLease(const QString &leaseId, int ttlMs);
+    QString ReleaseAudioLease(const QString &leaseId);
+    QString GetAudioLeaseState();
+
 Q_SIGNALS:
     void ActiveProfileChanged(const QString &id, const QString &name);
     void ProfilesChanged();
@@ -160,6 +169,7 @@ private:
     UserLifecycleController *m_lifecycleController;
     DisplayController *m_displayController;
     SystemController *m_systemController;
+    AudioLeaseManager *m_audioLeases;
     QHash<quint64, PendingDisplayReply> m_pendingDisplayReplies;
     QString m_cachedProfilesJson;  // Invalidated on ProfilesChanged
 
@@ -171,6 +181,7 @@ private:
     bool rejectIfTransitioning(const QString &operation);
     QString beginDisplayOperation(quint64 operationId);
     QString compactJson(const QJsonObject &object) const;
+    QString audioLeaseUnavailable() const;
 };
 
 #endif // DBUSINTERFACE_H

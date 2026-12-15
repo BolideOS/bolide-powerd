@@ -1,4 +1,5 @@
 #include "dbusinterface.h"
+#include "audioleasemanager.h"
 #include "profilemodel.h"
 #include "subsystemcontroller.h"
 #include "subsystempolicy.h"
@@ -22,7 +23,8 @@ DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
                              WorkoutController *workout,
                              UserLifecycleController *lifecycle,
                              DisplayController *display,
-                             SystemController *system)
+                             SystemController *system,
+                             AudioLeaseManager *audioLeases)
     : QDBusAbstractAdaptor(pm)
     , m_profileManager(pm)
     , m_batteryMonitor(bm)
@@ -34,6 +36,7 @@ DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
     , m_lifecycleController(lifecycle)
     , m_displayController(display)
     , m_systemController(system)
+    , m_audioLeases(audioLeases)
 {
     // Connect ProfileManager signals to D-Bus signals
     connect(m_profileManager, &ProfileManager::activeProfileChanged,
@@ -577,6 +580,8 @@ QString DBusInterface::GetCurrentState()
         state[QLatin1String("sensors")] = m_sensorLeases->diagnostics();
     if (m_subsystems)
         state[QLatin1String("subsystems")] = m_subsystems->diagnostics();
+    if (m_audioLeases)
+        state[QLatin1String("audio_lease")] = m_audioLeases->diagnostics();
     if (m_displayController)
         state[QLatin1String("display")] =
             m_displayController->diagnostics();
@@ -751,6 +756,8 @@ QString DBusInterface::GetSensorDiagnostics()
         result[QStringLiteral("health")] = m_healthMonitor->diagnostics();
     if (m_subsystems)
         result[QStringLiteral("subsystems")] = m_subsystems->diagnostics();
+    if (m_audioLeases)
+        result[QStringLiteral("audio_lease")] = m_audioLeases->diagnostics();
     QJsonDocument doc(result);
     return QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
 }
@@ -953,6 +960,66 @@ bool DBusInterface::RequestInteractionBoost(int durationMs)
 {
     return m_systemController &&
         m_systemController->requestInteractionBoost(durationMs);
+}
+
+QString DBusInterface::AcquireAudioLease(
+    const QString &purpose, int ttlMs)
+{
+    if (!m_audioLeases)
+        return audioLeaseUnavailable();
+    return compactJson(
+        m_audioLeases->acquire(requestCaller(), purpose, ttlMs));
+}
+
+QString DBusInterface::AcquireDetachedAudioLease(
+    const QString &purpose, int ttlMs)
+{
+    if (!m_audioLeases)
+        return audioLeaseUnavailable();
+    return compactJson(
+        m_audioLeases->acquireDetached(requestCaller(), purpose, ttlMs));
+}
+
+QString DBusInterface::RenewAudioLease(
+    const QString &leaseId, int ttlMs)
+{
+    if (!m_audioLeases)
+        return audioLeaseUnavailable();
+    return compactJson(
+        m_audioLeases->renew(requestCaller(), leaseId, ttlMs));
+}
+
+QString DBusInterface::ReleaseAudioLease(const QString &leaseId)
+{
+    if (!m_audioLeases)
+        return audioLeaseUnavailable();
+    return compactJson(
+        m_audioLeases->release(requestCaller(), leaseId));
+}
+
+QString DBusInterface::GetAudioLeaseState()
+{
+    if (!m_audioLeases) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("active"), false},
+            {QStringLiteral("audioState"), QStringLiteral("unknown")},
+            {QStringLiteral("audioReason"),
+             QStringLiteral("audio-lease-unavailable")},
+            {QStringLiteral("audioReady"), false},
+            {QStringLiteral("leases"), QJsonArray()}});
+    }
+    return compactJson(m_audioLeases->leaseState());
+}
+
+QString DBusInterface::audioLeaseUnavailable() const
+{
+    return compactJson(QJsonObject{
+        {QStringLiteral("ok"), false},
+        {QStringLiteral("leaseId"), QString()},
+        {QStringLiteral("ttlMs"), 0},
+        {QStringLiteral("state"), QStringLiteral("unknown")},
+        {QStringLiteral("reason"),
+         QStringLiteral("audio-lease-unavailable")}});
 }
 
 void DBusInterface::onDisplayOperationFinished(

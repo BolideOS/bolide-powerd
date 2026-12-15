@@ -20,6 +20,73 @@
 #include "common.h"
 #include "fakesensorcontroller.h"
 #include "workoutcontroller.h"
+#include "audioleasemanager.h"
+#include "subsystemcontroller.h"
+
+namespace {
+// Reports every subsystem as active after start and inactive after stop.
+class AudioStubRunner : public SubsystemCommandRunner
+{
+public:
+    Result run(const QString &program, const QStringList &arguments,
+               int) override
+    {
+        Result result;
+        result.success = true;
+        result.exitCode = 0;
+        QString verb = arguments.value(0);
+        QString name = arguments.value(1);
+        if (program == QLatin1String("/bin/systemctl") &&
+            !arguments.isEmpty()) {
+            verb = arguments.contains(QStringLiteral("start")) ||
+                    arguments.contains(QStringLiteral("restart"))
+                ? QStringLiteral("start")
+                : arguments.contains(QStringLiteral("stop"))
+                    ? QStringLiteral("stop") : QStringLiteral("is-active");
+            name = arguments.last();
+            name.remove(QStringLiteral("bolide-subsystem@"));
+            name.remove(QStringLiteral(".service"));
+            if (verb == QLatin1String("is-active")) {
+                result.success = m_active.contains(name);
+                result.exitCode = result.success ? 0 : 3;
+                return result;
+            }
+        } else if (program != QLatin1String("/usr/libexec/bolide-subsystemctl")) {
+            return result;
+        }
+        if (verb == QLatin1String("start") ||
+            verb == QLatin1String("hardware-start"))
+            m_active.insert(name);
+        else if (verb == QLatin1String("stop") ||
+                 verb == QLatin1String("hardware-stop"))
+            m_active.remove(name);
+        else if (verb == QLatin1String("status")) {
+            const bool on = m_active.contains(name);
+            const bool touch = name == QLatin1String("touch");
+            const QString state = on ? QStringLiteral("active")
+                                     : QStringLiteral("inactive");
+            QString reason = on ? QStringLiteral("ready")
+                                : QStringLiteral("not-active");
+            QString hardwareReason = reason;
+            if (touch) {
+                reason = on ? QStringLiteral("easy-wake-ready")
+                            : QStringLiteral(
+                                  "consumers-stopped-hardware-stopped");
+                hardwareReason = on ? QStringLiteral("easy-wake-enabled")
+                                    : QStringLiteral("stopped");
+            }
+            result.output = name + QLatin1Char(' ') + state +
+                QLatin1Char(' ') + reason + QStringLiteral("\nhardware-") +
+                name + QLatin1Char(' ') + state + QLatin1Char(' ') +
+                hardwareReason;
+        }
+        return result;
+    }
+
+private:
+    QSet<QString> m_active;
+};
+}
 
 class TestDBusInterface : public QObject
 {
@@ -71,6 +138,7 @@ private slots:
     void testSetWorkoutProfile();
     void testSensorAccessLeaseIntegration();
     void testExplicitSensorLeaseApi();
+    void testAudioLeaseApi();
     void testGetHealthSummary();
     void testHealthSettingsDbusAndFileShareValidationAndSignal();
     void testWorkoutProfileKeepsHighRateHeartRate();
@@ -947,6 +1015,16 @@ void TestDBusInterface::testDisplayDbusContract()
          QStringLiteral("si->s")},
         {QStringLiteral("ReleaseDisplayInputLease"),
          QStringLiteral("s->s")},
+        {QStringLiteral("AcquireAudioLease"),
+         QStringLiteral("si->s")},
+        {QStringLiteral("AcquireDetachedAudioLease"),
+         QStringLiteral("si->s")},
+        {QStringLiteral("RenewAudioLease"),
+         QStringLiteral("si->s")},
+        {QStringLiteral("ReleaseAudioLease"),
+         QStringLiteral("s->s")},
+        {QStringLiteral("GetAudioLeaseState"),
+         QStringLiteral("->s")},
         {QStringLiteral("RequestInteractionBoost"),
          QStringLiteral("i->b")},
         {QStringLiteral("ImportLegacyHealthBatch"),
@@ -2412,6 +2490,101 @@ void TestDBusInterface::testExplicitSensorLeaseApi()
     QVERIFY(m_interface->RenewSensorLease(leaseId, 5000));
     QVERIFY(m_interface->ReleaseSensorLease(leaseId));
     QVERIFY(!m_interface->ReleaseSensorLease(leaseId));
+}
+
+void TestDBusInterface::testAudioLeaseApi()
+{
+    const auto parse = [](const QString &json) {
+        return QJsonDocument::fromJson(json.toUtf8()).object();
+    };
+
+    // Without a lease manager every call degrades to a clear refusal.
+    const QJsonObject unavailable =
+        parse(m_interface->AcquireAudioLease(QStringLiteral("alarm"), 5000));
+    QVERIFY(!unavailable.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(unavailable.value(QStringLiteral("reason")).toString(),
+             QStringLiteral("audio-lease-unavailable"));
+    QVERIFY(!parse(m_interface->GetAudioLeaseState())
+                 .value(QStringLiteral("active")).toBool());
+
+    AudioStubRunner runner;
+    SubsystemController subsystems(&runner);
+    AudioLeaseManager audioLeases(&subsystems);
+    auto *interface = new DBusInterface(
+        m_profileManager, m_batteryMonitor, m_healthMonitor, m_healthStore,
+        m_sensorLeases, &subsystems, m_workoutController, nullptr, nullptr,
+        nullptr, &audioLeases);
+
+    QVERIFY(!parse(interface->GetAudioLeaseState())
+                 .value(QStringLiteral("active")).toBool());
+    QVERIFY(!parse(interface->AcquireAudioLease(QString(), 5000))
+                 .value(QStringLiteral("ok")).toBool());
+
+    // Direct (non-bus) callers all share one identity; over the bus each
+    // connection's unique name is the owner of a non-detached lease.
+    const QJsonObject acquired =
+        parse(interface->AcquireAudioLease(QStringLiteral("alarm"), 120000));
+    QVERIFY(acquired.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(acquired.value(QStringLiteral("ttlMs")).toInt(), 120000);
+    const QString leaseId = acquired.value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!leaseId.isEmpty());
+
+    // The detached variant is clamped to 5 minutes and flagged in the state.
+    const QJsonObject detached = parse(interface->AcquireDetachedAudioLease(
+        QStringLiteral("shell-alarm"), 60 * 60 * 1000));
+    QVERIFY(detached.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(detached.value(QStringLiteral("ttlMs")).toInt(), 5 * 60 * 1000);
+    const QString detachedId =
+        detached.value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!detachedId.isEmpty() && detachedId != leaseId);
+    QVERIFY(!parse(interface->AcquireDetachedAudioLease(QString(), 5000))
+                 .value(QStringLiteral("ok")).toBool());
+
+    const QJsonObject state = parse(interface->GetAudioLeaseState());
+    QVERIFY(state.value(QStringLiteral("active")).toBool());
+    const QJsonArray leases = state.value(QStringLiteral("leases")).toArray();
+    QCOMPARE(leases.size(), 2);
+    int detachedLeases = 0;
+    for (const QJsonValue &value : leases) {
+        const QJsonObject lease = value.toObject();
+        if (lease.value(QStringLiteral("detached")).toBool()) {
+            ++detachedLeases;
+            QCOMPARE(lease.value(QStringLiteral("id")).toString(), detachedId);
+            QCOMPARE(lease.value(QStringLiteral("purpose")).toString(),
+                     QStringLiteral("shell-alarm"));
+        } else {
+            QCOMPARE(lease.value(QStringLiteral("purpose")).toString(),
+                     QStringLiteral("alarm"));
+        }
+    }
+    QCOMPARE(detachedLeases, 1);
+    QVERIFY(parse(interface->GetSensorDiagnostics())
+                .value(QStringLiteral("audio_lease")).toObject()
+                .value(QStringLiteral("active")).toBool());
+    QVERIFY(parse(interface->GetCurrentState())
+                .value(QStringLiteral("audio_lease")).toObject()
+                .value(QStringLiteral("active")).toBool());
+
+    QTRY_VERIFY_WITH_TIMEOUT(subsystems.isActive(QStringLiteral("audio")) &&
+                             !subsystems.isTransitioning(), 5000);
+    QVERIFY(parse(interface->RenewAudioLease(leaseId, 240000))
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(parse(interface->RenewAudioLease(detachedId, 240000))
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(parse(interface->ReleaseAudioLease(leaseId))
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(!parse(interface->ReleaseAudioLease(leaseId))
+                 .value(QStringLiteral("ok")).toBool());
+    QVERIFY(parse(interface->GetAudioLeaseState())
+                .value(QStringLiteral("active")).toBool());
+    QVERIFY(parse(interface->ReleaseAudioLease(detachedId))
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(!parse(interface->GetAudioLeaseState())
+                 .value(QStringLiteral("active")).toBool());
+    QTRY_VERIFY_WITH_TIMEOUT(!subsystems.isTransitioning() &&
+                             !subsystems.isActive(QStringLiteral("audio")),
+                             5000);
+    delete interface;
 }
 
 void TestDBusInterface::testHealthSettingsDbusAndFileShareValidationAndSignal()
