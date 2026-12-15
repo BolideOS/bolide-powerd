@@ -30,6 +30,10 @@ public:
     bool setLteState(const QString &state);
     bool setNfcState(bool enabled);
 
+    // Whether the user (not a profile's sync schedule) asked for the radio.
+    bool bleRequested() const { return m_manualBleRequested; }
+    bool wifiRequested() const { return m_manualWifiRequested; }
+
     // Sync control
     void triggerSync();
     QJsonObject diagnostics() const;

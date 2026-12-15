@@ -724,9 +724,11 @@ quint32 MceCompatibilityBridge::radioStates() const
         return 0;
     const RadioConfig config = m_radios->currentConfig();
     quint32 states = 0;
-    if (config.ble.state == RadioState::On)
+    // A profile's radio "On" only enables periodic sync, so Bluetooth and
+    // Wi-Fi report what was actually requested through req_radio_states_change.
+    if (m_radios->bleRequested())
         states |= kBluetooth;
-    if (config.wifi.state == RadioState::On)
+    if (m_radios->wifiRequested())
         states |= kWlan;
     if (config.lte.state != LteState::Off)
         states |= kCellular;

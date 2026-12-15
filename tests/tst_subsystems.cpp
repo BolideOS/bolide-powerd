@@ -494,6 +494,7 @@ private slots:
     void testSensorRouterRejectsFailedReplay();
     void testSensorRouterAcceptsLateDiscovery();
     void testRadioSyncWindowIsBoundedAndRetryable();
+    void testRadioRequestedIgnoresProfileSyncState();
 };
 
 void TestSubsystems::testSuccessfulBundleCommands()
@@ -2279,6 +2280,32 @@ void TestSubsystems::testSensorRouterAcceptsLateDiscovery()
         QStringLiteral("health"), QStringLiteral("health off")));
     QVERIFY(!router.isReady());
     QCOMPARE(router.backendName(), QStringLiteral("backend_not_ready"));
+}
+
+void TestSubsystems::testRadioRequestedIgnoresProfileSyncState()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    RadioController radio(&controller);
+
+    // A profile enabling Wi-Fi sync is not a user request for the radio.
+    RadioConfig config;
+    config.wifi.state = RadioState::On;
+    config.ble.state = RadioState::On;
+    QVERIFY(radio.applyConfig(config));
+    QVERIFY(!radio.wifiRequested());
+    QVERIFY(!radio.bleRequested());
+
+    QVERIFY(radio.setWifiState(true));
+    QVERIFY(radio.wifiRequested());
+    QVERIFY(!radio.bleRequested());
+
+    // Switching profile again must not clear the manual request.
+    QVERIFY(radio.applyConfig(config));
+    QVERIFY(radio.wifiRequested());
+
+    QVERIFY(radio.setWifiState(false));
+    QVERIFY(!radio.wifiRequested());
 }
 
 void TestSubsystems::testRadioSyncWindowIsBoundedAndRetryable()
