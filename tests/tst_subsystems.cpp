@@ -496,6 +496,8 @@ private slots:
     void testSensorRouterAcceptsLateDiscovery();
     void testRadioSyncWindowIsBoundedAndRetryable();
     void testRadioRequestedIgnoresProfileSyncState();
+    void testAirplaneModeOverridesPolicyButNotManualRadios();
+    void testAirplaneModePersistsAcrossRestart();
 };
 
 void TestSubsystems::testSuccessfulBundleCommands()
@@ -2440,6 +2442,86 @@ void TestSubsystems::testRadioSyncWindowIsBoundedAndRetryable()
                  .value(QStringLiteral("retry_pending")).toBool());
     QVERIFY(radio.diagnostics()
                 .value(QStringLiteral("sync_subsystem")).toString().isEmpty());
+}
+
+void TestSubsystems::testAirplaneModeOverridesPolicyButNotManualRadios()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    RadioController radio(&controller);
+    QSignalSpy triggered(&radio, &RadioController::syncTriggered);
+
+    RadioConfig config;
+    config.ble.state = RadioState::On;
+    config.ble.sync_mode = SyncMode::Interval;
+    config.ble.interval_hours = 2;
+    config.ble.max_duration_minutes = 5;
+    QVERIFY(radio.applyConfig(config));
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("profile"),
+        {QStringLiteral("bluetooth"), QStringLiteral("wifi")},
+        QStringLiteral("profile")));
+    QVERIFY(radio.setWifiState(true));
+    QTRY_VERIFY(controller.isActive(QStringLiteral("wifi")));
+    QTRY_VERIFY(controller.isActive(QStringLiteral("bluetooth")));
+
+    QVERIFY(radio.setAirplaneMode(true));
+    QTRY_VERIFY(!controller.isActive(QStringLiteral("wifi")));
+    QTRY_VERIFY(!controller.isActive(QStringLiteral("bluetooth")));
+    QVERIFY(!radio.wifiRequested());
+
+    // Neither the profile nor its sync schedule can start a radio.
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("profile"),
+        {QStringLiteral("bluetooth"), QStringLiteral("wifi")},
+        QStringLiteral("profile again")));
+    QVERIFY(QMetaObject::invokeMethod(
+        &radio, "onSyncTimer", Qt::DirectConnection));
+    QCOMPARE(triggered.count(), 0);
+    QVERIFY(!controller.isActive(QStringLiteral("bluetooth")));
+    QVERIFY(!controller.isActive(QStringLiteral("wifi")));
+    QVERIFY(!controller.diagnostics()
+                 .value(QStringLiteral("retry_pending")).toBool());
+
+    // The user can still switch one radio on by hand.
+    QVERIFY(radio.setBleState(true));
+    QTRY_VERIFY(controller.isActive(QStringLiteral("bluetooth")));
+    QVERIFY(!controller.isActive(QStringLiteral("wifi")));
+
+    // Leaving airplane mode hands the radios back to the profile.
+    QVERIFY(radio.setAirplaneMode(false));
+    QTRY_VERIFY(controller.isActive(QStringLiteral("wifi")));
+    QVERIFY(controller.isActive(QStringLiteral("bluetooth")));
+}
+
+void TestSubsystems::testAirplaneModePersistsAcrossRestart()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("state/airplane-mode"));
+    FakeSubsystemRunner runner;
+    {
+        SubsystemController controller(&runner);
+        RadioController radio(&controller);
+        radio.setAirplaneStatePath(path);
+        QVERIFY(!radio.airplaneMode());
+        QVERIFY(radio.setAirplaneMode(true));
+    }
+    {
+        SubsystemController controller(&runner);
+        RadioController radio(&controller);
+        radio.setAirplaneStatePath(path);
+        QVERIFY(radio.airplaneMode());
+        QVERIFY(controller.requestRequirements(
+            QStringLiteral("profile"), {QStringLiteral("wifi")},
+            QStringLiteral("profile")));
+        QVERIFY(!controller.isActive(QStringLiteral("wifi")));
+        QVERIFY(radio.setAirplaneMode(false));
+    }
+    SubsystemController controller(&runner);
+    RadioController radio(&controller);
+    radio.setAirplaneStatePath(path);
+    QVERIFY(!radio.airplaneMode());
 }
 
 QTEST_MAIN(TestSubsystems)

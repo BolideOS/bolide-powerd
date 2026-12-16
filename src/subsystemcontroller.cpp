@@ -364,6 +364,11 @@ bool SubsystemController::setRequirements(
         normalized.insert(value);
     }
 
+    if (normalized.isEmpty())
+        m_requestedRequirements.remove(owner);
+    else
+        m_requestedRequirements[owner] = normalized;
+    normalized = withoutDenied(owner, normalized);
     m_intendedRequirements[owner] = normalized;
     m_ownerReasons[owner] = reason;
     return applyRequirements(owner, normalized, reason);
@@ -384,6 +389,11 @@ bool SubsystemController::requestRequirements(
         }
         normalized.insert(value);
     }
+    if (normalized.isEmpty())
+        m_requestedRequirements.remove(owner);
+    else
+        m_requestedRequirements[owner] = normalized;
+    normalized = withoutDenied(owner, normalized);
     m_initializationRequested = true;
     if (normalized.isEmpty() &&
         m_appliedRequirements.value(owner).isEmpty()) {
@@ -484,15 +494,44 @@ bool SubsystemController::clearRequirements(
     return setRequirements(owner, QSet<QString>(), reason);
 }
 
+QSet<QString> SubsystemController::withoutDenied(
+    const QString &owner, const QSet<QString> &subsystems) const
+{
+    if (m_deniedSubsystems.isEmpty() || owner == m_deniedExemptOwner)
+        return subsystems;
+    QSet<QString> result = subsystems;
+    result.subtract(m_deniedSubsystems);
+    return result;
+}
+
+void SubsystemController::setDeniedSubsystems(
+    const QSet<QString> &subsystems, const QString &exemptOwner)
+{
+    if (m_deniedSubsystems == subsystems &&
+        m_deniedExemptOwner == exemptOwner)
+        return;
+    m_deniedSubsystems = subsystems;
+    m_deniedExemptOwner = exemptOwner;
+    const QMap<QString, QSet<QString>> requested = m_requestedRequirements;
+    for (auto it = requested.constBegin(); it != requested.constEnd(); ++it) {
+        requestRequirements(
+            it.key(), it.value(),
+            m_ownerReasons.value(it.key(),
+                                 QStringLiteral("denied subsystems changed")));
+    }
+}
+
 void SubsystemController::cancelPendingRequirements(
     const QString &owner, const QString &reason)
 {
     auto applied = m_appliedRequirements.constFind(owner);
     if (applied == m_appliedRequirements.constEnd()) {
         m_intendedRequirements.remove(owner);
+        m_requestedRequirements.remove(owner);
         m_ownerReasons.remove(owner);
     } else {
         m_intendedRequirements[owner] = applied.value();
+        m_requestedRequirements[owner] = applied.value();
         m_ownerReasons[owner] = reason;
     }
 

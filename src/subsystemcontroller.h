@@ -66,6 +66,11 @@ public:
                              const QSet<QString> &subsystems,
                              const QString &reason);
     bool clearRequirements(const QString &owner, const QString &reason);
+    // Drops every owner's demand for `subsystems`, except the exempt owner's
+    // (airplane mode: policy cannot hold a radio on, the user still can).
+    // Dropped demand is remembered and restored when the denial is lifted.
+    void setDeniedSubsystems(const QSet<QString> &subsystems,
+                             const QString &exemptOwner);
     // Restore the last committed owner set after a caller rejects preflight.
     void cancelPendingRequirements(const QString &owner,
                                    const QString &reason);
@@ -117,6 +122,8 @@ private:
     void pruneSettledOwners();
     QSet<QString> appliedUnion() const;
     QSet<QString> desiredUnion() const;
+    QSet<QString> withoutDenied(const QString &owner,
+                                const QSet<QString> &subsystems) const;
     void refreshState(const QString &subsystem);
     bool rollbackStart(const QStringList &started, const QStringList &stopped);
     void recordFailure(const QString &owner,
@@ -129,6 +136,10 @@ private:
     std::atomic<bool> m_shutdownRequested;
     QMap<QString, QSet<QString>> m_intendedRequirements;
     QMap<QString, QSet<QString>> m_appliedRequirements;
+    // What each owner asked for before the denied-subsystem filter.
+    QMap<QString, QSet<QString>> m_requestedRequirements;
+    QSet<QString> m_deniedSubsystems;
+    QString m_deniedExemptOwner;
     QMap<QString, State> m_states;
     QMap<QString, QString> m_ownerReasons;
     QString m_lastError;

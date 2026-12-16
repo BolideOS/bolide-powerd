@@ -173,6 +173,8 @@ int main(int argc, char *argv[])
     AudioLeaseManager audioLeases(&subsystems, &app);
 
     RadioController radioController(&subsystems, &app);
+    radioController.setAirplaneStatePath(
+        configDir + QLatin1String("/airplane-mode"));
     qInfo() << "Radio controller initialized, BLE available:" << radioController.isBleAvailable()
             << "WiFi available:" << radioController.isWifiAvailable();
 

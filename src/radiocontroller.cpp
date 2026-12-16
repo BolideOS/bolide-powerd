@@ -5,6 +5,10 @@
 #include <QDBusError>
 #include <QDebug>
 #include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QSaveFile>
 
 RadioController::RadioController(QObject *parent)
     : RadioController(nullptr, parent)
@@ -157,8 +161,84 @@ bool RadioController::applyConfig(const RadioConfig &config)
     qDebug() << "RadioController: Applying radio configuration";
     
     m_currentConfig = config;
+    m_profileConfig = config;
+    if (m_airplaneMode) {
+        stopSyncSchedule();
+        m_syncSubsystem.clear();
+        return true;
+    }
     setupSyncSchedule(config.ble, config.wifi);
     return true;
+}
+
+void RadioController::setAirplaneStatePath(const QString &path)
+{
+    m_airplaneStatePath = path;
+    QFile file(path);
+    const bool stored = file.open(QIODevice::ReadOnly) &&
+        file.readAll().trimmed() == "1";
+    if (stored == m_airplaneMode)
+        return;
+    m_airplaneMode = stored;
+    applyAirplaneDenial();
+}
+
+void RadioController::persistAirplaneMode() const
+{
+    if (m_airplaneStatePath.isEmpty())
+        return;
+    QDir().mkpath(QFileInfo(m_airplaneStatePath).absolutePath());
+    QSaveFile file(m_airplaneStatePath);
+    if (!file.open(QIODevice::WriteOnly)) {
+        qWarning().noquote() << "Airplane mode state open failed for"
+                             << m_airplaneStatePath << ":"
+                             << file.errorString();
+        return;
+    }
+    file.write(m_airplaneMode ? "1\n" : "0\n");
+    if (!file.commit()) {
+        qWarning().noquote() << "Airplane mode state write failed for"
+                             << m_airplaneStatePath << ":"
+                             << file.errorString();
+    }
+}
+
+void RadioController::applyAirplaneDenial()
+{
+    if (!m_subsystems)
+        return;
+    const QSet<QString> denied = m_airplaneMode
+        ? QSet<QString>{QStringLiteral("wifi"), QStringLiteral("bluetooth"),
+                        QStringLiteral("modem")}
+        : QSet<QString>();
+    m_subsystems->setDeniedSubsystems(denied, QStringLiteral("radio-manual"));
+}
+
+bool RadioController::setAirplaneMode(bool enabled)
+{
+    const bool changed = m_airplaneMode != enabled;
+    m_airplaneMode = enabled;
+    bool ok = true;
+    if (enabled) {
+        stopSyncSchedule();
+        m_syncSubsystem.clear();
+        applyAirplaneDenial();
+        if (m_manualBleRequested || m_manualWifiRequested) {
+            m_manualBleRequested = false;
+            m_manualWifiRequested = false;
+            if (m_subsystems) {
+                ok = m_subsystems->requestRequirements(
+                    QStringLiteral("radio-manual"), QSet<QString>(),
+                    QStringLiteral("airplane mode"));
+            }
+        }
+    } else if (changed) {
+        applyAirplaneDenial();
+        setupSyncSchedule(m_profileConfig.ble, m_profileConfig.wifi);
+    }
+    if (changed)
+        persistAirplaneMode();
+    return ok;
 }
 
 RadioConfig RadioController::currentConfig() const
@@ -345,6 +425,10 @@ QString RadioController::syncSubsystem() const
 
 bool RadioController::beginSyncWindow()
 {
+    if (m_airplaneMode) {
+        m_lastSyncError = QStringLiteral("airplane mode");
+        return false;
+    }
     if (m_syncSubsystem.isEmpty()) {
         m_lastSyncError = QStringLiteral("no sync subsystem configured");
         emit radioError(QStringLiteral("sync"), m_lastSyncError);

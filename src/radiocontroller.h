@@ -34,6 +34,14 @@ public:
     bool bleRequested() const { return m_manualBleRequested; }
     bool wifiRequested() const { return m_manualWifiRequested; }
 
+    // Airplane mode shuts Wi-Fi, Bluetooth and the modem down whatever the
+    // profile or its sync schedule says, and keeps policy from starting them
+    // again. The user can still switch a radio on by hand. The flag survives
+    // a restart when a state path is set.
+    bool setAirplaneMode(bool enabled);
+    bool airplaneMode() const { return m_airplaneMode; }
+    void setAirplaneStatePath(const QString &path);
+
     // Sync control
     void triggerSync();
     QJsonObject diagnostics() const;
@@ -66,6 +74,8 @@ private:
     bool beginSyncWindow();
     void startSyncWindow();
     void stopSyncBundle();
+    void applyAirplaneDenial();
+    void persistAirplaneMode() const;
 
     SubsystemController *m_subsystems;
     QDBusInterface *m_bluezAdapter;
@@ -78,6 +88,9 @@ private:
     QTimer *m_syncTimer;
     QTimer *m_syncWindowTimer;
     RadioConfig m_currentConfig;
+    RadioConfig m_profileConfig;
+    QString m_airplaneStatePath;
+    bool m_airplaneMode = false;
     bool m_sleepMode;
     
     // State tracking

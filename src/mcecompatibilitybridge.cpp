@@ -730,13 +730,14 @@ quint32 MceCompatibilityBridge::radioStates() const
         states |= kBluetooth;
     if (m_radios->wifiRequested())
         states |= kWlan;
+    if (m_radios->airplaneMode())
+        return states;
     if (config.lte.state != LteState::Off)
         states |= kCellular;
     if (config.nfc.state == RadioState::On)
         states |= kNfc;
-    if (states)
-        states |= kMaster;
-    return states;
+    // Master is the radio kill switch (airplane mode off), not "any radio on".
+    return states | kMaster;
 }
 
 bool MceCompatibilityBridge::requestRadioChange(
@@ -744,30 +745,28 @@ bool MceCompatibilityBridge::requestRadioChange(
 {
     if (!m_radios)
         return false;
-    const bool masterOnlyOff =
-        (mask & kMaster) && !(values & kMaster) &&
-        !(mask & (kCellular | kWlan | kBluetooth | kNfc));
-    bool success = true;
-    if ((mask & kWlan) || masterOnlyOff) {
-        const bool enabled = !masterOnlyOff && (values & kWlan);
-        success = m_radios->setWifiState(enabled) && success;
-    }
-    if ((mask & kBluetooth) || masterOnlyOff) {
-        const bool enabled = !masterOnlyOff && (values & kBluetooth);
-        success = m_radios->setBleState(enabled) && success;
-    }
-    if ((mask & kCellular) || masterOnlyOff) {
-        const QString state =
-            !masterOnlyOff && (values & kCellular)
-                ? QStringLiteral("always") : QStringLiteral("off");
-        success = m_radios->setLteState(state) && success;
-    }
-    if ((mask & kNfc) || masterOnlyOff) {
-        const bool enabled = !masterOnlyOff && (values & kNfc);
-        success = m_radios->setNfcState(enabled) && success;
-    }
     if ((mask & ~kAllRadios) != 0)
         return false;
+    bool success = true;
+    if (mask & kMaster) {
+        const bool airplane = !(values & kMaster);
+        success = m_radios->setAirplaneMode(airplane) && success;
+        if (airplane) {
+            success = m_radios->setLteState(QStringLiteral("off")) && success;
+            success = m_radios->setNfcState(false) && success;
+        }
+    }
+    if (mask & kWlan)
+        success = m_radios->setWifiState(values & kWlan) && success;
+    if (mask & kBluetooth)
+        success = m_radios->setBleState(values & kBluetooth) && success;
+    if (mask & kCellular) {
+        const QString state = (values & kCellular)
+            ? QStringLiteral("always") : QStringLiteral("off");
+        success = m_radios->setLteState(state) && success;
+    }
+    if (mask & kNfc)
+        success = m_radios->setNfcState(values & kNfc) && success;
     return success;
 }
 
