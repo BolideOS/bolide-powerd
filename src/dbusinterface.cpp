@@ -1,5 +1,6 @@
 #include "dbusinterface.h"
 #include "audioleasemanager.h"
+#include "wakeleasemanager.h"
 #include "profilemodel.h"
 #include "subsystemcontroller.h"
 #include "subsystempolicy.h"
@@ -24,7 +25,8 @@ DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
                              UserLifecycleController *lifecycle,
                              DisplayController *display,
                              SystemController *system,
-                             AudioLeaseManager *audioLeases)
+                             AudioLeaseManager *audioLeases,
+                             WakeLeaseManager *wakeLeases)
     : QDBusAbstractAdaptor(pm)
     , m_profileManager(pm)
     , m_batteryMonitor(bm)
@@ -37,6 +39,7 @@ DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
     , m_displayController(display)
     , m_systemController(system)
     , m_audioLeases(audioLeases)
+    , m_wakeLeases(wakeLeases)
 {
     // Connect ProfileManager signals to D-Bus signals
     connect(m_profileManager, &ProfileManager::activeProfileChanged,
@@ -582,6 +585,8 @@ QString DBusInterface::GetCurrentState()
         state[QLatin1String("subsystems")] = m_subsystems->diagnostics();
     if (m_audioLeases)
         state[QLatin1String("audio_lease")] = m_audioLeases->diagnostics();
+    if (m_wakeLeases)
+        state[QLatin1String("wake_lease")] = m_wakeLeases->diagnostics();
     if (m_displayController)
         state[QLatin1String("display")] =
             m_displayController->diagnostics();
@@ -1020,6 +1025,52 @@ QString DBusInterface::audioLeaseUnavailable() const
         {QStringLiteral("state"), QStringLiteral("unknown")},
         {QStringLiteral("reason"),
          QStringLiteral("audio-lease-unavailable")}});
+}
+
+QString DBusInterface::AcquireWakeLease(
+    const QString &purpose, int ttlMs)
+{
+    if (!m_wakeLeases)
+        return wakeLeaseUnavailable();
+    return compactJson(
+        m_wakeLeases->acquire(requestCaller(), purpose, ttlMs));
+}
+
+QString DBusInterface::RenewWakeLease(
+    const QString &leaseId, int ttlMs)
+{
+    if (!m_wakeLeases)
+        return wakeLeaseUnavailable();
+    return compactJson(
+        m_wakeLeases->renew(requestCaller(), leaseId, ttlMs));
+}
+
+QString DBusInterface::ReleaseWakeLease(const QString &leaseId)
+{
+    if (!m_wakeLeases)
+        return wakeLeaseUnavailable();
+    return compactJson(
+        m_wakeLeases->release(requestCaller(), leaseId));
+}
+
+QString DBusInterface::GetWakeLeaseState()
+{
+    if (!m_wakeLeases) {
+        return compactJson(QJsonObject{
+            {QStringLiteral("active"), false},
+            {QStringLiteral("leases"), QJsonArray()}});
+    }
+    return compactJson(m_wakeLeases->leaseState());
+}
+
+QString DBusInterface::wakeLeaseUnavailable() const
+{
+    return compactJson(QJsonObject{
+        {QStringLiteral("ok"), false},
+        {QStringLiteral("leaseId"), QString()},
+        {QStringLiteral("ttlMs"), 0},
+        {QStringLiteral("reason"),
+         QStringLiteral("wake-lease-unavailable")}});
 }
 
 void DBusInterface::onDisplayOperationFinished(

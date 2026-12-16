@@ -64,6 +64,16 @@ else()
     add_test(NAME tst_subsystems COMMAND tst_subsystems)
 endif()
 
+add_executable(tst_wakelease tst_wakelease.cpp)
+target_link_libraries(tst_wakelease Qt5::Test Qt5::DBus powerd-core)
+if(DBUS_RUN_SESSION)
+    add_test(NAME tst_wakelease
+        COMMAND ${DBUS_RUN_SESSION} -- ${CMAKE_CROSSCOMPILING_EMULATOR}
+            $<TARGET_FILE:tst_wakelease>)
+else()
+    add_test(NAME tst_wakelease COMMAND tst_wakelease)
+endif()
+
 add_executable(tst_dbusinterface tst_dbusinterface.cpp
     ${CMAKE_SOURCE_DIR}/src/dbusinterface.cpp)
 target_link_libraries(tst_dbusinterface Qt5::Test Qt5::DBus powerd-core)

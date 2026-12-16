@@ -22,6 +22,7 @@
 #include "sensorcontrollerrouter.h"
 #include "sensorleasemanager.h"
 #include "audioleasemanager.h"
+#include "wakeleasemanager.h"
 #include "subsystemcontroller.h"
 #include "subsystempolicy.h"
 #include "radiocontroller.h"
@@ -171,6 +172,7 @@ int main(int argc, char *argv[])
     SensorLeaseManager sensorLeases(sensorController);
     sensorLeases.setSubsystemController(&subsystems);
     AudioLeaseManager audioLeases(&subsystems, &app);
+    WakeLeaseManager wakeLeases(&app);
 
     RadioController radioController(&subsystems, &app);
     radioController.setAirplaneStatePath(
@@ -454,12 +456,14 @@ int main(int argc, char *argv[])
     }
     audioLeases.setBusConnection(bus);
     audioLeases.setWakeLockDirectory(QStringLiteral("/sys/power"));
+    wakeLeases.setBusConnection(bus);
+    wakeLeases.setWakeLockDirectory(QStringLiteral("/sys/power"));
 
     DBusInterface dbusIface(&profileManager, &batteryMonitor, &healthMonitor,
                             &healthStore, &sensorLeases, &subsystems,
                             &workoutController, &userLifecycle,
                             &displayController, &systemController,
-                            &audioLeases);
+                            &audioLeases, &wakeLeases);
 
     // Relay battery changes to D-Bus signal (must be after dbusIface construction)
     QObject::connect(&batteryMonitor, &BatteryMonitor::significantChange,

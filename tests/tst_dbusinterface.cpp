@@ -21,6 +21,7 @@
 #include "fakesensorcontroller.h"
 #include "workoutcontroller.h"
 #include "audioleasemanager.h"
+#include "wakeleasemanager.h"
 #include "subsystemcontroller.h"
 
 namespace {
@@ -139,6 +140,7 @@ private slots:
     void testSensorAccessLeaseIntegration();
     void testExplicitSensorLeaseApi();
     void testAudioLeaseApi();
+    void testWakeLeaseApi();
     void testGetHealthSummary();
     void testHealthSettingsDbusAndFileShareValidationAndSignal();
     void testWorkoutProfileKeepsHighRateHeartRate();
@@ -1024,6 +1026,14 @@ void TestDBusInterface::testDisplayDbusContract()
         {QStringLiteral("ReleaseAudioLease"),
          QStringLiteral("s->s")},
         {QStringLiteral("GetAudioLeaseState"),
+         QStringLiteral("->s")},
+        {QStringLiteral("AcquireWakeLease"),
+         QStringLiteral("si->s")},
+        {QStringLiteral("RenewWakeLease"),
+         QStringLiteral("si->s")},
+        {QStringLiteral("ReleaseWakeLease"),
+         QStringLiteral("s->s")},
+        {QStringLiteral("GetWakeLeaseState"),
          QStringLiteral("->s")},
         {QStringLiteral("RequestInteractionBoost"),
          QStringLiteral("i->b")},
@@ -2584,6 +2594,58 @@ void TestDBusInterface::testAudioLeaseApi()
     QTRY_VERIFY_WITH_TIMEOUT(!subsystems.isTransitioning() &&
                              !subsystems.isActive(QStringLiteral("audio")),
                              5000);
+    delete interface;
+}
+
+void TestDBusInterface::testWakeLeaseApi()
+{
+    const auto parse = [](const QString &json) {
+        return QJsonDocument::fromJson(json.toUtf8()).object();
+    };
+
+    // Without a lease manager every call degrades to a clear refusal.
+    const QJsonObject unavailable =
+        parse(m_interface->AcquireWakeLease(QStringLiteral("upload"), 5000));
+    QVERIFY(!unavailable.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(unavailable.value(QStringLiteral("reason")).toString(),
+             QStringLiteral("wake-lease-unavailable"));
+    QVERIFY(!parse(m_interface->RenewWakeLease(QStringLiteral("x"), 5000))
+                 .value(QStringLiteral("ok")).toBool());
+    QVERIFY(!parse(m_interface->ReleaseWakeLease(QStringLiteral("x")))
+                 .value(QStringLiteral("ok")).toBool());
+    QVERIFY(!parse(m_interface->GetWakeLeaseState())
+                 .value(QStringLiteral("active")).toBool());
+
+    WakeLeaseManager wakeLeases;
+    auto *interface = new DBusInterface(
+        m_profileManager, m_batteryMonitor, m_healthMonitor, m_healthStore,
+        m_sensorLeases, nullptr, m_workoutController, nullptr, nullptr,
+        nullptr, nullptr, &wakeLeases);
+
+    QVERIFY(!parse(interface->AcquireWakeLease(QString(), 5000))
+                 .value(QStringLiteral("ok")).toBool());
+    const QJsonObject acquired =
+        parse(interface->AcquireWakeLease(QStringLiteral("upload"), 120000));
+    QVERIFY(acquired.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(acquired.value(QStringLiteral("ttlMs")).toInt(), 120000);
+    const QString leaseId = acquired.value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!leaseId.isEmpty());
+
+    const QJsonObject state = parse(interface->GetWakeLeaseState());
+    QVERIFY(state.value(QStringLiteral("active")).toBool());
+    QCOMPARE(state.value(QStringLiteral("leases")).toArray().size(), 1);
+    QVERIFY(parse(interface->GetCurrentState())
+                .value(QStringLiteral("wake_lease")).toObject()
+                .value(QStringLiteral("active")).toBool());
+
+    QVERIFY(parse(interface->RenewWakeLease(leaseId, 240000))
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(parse(interface->ReleaseWakeLease(leaseId))
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(!parse(interface->ReleaseWakeLease(leaseId))
+                 .value(QStringLiteral("ok")).toBool());
+    QVERIFY(!parse(interface->GetWakeLeaseState())
+                 .value(QStringLiteral("active")).toBool());
     delete interface;
 }
 

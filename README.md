@@ -1226,6 +1226,10 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `RenewAudioLease` | `leaseId, ttlMs` | JSON result string | Extend an audio lease (either kind, from any connection) to `now + ttlMs` |
 | `ReleaseAudioLease` | `leaseId` | JSON result string | Release an audio lease (either kind, from any connection); the last release lets audio stop |
 | `GetAudioLeaseState` | none | JSON string | Whether leases exist, the audio subsystem state, and each lease's expiry |
+| `AcquireWakeLease` | `purpose: string, ttlMs: int` | JSON result string | Acquire a connection-bound lease that only keeps the CPU out of suspend (see "Wake lease"); TTL clamp 1 s..10 min |
+| `RenewWakeLease` | `leaseId, ttlMs` | JSON result string | Extend a wake lease to `now + ttlMs` |
+| `ReleaseWakeLease` | `leaseId` | JSON result string | Release a wake lease |
+| `GetWakeLeaseState` | none | JSON string | Whether wake leases exist and each lease's expiry |
 | `ImportLegacyHealthBatch` | `batchJson: string` | JSON result string | Atomically import a read-only fitness migration batch |
 | `GetImportedHealthRecord` | `destinationId: string` | JSON string | Exact authoritative payload readback |
 | `GetImportedHealthRecords` | `kind, offset, limit` | JSON string | Bounded ordered imported-record cursor, at most 500 |
@@ -1418,6 +1422,25 @@ hold one connection open and use `AcquireAudioLease`.
 The system-bus policy (`data/org.bolideos.powerd.conf`) allows every user to
 send to `org.bolideos.powerd`, so no per-method entry is needed for these five
 methods.
+
+#### Wake lease
+
+`AcquireWakeLease` keeps the CPU out of suspend for a bounded time and starts
+nothing else: no PulseAudio, no ADSP, no radio. It is for a user-session app
+that must stay reachable with the screen off (the Songs Wi-Fi upload page).
+`purpose` is a token (`[A-Za-z0-9][A-Za-z0-9._:-]*`, at most 64 characters);
+`ttlMs` is clamped to 1 s..10 min and at most four leases exist. A lease
+belongs to the caller's bus name and is dropped when that name leaves the bus.
+`RenewWakeLease` and `ReleaseWakeLease` work by lease id from any connection.
+`GetWakeLeaseState` returns `{active, leases:[{id, caller, purpose,
+expiresInMs}]}`; the same data plus `lease_count`, `max_leases`,
+`wake_lock_held` and `expiry_timer_active` appears under `wake_lease` in
+`GetCurrentState`.
+
+While a lease exists, a timed kernel wake lock (`bolide_wake_lease`) runs two
+seconds past the latest expiry, so a holder that dies cannot keep the system
+awake longer than its lease would have. The expiry timer is armed only while a
+lease exists; with none, nothing is scheduled.
 
 ## Battery capacity provenance
 

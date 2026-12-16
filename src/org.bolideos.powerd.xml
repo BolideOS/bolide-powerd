@@ -253,6 +253,23 @@
     <method name="GetAudioLeaseState">
       <arg name="result" type="s" direction="out"/>
     </method>
+    <method name="AcquireWakeLease">
+      <arg name="purpose" type="s" direction="in"/>
+      <arg name="ttlMs" type="i" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="RenewWakeLease">
+      <arg name="leaseId" type="s" direction="in"/>
+      <arg name="ttlMs" type="i" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="ReleaseWakeLease">
+      <arg name="leaseId" type="s" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="GetWakeLeaseState">
+      <arg name="result" type="s" direction="out"/>
+    </method>
     <method name="RequestInteractionBoost">
       <arg name="durationMs" type="i" direction="in"/>
       <arg name="accepted" type="b" direction="out"/>

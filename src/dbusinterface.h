@@ -17,6 +17,7 @@
 
 class SubsystemController;
 class AudioLeaseManager;
+class WakeLeaseManager;
 class WorkoutController;
 class UserLifecycleController;
 class DisplayController;
@@ -36,7 +37,8 @@ public:
                            UserLifecycleController *lifecycle = nullptr,
                            DisplayController *display = nullptr,
                            SystemController *system = nullptr,
-                           AudioLeaseManager *audioLeases = nullptr);
+                           AudioLeaseManager *audioLeases = nullptr,
+                           WakeLeaseManager *wakeLeases = nullptr);
 
 public Q_SLOTS:
     // Profile management
@@ -119,6 +121,12 @@ public Q_SLOTS:
     QString ReleaseAudioLease(const QString &leaseId);
     QString GetAudioLeaseState();
 
+    // CPU wake leases: keep the system out of suspend, nothing else
+    QString AcquireWakeLease(const QString &purpose, int ttlMs);
+    QString RenewWakeLease(const QString &leaseId, int ttlMs);
+    QString ReleaseWakeLease(const QString &leaseId);
+    QString GetWakeLeaseState();
+
 Q_SIGNALS:
     void ActiveProfileChanged(const QString &id, const QString &name);
     void ProfilesChanged();
@@ -170,6 +178,7 @@ private:
     DisplayController *m_displayController;
     SystemController *m_systemController;
     AudioLeaseManager *m_audioLeases;
+    WakeLeaseManager *m_wakeLeases;
     QHash<quint64, PendingDisplayReply> m_pendingDisplayReplies;
     QString m_cachedProfilesJson;  // Invalidated on ProfilesChanged
 
@@ -182,6 +191,7 @@ private:
     QString beginDisplayOperation(quint64 operationId);
     QString compactJson(const QJsonObject &object) const;
     QString audioLeaseUnavailable() const;
+    QString wakeLeaseUnavailable() const;
 };
 
 #endif // DBUSINTERFACE_H

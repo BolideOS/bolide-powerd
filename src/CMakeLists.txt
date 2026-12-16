@@ -11,6 +11,7 @@ set(POWERD_CORE_SOURCES
     sensorcontrollerrouter.cpp
     sensorleasemanager.cpp
     audioleasemanager.cpp
+    wakeleasemanager.cpp
     sensorfwbackend.cpp
     sysfsbackend.cpp
     radiocontroller.cpp
@@ -46,6 +47,7 @@ set(POWERD_CORE_HEADERS
     sensorcontrollerrouter.h
     sensorleasemanager.h
     audioleasemanager.h
+    wakeleasemanager.h
     sensorfwbackend.h
     sysfsbackend.h
     radiocontroller.h
