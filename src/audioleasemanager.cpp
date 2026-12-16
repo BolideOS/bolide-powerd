@@ -1,4 +1,5 @@
 #include "audioleasemanager.h"
+#include "kernelwakelock.h"
 #include "monotonic.h"
 #include "subsystemcontroller.h"
 
@@ -12,6 +13,9 @@
 namespace {
 const QString kOwner = QStringLiteral("audio-lease");
 const QString kSubsystem = QStringLiteral("audio");
+const QByteArray kWakeLockName = QByteArrayLiteral("bolide_audio_lease");
+// Slack past the last expiry, so the lock never lapses before the lease does.
+constexpr int kWakeLockMarginMs = 2000;
 }
 
 // qBound() binds these by reference, so C++14 needs a definition.
@@ -37,6 +41,12 @@ AudioLeaseManager::AudioLeaseManager(SubsystemController *subsystems,
 void AudioLeaseManager::setBusConnection(const QDBusConnection &bus)
 {
     m_callerWatcher.setConnection(bus);
+}
+
+void AudioLeaseManager::setWakeLockDirectory(const QString &directory)
+{
+    m_wakeLockDirectory = directory;
+    syncWakeLock();
 }
 
 // Lease expiry uses the monotonic clock so a wall-clock step (RTC or phone
@@ -248,8 +258,10 @@ void AudioLeaseManager::releaseRequirementIfIdle()
 }
 
 // Only an existing lease arms the timer; with none, nothing is scheduled.
+// Every change to the lease set ends here, so the wake lock follows it.
 void AudioLeaseManager::scheduleExpiry()
 {
+    syncWakeLock();
     if (m_leases.isEmpty()) {
         m_expiryTimer.stop();
         return;
@@ -259,6 +271,36 @@ void AudioLeaseManager::scheduleExpiry()
         nextExpiry = qMin(nextExpiry, it->expiresAtMs);
     m_expiryTimer.start(
         static_cast<int>(qMax<qint64>(1, nextExpiry - nowMs())));
+}
+
+// A timed kernel wake lock that runs a little past the latest lease expiry:
+// a holder that dies without releasing cannot keep the system awake longer
+// than its lease would have, and no timer is needed to drop it.
+void AudioLeaseManager::syncWakeLock()
+{
+    if (m_wakeLockDirectory.isEmpty())
+        return;
+    QString error;
+    if (m_leases.isEmpty()) {
+        if (!m_wakeLockHeld)
+            return;
+        m_wakeLockHeld = false;
+        if (!KernelWakeLock::release(m_wakeLockDirectory, kWakeLockName,
+                                     &error))
+            qWarning() << "audio lease wake-lock release failed:" << error;
+        return;
+    }
+    qint64 latestExpiry = 0;
+    for (auto it = m_leases.constBegin(); it != m_leases.constEnd(); ++it)
+        latestExpiry = qMax(latestExpiry, it->expiresAtMs);
+    const int timeoutMs = static_cast<int>(
+        qMax<qint64>(1, latestExpiry - nowMs()) + kWakeLockMarginMs);
+    if (KernelWakeLock::acquire(m_wakeLockDirectory, kWakeLockName, timeoutMs,
+                                &error)) {
+        m_wakeLockHeld = true;
+    } else {
+        qWarning() << "audio lease wake-lock acquire failed:" << error;
+    }
 }
 
 // Unique bus names only: a well-known or "local-direct" caller has no
@@ -322,6 +364,7 @@ QJsonObject AudioLeaseManager::diagnostics() const
     result[QStringLiteral("detached_count")] = detached;
     result[QStringLiteral("max_leases")] = MAX_LEASES;
     result[QStringLiteral("requirement_held")] = m_requirementHeld;
+    result[QStringLiteral("wake_lock_held")] = m_wakeLockHeld;
     result[QStringLiteral("expiry_timer_active")] = m_expiryTimer.isActive();
     QJsonArray audit;
     for (const QJsonObject &event : m_auditEvents)

@@ -1362,6 +1362,12 @@ so a lease never turns off audio that a profile wants.
 - Nothing polls and no timer runs while there are no leases. With leases,
   one single-shot timer is armed for the earliest expiry (monotonic clock, so
   wall-clock changes cannot cut a lease short or extend it).
+- While any lease exists powerd also holds the timed kernel wake lock
+  `bolide_audio_lease` (`/sys/power/wake_lock`), refreshed on every acquire,
+  renew and release to the latest lease expiry plus 2 s. The system suspends
+  (`autosleep=mem`) whenever no wake lock is held, so without it playback with
+  the screen off would stall. The lock is dropped with the last lease, and a
+  holder that dies cannot keep the system awake past its lease TTL.
 - Starting audio is asynchronous: the acquire reply only confirms the lease and
   reports the current audio state. Poll `GetAudioLeaseState` until `audioReady`
   is `true` before playing.

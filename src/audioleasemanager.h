@@ -55,6 +55,12 @@ public:
     // Leases owned by a bus name are dropped when that name leaves the bus.
     void setBusConnection(const QDBusConnection &bus);
 
+    // Directory holding the kernel wake_lock/wake_unlock files; empty (the
+    // default) disables it. The system suspends whenever no wake lock is
+    // held (autosleep), so audio that has to keep playing with the screen off
+    // needs one for as long as a lease exists.
+    void setWakeLockDirectory(const QString &directory);
+
     // Each call returns {ok, leaseId, ttlMs, state, reason}. state/reason are
     // the audio subsystem state; when ok is false, reason is the rejection.
     // The caller is recorded for diagnostics; renew/release do not require it
@@ -98,6 +104,7 @@ private:
     QJsonObject leaseToJson(const Lease &lease, qint64 nowMs) const;
     static qint64 nowMs();
     void releaseRequirementIfIdle();
+    void syncWakeLock();
     void scheduleExpiry();
     void watchCaller(const QString &caller);
     void unwatchCallerIfIdle(const QString &caller);
@@ -109,6 +116,8 @@ private:
     QMap<QString, Lease> m_leases;
     QTimer m_expiryTimer;
     bool m_requirementHeld = false;
+    QString m_wakeLockDirectory;
+    bool m_wakeLockHeld = false;
     QVector<QJsonObject> m_auditEvents;
 
     static constexpr int MAX_AUDIT_EVENTS = 128;

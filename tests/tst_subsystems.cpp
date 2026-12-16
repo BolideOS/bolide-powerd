@@ -482,6 +482,7 @@ private slots:
     void testRejectedLeaseCancelsSubsystemIntent();
     void testAudioLeaseAcquireAndReleaseDriveAudio();
     void testAudioLeaseRenewAndExpiry();
+    void testAudioLeaseHoldsKernelWakeLock();
     void testAudioLeaseRejectsInvalidArguments();
     void testAudioLeaseDetachedClampExpiryAndCrossSender();
     void testAudioLeaseDetachedSurvivesCallerLoss();
@@ -1725,6 +1726,71 @@ void TestSubsystems::testAudioLeaseRenewAndExpiry()
                  .value(QStringLiteral("ok")).toBool());
     QVERIFY(!audio.release(QStringLiteral("client"), id)
                  .value(QStringLiteral("ok")).toBool());
+}
+
+void TestSubsystems::testAudioLeaseHoldsKernelWakeLock()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto touch = [&dir](const char *name) {
+        QFile file(dir.filePath(QString::fromLatin1(name)));
+        return file.open(QIODevice::WriteOnly);
+    };
+    const auto contents = [&dir](const char *name) {
+        QFile file(dir.filePath(QString::fromLatin1(name)));
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    QVERIFY(touch("wake_lock"));
+    QVERIFY(touch("wake_unlock"));
+
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+    audio.setWakeLockDirectory(dir.path());
+    QVERIFY(contents("wake_lock").isEmpty());
+    QVERIFY(!audio.diagnostics().value(QStringLiteral("wake_lock_held"))
+                 .toBool());
+
+    // A lease takes a timed lock that outlives the lease by a margin.
+    const QJsonObject first = audio.acquire(
+        QStringLiteral("client"), QStringLiteral("music"), 30000);
+    const QString firstId = first.value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!firstId.isEmpty());
+    QVERIFY(audio.diagnostics().value(QStringLiteral("wake_lock_held"))
+                 .toBool());
+    const QList<QByteArray> held = contents("wake_lock").split(' ');
+    QCOMPARE(held.size(), 2);
+    QCOMPARE(held.at(0), QByteArray("bolide_audio_lease"));
+    const qint64 heldMs = held.at(1).toLongLong() / 1000000;
+    QVERIFY(heldMs > 30000 && heldMs <= 33000);
+
+    // Renewing extends it to the latest expiry among all leases.
+    const QJsonObject second = audio.acquire(
+        QStringLiteral("client"), QStringLiteral("alarm"), 120000);
+    const QString secondId = second.value(QStringLiteral("leaseId")).toString();
+    QVERIFY(contents("wake_lock").split(' ').at(1).toLongLong() / 1000000 >
+            120000);
+
+    // It stays held until the last lease is gone.
+    QVERIFY(audio.release(QStringLiteral("client"), secondId)
+                 .value(QStringLiteral("ok")).toBool());
+    QVERIFY(contents("wake_unlock").isEmpty());
+    QVERIFY(audio.release(QStringLiteral("client"), firstId)
+                 .value(QStringLiteral("ok")).toBool());
+    QCOMPARE(contents("wake_unlock"), QByteArray("bolide_audio_lease"));
+    QVERIFY(!audio.diagnostics().value(QStringLiteral("wake_lock_held"))
+                 .toBool());
+
+    // An expired lease drops it as well.
+    const QString expiring = audio.acquire(
+        QStringLiteral("client"), QStringLiteral("alarm"), 1000)
+        .value(QStringLiteral("leaseId")).toString();
+    QVERIFY(audio.diagnostics().value(QStringLiteral("wake_lock_held"))
+                 .toBool());
+    audio.m_leases[expiring].expiresAtMs = AudioLeaseManager::nowMs() - 1;
+    audio.expireLeases();
+    QVERIFY(!audio.diagnostics().value(QStringLiteral("wake_lock_held"))
+                 .toBool());
 }
 
 void TestSubsystems::testAudioLeaseRejectsInvalidArguments()

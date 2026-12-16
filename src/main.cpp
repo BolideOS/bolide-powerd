@@ -451,6 +451,7 @@ int main(int argc, char *argv[])
         return 1;
     }
     audioLeases.setBusConnection(bus);
+    audioLeases.setWakeLockDirectory(QStringLiteral("/sys/power"));
 
     DBusInterface dbusIface(&profileManager, &batteryMonitor, &healthMonitor,
                             &healthStore, &sensorLeases, &subsystems,
