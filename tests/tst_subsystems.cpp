@@ -491,6 +491,9 @@ private slots:
     void testAudioLeaseLeavesProfileAudioRunning();
     void testAudioLeaseDroppedWhenCallerVanishes();
     void testAudioLeaseAuditRingIsBounded();
+    void testAudioIdleWatchdogRevokesIdleLeases();
+    void testAudioIdleWatchdogOnlyTrustsAFullIdleStretch();
+    void testAudioIdleWatchdogSparesAlarmsAndIsOffWithoutProbe();
     void testSensorRouterClearsPreexistingStateBeforeLeases();
     void testProfileReapplyKeepsActiveSensorLeases();
     void testSensorRouterRejectsFailedReplay();
@@ -2222,6 +2225,187 @@ void TestSubsystems::testAudioLeaseAuditRingIsBounded()
     QTRY_VERIFY_WITH_TIMEOUT(
         !controller.isTransitioning() &&
             controller.m_intendedRequirements.isEmpty(), 5000);
+}
+
+void TestSubsystems::testAudioIdleWatchdogRevokesIdleLeases()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QFile(dir.filePath(QStringLiteral("wake_lock"))).open(QIODevice::WriteOnly);
+    QFile(dir.filePath(QStringLiteral("wake_unlock")))
+        .open(QIODevice::WriteOnly);
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+    audio.setWakeLockDirectory(dir.path());
+    AudioLeaseManager::Activity answer = AudioLeaseManager::Activity::Idle;
+    int probes = 0;
+    audio.setActivityProbe(
+        [&answer, &probes](AudioLeaseManager::ActivityReport report) {
+            ++probes;
+            report(answer);
+        });
+
+    // No lease, no timer: an idle system pays nothing for the watchdog.
+    QVERIFY(!audio.m_idleTimer.isActive());
+
+    const QString id = audio.acquire(QStringLiteral("client"),
+                                     QStringLiteral("music"), 90000)
+        .value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!id.isEmpty());
+    QVERIFY(audio.m_idleTimer.isActive());
+
+    // Idle, but not for a minute yet.
+    audio.pollIdle();
+    QCOMPARE(probes, 1);
+    QVERIFY(audio.hasLease(id));
+
+    // The client keeps renewing, which must not count as use.
+    audio.m_idleSinceMs = AudioLeaseManager::nowMs() - 30000;
+    QVERIFY(audio.renew(QStringLiteral("client"), id, 90000)
+                 .value(QStringLiteral("ok")).toBool());
+    audio.pollIdle();
+    QVERIFY(audio.hasLease(id));
+    audio.m_idleSinceMs = AudioLeaseManager::nowMs() - 61000;
+    QSignalSpy revoked(&audio, &AudioLeaseManager::leaseRevoked);
+    audio.pollIdle();
+
+    QVERIFY(!audio.hasLease(id));
+    QCOMPARE(revoked.count(), 1);
+    QCOMPARE(revoked.first().at(0).toString(), id);
+    QVERIFY(!audio.m_idleTimer.isActive());
+    QVERIFY(!audio.m_requirementHeld);
+    QVERIFY(!audio.m_wakeLockHeld);
+    QVERIFY(!audio.m_expiryTimer.isActive());
+    QTRY_VERIFY_WITH_TIMEOUT(controller.m_intendedRequirements.isEmpty(), 5000);
+
+    // The client is told why, so it does not just acquire again.
+    const QJsonObject refused =
+        audio.renew(QStringLiteral("client"), id, 90000);
+    QVERIFY(!refused.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(refused.value(QStringLiteral("reason")).toString(),
+             QStringLiteral("idle-revoked"));
+    QCOMPARE(audio.renew(QStringLiteral("client"), QStringLiteral("nope"),
+                         90000).value(QStringLiteral("reason")).toString(),
+             QStringLiteral("unknown-lease"));
+
+    const QJsonObject diagnostics = audio.diagnostics();
+    const QJsonObject watchdog =
+        diagnostics.value(QStringLiteral("idle_watchdog")).toObject();
+    QCOMPARE(watchdog.value(QStringLiteral("revocations")).toInt(), 1);
+    QCOMPARE(watchdog.value(QStringLiteral("last_probe")).toString(),
+             QStringLiteral("idle"));
+    bool audited = false;
+    for (const QJsonValue &event :
+         diagnostics.value(QStringLiteral("audit")).toArray())
+        audited |= event.toObject().value(QStringLiteral("event")).toString() ==
+            QLatin1String("idle-revoked");
+    QVERIFY(audited);
+
+    // A later request starts a fresh clock.
+    answer = AudioLeaseManager::Activity::Idle;
+    const QString again = audio.acquire(QStringLiteral("client"),
+                                        QStringLiteral("music"), 90000)
+        .value(QStringLiteral("leaseId")).toString();
+    audio.pollIdle();
+    QVERIFY(audio.hasLease(again));
+}
+
+void TestSubsystems::testAudioIdleWatchdogOnlyTrustsAFullIdleStretch()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+    AudioLeaseManager::Activity answer = AudioLeaseManager::Activity::Active;
+    audio.setActivityProbe(
+        [&answer](AudioLeaseManager::ActivityReport report) {
+            report(answer);
+        });
+    const QString id = audio.acquire(QStringLiteral("client"),
+                                     QStringLiteral("music"), 90000)
+        .value(QStringLiteral("leaseId")).toString();
+
+    // Playing keeps restarting the clock, however old it was.
+    audio.m_idleSinceMs = AudioLeaseManager::nowMs() - 600000;
+    audio.pollIdle();
+    QVERIFY(audio.hasLease(id));
+    QVERIFY(AudioLeaseManager::nowMs() - audio.m_idleSinceMs < 5000);
+
+    // A probe that cannot tell never revokes and restarts the clock too, so an
+    // idle reading after the gap does not inherit the time before it.
+    answer = AudioLeaseManager::Activity::Unknown;
+    audio.m_idleSinceMs = AudioLeaseManager::nowMs() - 600000;
+    audio.pollIdle();
+    QVERIFY(audio.hasLease(id));
+    QCOMPARE(audio.diagnostics().value(QStringLiteral("idle_watchdog"))
+                 .toObject().value(QStringLiteral("last_probe")).toString(),
+             QStringLiteral("unknown"));
+    answer = AudioLeaseManager::Activity::Idle;
+    audio.pollIdle();
+    QVERIFY(audio.hasLease(id));
+
+    // A probe still in flight is not asked again.
+    int probes = 0;
+    AudioLeaseManager::ActivityReport pending;
+    audio.setActivityProbe(
+        [&pending, &probes](AudioLeaseManager::ActivityReport report) {
+            ++probes;
+            pending = report;
+        });
+    audio.pollIdle();
+    audio.pollIdle();
+    QCOMPARE(probes, 1);
+
+    // An answer that arrives after the last lease is gone is ignored.
+    QVERIFY(audio.release(QStringLiteral("client"), id)
+                 .value(QStringLiteral("ok")).toBool());
+    pending(AudioLeaseManager::Activity::Idle);
+    QVERIFY(!audio.m_idleTimer.isActive());
+}
+
+void TestSubsystems::testAudioIdleWatchdogSparesAlarmsAndIsOffWithoutProbe()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    AudioLeaseManager audio(&controller);
+
+    // Without a probe nothing is ever revoked and no timer runs.
+    const QString plain = audio.acquire(QStringLiteral("client"),
+                                        QStringLiteral("music"), 90000)
+        .value(QStringLiteral("leaseId")).toString();
+    QVERIFY(!audio.m_idleTimer.isActive());
+    QVERIFY(!audio.diagnostics().value(QStringLiteral("idle_watchdog"))
+                  .toObject().value(QStringLiteral("enabled")).toBool());
+    QVERIFY(audio.release(QStringLiteral("client"), plain)
+                 .value(QStringLiteral("ok")).toBool());
+
+    audio.setActivityProbe([](AudioLeaseManager::ActivityReport report) {
+        report(AudioLeaseManager::Activity::Idle);
+    });
+    const QString alarm = audio.acquireDetached(
+        QStringLiteral("script"), QStringLiteral("alarm"), 120000)
+        .value(QStringLiteral("leaseId")).toString();
+    const QString call = audio.acquire(QStringLiteral("client"),
+                                       QStringLiteral("call-incoming"), 90000)
+        .value(QStringLiteral("leaseId")).toString();
+    const QString music = audio.acquire(QStringLiteral("client"),
+                                        QStringLiteral("music"), 90000)
+        .value(QStringLiteral("leaseId")).toString();
+    QCOMPARE(audio.leaseCount(), 3);
+
+    // The idle music lease goes; the alarm and the call keep the stack up.
+    audio.m_idleSinceMs = AudioLeaseManager::nowMs() - 61000;
+    audio.pollIdle();
+    QVERIFY(!audio.hasLease(music));
+    QVERIFY(audio.hasLease(alarm));
+    QVERIFY(audio.hasLease(call));
+    QVERIFY(audio.m_requirementHeld);
+    QVERIFY(audio.m_idleTimer.isActive());
+
+    // With only exempt leases left, even a very old clock revokes nothing.
+    audio.m_idleSinceMs = AudioLeaseManager::nowMs() - 600000;
+    audio.pollIdle();
+    QCOMPARE(audio.leaseCount(), 2);
 }
 
 void TestSubsystems::testRejectedLeaseCancelsSubsystemIntent()

@@ -1434,6 +1434,22 @@ so a lease never turns off audio that a profile wants.
 - Starting audio is asynchronous: the acquire reply only confirms the lease and
   reports the current audio state. Poll `GetAudioLeaseState` until `audioReady`
   is `true` before playing.
+- **Idle watchdog.** A lease is a request, not proof that anything is
+  playing, and a client that keeps renewing (a paused player, a leaked grant)
+  would otherwise keep audio and the wake lock up forever. While leases exist
+  powerd polls every 15 s with `/usr/libexec/bolide-audio-activity`, which exits
+  0 when PulseAudio has a RUNNING sink or a non-monitor source, 1 when
+  PulseAudio is down or everything is idle, and anything else for "unknown". It
+  never starts PulseAudio. Only a full 60 s stretch of *idle* answers revokes
+  the leases; active and unknown answers reset the clock, and acquiring a lease
+  starts a fresh clock (renewing does not). Purposes starting with `alarm` or
+  `call` are exempt. A revoke is audited as `idle-revoked` with `idle_ms`, and
+  the holder's next renew returns `{"ok":false,"reason":"idle-revoked"}` (as
+  opposed to `unknown-lease`). Clients must treat that as "audio went back to
+  sleep", not as an error, and must not reacquire on their own: the next
+  user action acquires a new lease and audio comes back on demand. Without the
+  helper the watchdog is disabled. `GetCurrentState`/`GetSensorDiagnostics`
+  show it under `audio_lease.idle_watchdog`.
 
 Acquire/renew/release replies share one shape:
 
@@ -1444,6 +1460,7 @@ Acquire/renew/release replies share one shape:
 `state`/`reason` are the audio subsystem's current state. On failure `ok` is
 `false` and `reason` is one of `invalid-purpose`, `too-many-leases`,
 `caller-required`, `unknown-lease` (never existed, released or expired),
+`idle-revoked` (the idle watchdog took it back),
 `audio-requirement-rejected`, `audio-subsystem-unavailable` or
 `audio-lease-unavailable`.
 

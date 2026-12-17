@@ -6,9 +6,13 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QJsonArray>
+#include <QPointer>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
 #include <QUuid>
+
+#include <memory>
 
 namespace {
 const QString kOwner = QStringLiteral("audio-lease");
@@ -16,12 +20,16 @@ const QString kSubsystem = QStringLiteral("audio");
 const QByteArray kWakeLockName = QByteArrayLiteral("bolide_audio_lease");
 // Slack past the last expiry, so the lock never lapses before the lease does.
 constexpr int kWakeLockMarginMs = 2000;
+// The probe must never hang the watchdog; a slow answer counts as unknown.
+constexpr int kProbeTimeoutMs = 5000;
 }
 
 // qBound() binds these by reference, so C++14 needs a definition.
 constexpr int AudioLeaseManager::MIN_LEASE_TTL_MS;
 constexpr int AudioLeaseManager::MAX_LEASE_TTL_MS;
 constexpr int AudioLeaseManager::MAX_DETACHED_LEASE_TTL_MS;
+constexpr int AudioLeaseManager::DEFAULT_IDLE_TIMEOUT_MS;
+constexpr int AudioLeaseManager::DEFAULT_IDLE_POLL_MS;
 
 AudioLeaseManager::AudioLeaseManager(SubsystemController *subsystems,
                                      QObject *parent)
@@ -33,6 +41,10 @@ AudioLeaseManager::AudioLeaseManager(SubsystemController *subsystems,
     m_expiryTimer.setTimerType(Qt::CoarseTimer);
     connect(&m_expiryTimer, &QTimer::timeout,
             this, &AudioLeaseManager::expireLeases);
+    m_idleTimer.setTimerType(Qt::CoarseTimer);
+    m_idleTimer.setInterval(DEFAULT_IDLE_POLL_MS);
+    connect(&m_idleTimer, &QTimer::timeout,
+            this, &AudioLeaseManager::pollIdle);
     m_callerWatcher.setWatchMode(QDBusServiceWatcher::WatchForUnregistration);
     connect(&m_callerWatcher, &QDBusServiceWatcher::serviceUnregistered,
             this, &AudioLeaseManager::onCallerVanished);
@@ -41,6 +53,35 @@ AudioLeaseManager::AudioLeaseManager(SubsystemController *subsystems,
 void AudioLeaseManager::setBusConnection(const QDBusConnection &bus)
 {
     m_callerWatcher.setConnection(bus);
+}
+
+void AudioLeaseManager::setActivityHelper(const QString &program)
+{
+    m_activityHelper = program;
+    if (program.isEmpty()) {
+        setActivityProbe(ActivityProbe());
+        return;
+    }
+    setActivityProbe([this](ActivityReport report) {
+        runHelperProbe(std::move(report));
+    });
+}
+
+void AudioLeaseManager::setActivityProbe(ActivityProbe probe)
+{
+    m_activityProbe = std::move(probe);
+    m_idleTimer.stop();
+    syncIdleWatch();
+}
+
+void AudioLeaseManager::setIdleTimeoutMs(int ms)
+{
+    m_idleTimeoutMs = qMax(1, ms);
+}
+
+void AudioLeaseManager::setIdlePollMs(int ms)
+{
+    m_idleTimer.setInterval(qMax(1, ms));
 }
 
 void AudioLeaseManager::setWakeLockDirectory(const QString &directory)
@@ -134,6 +175,8 @@ QJsonObject AudioLeaseManager::create(
     lease.expiresAtMs = lease.acquiredAtMs + ttl;
     lease.detached = detached;
     m_leases.insert(lease.id, lease);
+    // Only a new request restarts the idle clock; renewing does not.
+    m_idleSinceMs = lease.acquiredAtMs;
     if (!detached)
         watchCaller(caller);
     scheduleExpiry();
@@ -152,8 +195,12 @@ QJsonObject AudioLeaseManager::renew(
     const QString leaseId = leaseIdArg.trimmed();
     expireLeases();
     auto it = m_leases.find(leaseId);
-    if (it == m_leases.end())
-        return reply(false, leaseId, 0, QStringLiteral("unknown-lease"));
+    if (it == m_leases.end()) {
+        return reply(false, leaseId, 0,
+                     m_revokedIds.contains(leaseId)
+                         ? QStringLiteral("idle-revoked")
+                         : QStringLiteral("unknown-lease"));
+    }
 
     const int ttl = qBound(MIN_LEASE_TTL_MS, ttlMs, maxTtlMs(it->detached));
     it->ttlMs = ttl;
@@ -262,6 +309,7 @@ void AudioLeaseManager::releaseRequirementIfIdle()
 void AudioLeaseManager::scheduleExpiry()
 {
     syncWakeLock();
+    syncIdleWatch();
     if (m_leases.isEmpty()) {
         m_expiryTimer.stop();
         return;
@@ -301,6 +349,161 @@ void AudioLeaseManager::syncWakeLock()
     } else {
         qWarning() << "audio lease wake-lock acquire failed:" << error;
     }
+}
+
+// Runs only while a lease exists, so an idle system has no extra timer.
+void AudioLeaseManager::syncIdleWatch()
+{
+    if (!m_activityProbe || m_leases.isEmpty()) {
+        m_idleTimer.stop();
+        m_probeInFlight = false;
+        ++m_probeGeneration;
+        return;
+    }
+    if (!m_idleTimer.isActive()) {
+        m_idleSinceMs = nowMs();
+        m_idleTimer.start();
+    }
+}
+
+void AudioLeaseManager::pollIdle()
+{
+    expireLeases();
+    if (m_leases.isEmpty() || !m_activityProbe || m_probeInFlight)
+        return;
+    m_probeInFlight = true;
+    const quint64 generation = ++m_probeGeneration;
+    QPointer<AudioLeaseManager> self(this);
+    m_activityProbe([self, generation](Activity activity) {
+        if (self)
+            self->onProbeResult(generation, activity);
+    });
+}
+
+void AudioLeaseManager::onProbeResult(quint64 generation, Activity activity)
+{
+    if (generation != m_probeGeneration)
+        return;
+    m_probeInFlight = false;
+    m_lastActivity = activityName(activity);
+    const qint64 now = nowMs();
+    if (activity != Activity::Idle) {
+        // Not being able to tell is never grounds to cut sound off, and the
+        // idle stretch has to be seen end to end.
+        if (activity == Activity::Unknown && m_lastProbeKnown) {
+            recordAudit(QStringLiteral("probe-unavailable"), QString());
+            qWarning() << "audio activity probe cannot tell; idle watchdog paused";
+        }
+        m_lastProbeKnown = activity != Activity::Unknown;
+        m_idleSinceMs = now;
+        return;
+    }
+    m_lastProbeKnown = true;
+    const qint64 idleMs = now - m_idleSinceMs;
+    if (idleMs >= m_idleTimeoutMs)
+        revokeIdleLeases(idleMs);
+}
+
+// An alarm that is ringing or a call must never be cut off; both have their
+// own way to end and a TTL that bounds them.
+bool AudioLeaseManager::exemptFromIdleRevoke(const QString &purpose)
+{
+    return purpose.startsWith(QLatin1String("alarm"), Qt::CaseInsensitive) ||
+        purpose.startsWith(QLatin1String("call"), Qt::CaseInsensitive);
+}
+
+void AudioLeaseManager::revokeIdleLeases(qint64 idleMs)
+{
+    QVector<Lease> revoked;
+    for (auto it = m_leases.begin(); it != m_leases.end();) {
+        if (!exemptFromIdleRevoke(it->purpose)) {
+            revoked.append(it.value());
+            it = m_leases.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    m_idleSinceMs = nowMs();
+    if (revoked.isEmpty())
+        return;
+
+    ++m_idleRevocations;
+    for (const Lease &lease : revoked) {
+        unwatchCallerIfIdle(lease.caller);
+        m_revokedIds.insert(lease.id, nowMs());
+        recordAudit(QStringLiteral("idle-revoked"), lease.id,
+                    {{QStringLiteral("caller"), lease.caller},
+                     {QStringLiteral("purpose"), lease.purpose},
+                     {QStringLiteral("detached"), lease.detached},
+                     {QStringLiteral("idle_ms"), static_cast<double>(idleMs)}});
+        qWarning() << "audio lease revoked after" << idleMs / 1000
+                   << "s with nothing playing:" << lease.purpose
+                   << lease.caller;
+    }
+    while (m_revokedIds.size() > MAX_REVOKED_LEASES) {
+        auto oldest = m_revokedIds.begin();
+        for (auto it = m_revokedIds.begin(); it != m_revokedIds.end(); ++it) {
+            if (it.value() < oldest.value())
+                oldest = it;
+        }
+        m_revokedIds.erase(oldest);
+    }
+    scheduleExpiry();
+    releaseRequirementIfIdle();
+    for (const Lease &lease : revoked)
+        emit leaseRevoked(lease.id, lease.purpose);
+    emit leasesChanged();
+}
+
+QString AudioLeaseManager::activityName(Activity activity)
+{
+    switch (activity) {
+    case Activity::Active:
+        return QStringLiteral("active");
+    case Activity::Idle:
+        return QStringLiteral("idle");
+    case Activity::Unknown:
+        break;
+    }
+    return QStringLiteral("unknown");
+}
+
+// The helper's exit status is the answer: 0 playing, 1 nothing playing,
+// anything else (or no answer in time) unknown.
+void AudioLeaseManager::runHelperProbe(ActivityReport report)
+{
+    auto *process = new QProcess(this);
+    const auto reported = std::make_shared<bool>(false);
+    const auto finish = [process, report, reported](Activity activity) {
+        if (*reported)
+            return;
+        *reported = true;
+        process->disconnect();
+        if (process->state() != QProcess::NotRunning)
+            process->kill();
+        process->deleteLater();
+        report(activity);
+    };
+    connect(process,
+            QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            process, [finish](int code, QProcess::ExitStatus status) {
+        if (status != QProcess::NormalExit)
+            finish(Activity::Unknown);
+        else if (code == 0)
+            finish(Activity::Active);
+        else if (code == 1)
+            finish(Activity::Idle);
+        else
+            finish(Activity::Unknown);
+    });
+    connect(process, &QProcess::errorOccurred, process,
+            [finish](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            finish(Activity::Unknown);
+    });
+    QTimer::singleShot(kProbeTimeoutMs, process,
+                       [finish] { finish(Activity::Unknown); });
+    process->start(m_activityHelper, QStringList());
 }
 
 // Unique bus names only: a well-known or "local-direct" caller has no
@@ -366,6 +569,16 @@ QJsonObject AudioLeaseManager::diagnostics() const
     result[QStringLiteral("requirement_held")] = m_requirementHeld;
     result[QStringLiteral("wake_lock_held")] = m_wakeLockHeld;
     result[QStringLiteral("expiry_timer_active")] = m_expiryTimer.isActive();
+    QJsonObject idle;
+    idle[QStringLiteral("enabled")] = static_cast<bool>(m_activityProbe);
+    idle[QStringLiteral("timeout_ms")] = m_idleTimeoutMs;
+    idle[QStringLiteral("poll_ms")] = m_idleTimer.interval();
+    idle[QStringLiteral("timer_active")] = m_idleTimer.isActive();
+    idle[QStringLiteral("last_probe")] = m_lastActivity;
+    idle[QStringLiteral("idle_for_ms")] = m_idleTimer.isActive()
+        ? static_cast<double>(qMax<qint64>(0, nowMs() - m_idleSinceMs)) : 0.0;
+    idle[QStringLiteral("revocations")] = m_idleRevocations;
+    result[QStringLiteral("idle_watchdog")] = idle;
     QJsonArray audit;
     for (const QJsonObject &event : m_auditEvents)
         audit.append(event);

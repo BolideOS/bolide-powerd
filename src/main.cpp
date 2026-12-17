@@ -464,6 +464,9 @@ int main(int argc, char *argv[])
     }
     audioLeases.setBusConnection(bus);
     audioLeases.setWakeLockDirectory(QStringLiteral("/sys/power"));
+    // Backstop for clients that keep renewing a lease nobody is using.
+    audioLeases.setActivityHelper(
+        QStringLiteral("/usr/libexec/bolide-audio-activity"));
     wakeLeases.setBusConnection(bus);
     wakeLeases.setWakeLockDirectory(QStringLiteral("/sys/power"));
 

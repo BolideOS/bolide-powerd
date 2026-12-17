@@ -10,6 +10,7 @@
 #include <QTimer>
 #include <QVector>
 
+#include <functional>
 class SubsystemController;
 
 // Expiring leases on the audio subsystem (ADSP, pulseaudio and ngfd). Audio is
@@ -28,6 +29,17 @@ class SubsystemController;
 // that needs audio keeps it after the last lease is gone. Nothing runs while
 // there are no leases: the single-shot expiry timer is armed only for the
 // earliest expiry of an existing lease, and there is no polling.
+//
+// A lease only says that a client is still alive, not that anything is
+// playing: a client that keeps renewing keeps the audio stack (and the wake
+// lock that blocks suspend) up for ever. So, while leases exist, an idle
+// watchdog asks a probe every IDLE_POLL_MS whether any stream is running.
+// After the probe has reported nothing running for the idle timeout, every
+// lease except an alarm or a call is revoked: the requirement and the wake lock
+// are dropped, and the lease's next renew is refused with "idle-revoked" so the
+// client gives up instead of acquiring again. A probe that cannot tell (helper
+// missing, PulseAudio not answering) never revokes. Only acquiring a lease
+// restarts the idle clock; renewing one does not.
 class AudioLeaseManager : public QObject
 {
     Q_OBJECT
@@ -48,9 +60,26 @@ public:
     static constexpr int MAX_DETACHED_LEASE_TTL_MS = 5 * 60 * 1000;
     static constexpr int MAX_LEASES = 8;
     static constexpr int MAX_PURPOSE_LENGTH = 64;
+    static constexpr int DEFAULT_IDLE_TIMEOUT_MS = 60 * 1000;
+    static constexpr int DEFAULT_IDLE_POLL_MS = 15 * 1000;
+    static constexpr int MAX_REVOKED_LEASES = 16;
+
+    enum class Activity { Active, Idle, Unknown };
+    using ActivityReport = std::function<void(Activity)>;
+    // Reports once, asynchronously or not, whether anything is playing or
+    // recording.
+    using ActivityProbe = std::function<void(ActivityReport)>;
 
     explicit AudioLeaseManager(SubsystemController *subsystems,
                                QObject *parent = nullptr);
+
+    // Turns the idle watchdog on. The helper prints nothing and exits 0 when a
+    // stream is running, 1 when none is, anything else when it cannot tell.
+    // Without a helper or a probe the watchdog is off.
+    void setActivityHelper(const QString &program);
+    void setActivityProbe(ActivityProbe probe);
+    void setIdleTimeoutMs(int ms);
+    void setIdlePollMs(int ms);
 
     // Leases owned by a bus name are dropped when that name leaves the bus.
     void setBusConnection(const QDBusConnection &bus);
@@ -86,10 +115,12 @@ public:
 signals:
     void leasesChanged();
     void leaseExpired(const QString &leaseId, const QString &purpose);
+    void leaseRevoked(const QString &leaseId, const QString &purpose);
 
 private slots:
     void expireLeases();
     void onCallerVanished(const QString &service);
+    void pollIdle();
 
 private:
     static bool validPurpose(const QString &purpose);
@@ -105,6 +136,12 @@ private:
     static qint64 nowMs();
     void releaseRequirementIfIdle();
     void syncWakeLock();
+    void syncIdleWatch();
+    void runHelperProbe(ActivityReport report);
+    void onProbeResult(quint64 generation, Activity activity);
+    void revokeIdleLeases(qint64 idleMs);
+    static bool exemptFromIdleRevoke(const QString &purpose);
+    static QString activityName(Activity activity);
     void scheduleExpiry();
     void watchCaller(const QString &caller);
     void unwatchCallerIfIdle(const QString &caller);
@@ -119,6 +156,19 @@ private:
     QString m_wakeLockDirectory;
     bool m_wakeLockHeld = false;
     QVector<QJsonObject> m_auditEvents;
+
+    ActivityProbe m_activityProbe;
+    QString m_activityHelper;
+    QTimer m_idleTimer;
+    int m_idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS;
+    qint64 m_idleSinceMs = 0;
+    bool m_probeInFlight = false;
+    quint64 m_probeGeneration = 0;
+    bool m_lastProbeKnown = true;
+    QString m_lastActivity = QStringLiteral("none");
+    int m_idleRevocations = 0;
+    // Ids revoked for idleness, so the client's next renew can be told why.
+    QMap<QString, qint64> m_revokedIds;
 
     static constexpr int MAX_AUDIT_EVENTS = 128;
     friend class TestSubsystems;
