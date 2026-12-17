@@ -4,6 +4,7 @@
 
 #include "audioleasemanager.h"
 #include "fakesensorcontroller.h"
+#include "monotonic.h"
 #include "radiocontroller.h"
 #include "sensorcontrollerrouter.h"
 #include "sensorleasemanager.h"
@@ -500,6 +501,9 @@ private slots:
     void testSensorRouterAcceptsLateDiscovery();
     void testRadioSyncWindowIsBoundedAndRetryable();
     void testRadioRequestedIgnoresProfileSyncState();
+    void testBleIdleShutdownSwitchesOffAnUnusedRadio();
+    void testBleIdleShutdownTrustsOnlyAFullIdleStretch();
+    void testBleIdleShutdownHoldsAWakeLockOnlyWhileCounting();
     void testAirplaneModeOverridesPolicyButNotManualRadios();
     void testAirplaneModePersistsAcrossRestart();
 };
@@ -2608,6 +2612,205 @@ void TestSubsystems::testRadioRequestedIgnoresProfileSyncState()
 
     QVERIFY(radio.setWifiState(false));
     QVERIFY(!radio.wifiRequested());
+}
+
+namespace {
+qint64 testNowMs()
+{
+    return monotonicNanoseconds() / 1000000;
+}
+}
+
+void TestSubsystems::testBleIdleShutdownSwitchesOffAnUnusedRadio()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    RadioController radio(&controller);
+    QSignalSpy shutdowns(&radio, &RadioController::bleIdleShutdown);
+    RadioController::BleActivity answer = RadioController::BleActivity::Idle;
+    int probes = 0;
+    radio.setBleActivityProbe(
+        [&answer, &probes](RadioController::BleActivityReport report) {
+            ++probes;
+            report(answer);
+        });
+
+    // No request, no timer: an idle system pays nothing for the watch.
+    QVERIFY(!radio.m_bleIdleTimer.isActive());
+    QVERIFY(radio.setBleState(true));
+    QVERIFY(radio.m_bleIdleTimer.isActive());
+
+    // Idle, but not for long enough yet.
+    QVERIFY(QMetaObject::invokeMethod(
+        &radio, "pollBleIdle", Qt::DirectConnection));
+    QCOMPARE(probes, 1);
+    QVERIFY(radio.bleRequested());
+    QCOMPARE(shutdowns.count(), 0);
+
+    radio.m_bleIdleSinceMs = testNowMs() - 121000;
+    QVERIFY(QMetaObject::invokeMethod(
+        &radio, "pollBleIdle", Qt::DirectConnection));
+    QVERIFY(!radio.bleRequested());
+    QCOMPARE(shutdowns.count(), 1);
+    QVERIFY(!radio.m_bleIdleTimer.isActive());
+    QTRY_VERIFY(!controller.isActive(QStringLiteral("bluetooth")));
+    QCOMPARE(radio.diagnostics().value(QStringLiteral("ble_idle")).toObject()
+                 .value(QStringLiteral("shutdowns")).toInt(), 1);
+
+    // Turning it on again starts a fresh countdown.
+    QVERIFY(radio.setBleState(true));
+    QVERIFY(radio.m_bleIdleTimer.isActive());
+    QVERIFY(radio.m_bleIdleSinceMs > testNowMs() - 1000);
+
+    // The user switching it off is not an idle shutdown.
+    QVERIFY(radio.setBleState(false));
+    QVERIFY(!radio.m_bleIdleTimer.isActive());
+    QCOMPARE(shutdowns.count(), 1);
+
+    // A profile's Bluetooth is not the user's request and is never cut.
+    RadioConfig config;
+    config.ble.state = RadioState::On;
+    QVERIFY(radio.applyConfig(config));
+    QVERIFY(!radio.m_bleIdleTimer.isActive());
+}
+
+void TestSubsystems::testBleIdleShutdownTrustsOnlyAFullIdleStretch()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    RadioController radio(&controller);
+    QSignalSpy shutdowns(&radio, &RadioController::bleIdleShutdown);
+    RadioController::BleActivity answer =
+        RadioController::BleActivity::Active;
+    bool busy = false;
+    radio.setBleBusyGuard([&busy] { return busy; });
+    radio.setBleActivityProbe(
+        [&answer](RadioController::BleActivityReport report) {
+            report(answer);
+        });
+    QVERIFY(radio.setBleState(true));
+    const auto poll = [&radio] {
+        QVERIFY(QMetaObject::invokeMethod(
+            &radio, "pollBleIdle", Qt::DirectConnection));
+    };
+    const auto expectStillOnAndClockReset = [&] {
+        poll();
+        QVERIFY(radio.bleRequested());
+        QCOMPARE(shutdowns.count(), 0);
+        QCOMPARE(radio.m_bleIdleSinceMs, qint64(-1));
+    };
+
+    // A connected device or discovery is use, however long the radio has
+    // been on.
+    radio.m_bleIdleSinceMs = testNowMs() - 600000;
+    expectStillOnAndClockReset();
+
+    // Not being able to tell is never grounds to cut it off.
+    answer = RadioController::BleActivity::Unknown;
+    radio.m_bleIdleSinceMs = testNowMs() - 600000;
+    expectStillOnAndClockReset();
+
+    // The idle stretch has to be seen end to end: the first idle answer
+    // after use starts the clock instead of finishing it.
+    answer = RadioController::BleActivity::Idle;
+    poll();
+    QVERIFY(radio.bleRequested());
+    QVERIFY(radio.m_bleIdleSinceMs >= 0);
+    QVERIFY(testNowMs() - radio.m_bleIdleSinceMs < 5000);
+
+    // An audio lease needs the radio even if the helper says idle.
+    busy = true;
+    radio.m_bleIdleSinceMs = testNowMs() - 600000;
+    expectStillOnAndClockReset();
+    busy = false;
+
+    // A reply that arrives after the radio went off is ignored.
+    RadioController::BleActivityReport late;
+    radio.setBleActivityProbe(
+        [&late](RadioController::BleActivityReport report) {
+            late = std::move(report);
+        });
+    QVERIFY(radio.setBleState(true));
+    poll();
+    QVERIFY(late);
+    QVERIFY(radio.setBleState(false));
+    late(RadioController::BleActivity::Idle);
+    QCOMPARE(shutdowns.count(), 0);
+    QCOMPARE(radio.m_bleIdleSinceMs, qint64(-1));
+
+    // Without a probe the idle shutdown is off.
+    radio.setBleActivityProbe(nullptr);
+    QVERIFY(radio.setBleState(true));
+    QVERIFY(!radio.m_bleIdleTimer.isActive());
+}
+
+void TestSubsystems::testBleIdleShutdownHoldsAWakeLockOnlyWhileCounting()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QFile(dir.filePath(QStringLiteral("wake_lock"))).open(QIODevice::WriteOnly);
+    QFile(dir.filePath(QStringLiteral("wake_unlock")))
+        .open(QIODevice::WriteOnly);
+    const auto contents = [&dir](const char *name) {
+        QFile file(dir.filePath(QString::fromLatin1(name)));
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    const auto held = [](RadioController &r) {
+        return r.diagnostics().value(QStringLiteral("ble_idle")).toObject()
+            .value(QStringLiteral("wake_lock_held")).toBool();
+    };
+
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    RadioController radio(&controller);
+    RadioController::BleActivity answer = RadioController::BleActivity::Idle;
+    radio.setBleWakeLockDirectory(dir.path());
+    radio.setBleActivityProbe(
+        [&answer](RadioController::BleActivityReport report) {
+            report(answer);
+        });
+    QVERIFY(contents("wake_lock").isEmpty());
+
+    // The system would suspend and freeze the countdown, so it is held up
+    // for the countdown: a timed lock that outlives the timeout.
+    QVERIFY(radio.setBleState(true));
+    QVERIFY(held(radio));
+    const QList<QByteArray> lock = contents("wake_lock").split(' ');
+    QCOMPARE(lock.size(), 2);
+    QCOMPARE(lock.at(0), QByteArray("bolide_ble_idle"));
+    const qint64 heldMs = lock.at(1).toLongLong() / 1000000;
+    QVERIFY(heldMs > RadioController::DEFAULT_BLE_IDLE_TIMEOUT_MS &&
+            heldMs <= RadioController::DEFAULT_BLE_IDLE_TIMEOUT_MS +
+                RadioController::DEFAULT_BLE_IDLE_POLL_MS + 3000);
+
+    // A radio in use needs no countdown, so it needs no lock.
+    answer = RadioController::BleActivity::Active;
+    QVERIFY(QMetaObject::invokeMethod(
+        &radio, "pollBleIdle", Qt::DirectConnection));
+    QVERIFY(!held(radio));
+    QCOMPARE(contents("wake_unlock"), QByteArray("bolide_ble_idle"));
+
+    // A cue that audio ended probes at once and rides out the window in
+    // which the speaker is still expected to drop its link.
+    QFile(dir.filePath(QStringLiteral("wake_unlock")))
+        .open(QIODevice::WriteOnly | QIODevice::Truncate);
+    radio.bleActivityMayHaveChanged();
+    QVERIFY(held(radio));
+    QVERIFY(QMetaObject::invokeMethod(
+        &radio, "pollBleIdle", Qt::DirectConnection));
+    QVERIFY(held(radio));
+    radio.m_bleKickUntilMs = testNowMs() - 1;
+    QVERIFY(QMetaObject::invokeMethod(
+        &radio, "pollBleIdle", Qt::DirectConnection));
+    QVERIFY(!held(radio));
+
+    // Switching the radio off, by whoever, drops the lock.
+    answer = RadioController::BleActivity::Idle;
+    QVERIFY(QMetaObject::invokeMethod(
+        &radio, "pollBleIdle", Qt::DirectConnection));
+    QVERIFY(held(radio));
+    QVERIFY(radio.setBleState(false));
+    QVERIFY(!held(radio));
 }
 
 void TestSubsystems::testRadioSyncWindowIsBoundedAndRetryable()

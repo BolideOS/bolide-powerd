@@ -470,6 +470,20 @@ int main(int argc, char *argv[])
     wakeLeases.setBusConnection(bus);
     wakeLeases.setWakeLockDirectory(QStringLiteral("/sys/power"));
 
+    // A Bluetooth radio the user switched on does not stay on for good: with
+    // no device connected, no discovery and no audio lease it goes off again.
+    radioController.setBleBusyGuard(
+        [&audioLeases] { return audioLeases.leaseCount() > 0; });
+    radioController.setBleWakeLockDirectory(QStringLiteral("/sys/power"));
+    radioController.setBleActivityHelper(
+        QStringLiteral("/usr/libexec/bolide-bluetooth-activity"));
+    // The speaker drops its link a little after the sound ends.
+    QObject::connect(&audioLeases, &AudioLeaseManager::leasesChanged,
+                     &radioController, [&audioLeases, &radioController] {
+        if (audioLeases.leaseCount() == 0)
+            radioController.bleActivityMayHaveChanged();
+    });
+
     DBusInterface dbusIface(&profileManager, &batteryMonitor, &healthMonitor,
                             &healthStore, &sensorLeases, &subsystems,
                             &workoutController, &userLifecycle,

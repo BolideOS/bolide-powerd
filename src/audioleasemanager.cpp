@@ -1,4 +1,5 @@
 #include "audioleasemanager.h"
+#include "helperprobe.h"
 #include "kernelwakelock.h"
 #include "monotonic.h"
 #include "subsystemcontroller.h"
@@ -7,12 +8,9 @@
 #include <QDebug>
 #include <QJsonArray>
 #include <QPointer>
-#include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
 #include <QUuid>
-
-#include <memory>
 
 namespace {
 const QString kOwner = QStringLiteral("audio-lease");
@@ -20,8 +18,6 @@ const QString kSubsystem = QStringLiteral("audio");
 const QByteArray kWakeLockName = QByteArrayLiteral("bolide_audio_lease");
 // Slack past the last expiry, so the lock never lapses before the lease does.
 constexpr int kWakeLockMarginMs = 2000;
-// The probe must never hang the watchdog; a slow answer counts as unknown.
-constexpr int kProbeTimeoutMs = 5000;
 }
 
 // qBound() binds these by reference, so C++14 needs a definition.
@@ -472,38 +468,20 @@ QString AudioLeaseManager::activityName(Activity activity)
 // anything else (or no answer in time) unknown.
 void AudioLeaseManager::runHelperProbe(ActivityReport report)
 {
-    auto *process = new QProcess(this);
-    const auto reported = std::make_shared<bool>(false);
-    const auto finish = [process, report, reported](Activity activity) {
-        if (*reported)
-            return;
-        *reported = true;
-        process->disconnect();
-        if (process->state() != QProcess::NotRunning)
-            process->kill();
-        process->deleteLater();
-        report(activity);
-    };
-    connect(process,
-            QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            process, [finish](int code, QProcess::ExitStatus status) {
-        if (status != QProcess::NormalExit)
-            finish(Activity::Unknown);
-        else if (code == 0)
-            finish(Activity::Active);
-        else if (code == 1)
-            finish(Activity::Idle);
-        else
-            finish(Activity::Unknown);
+    HelperProbe::run(this, m_activityHelper,
+                     [report](HelperProbe::Activity activity) {
+        switch (activity) {
+        case HelperProbe::Activity::Active:
+            report(Activity::Active);
+            break;
+        case HelperProbe::Activity::Idle:
+            report(Activity::Idle);
+            break;
+        case HelperProbe::Activity::Unknown:
+            report(Activity::Unknown);
+            break;
+        }
     });
-    connect(process, &QProcess::errorOccurred, process,
-            [finish](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart)
-            finish(Activity::Unknown);
-    });
-    QTimer::singleShot(kProbeTimeoutMs, process,
-                       [finish] { finish(Activity::Unknown); });
-    process->start(m_activityHelper, QStringList());
 }
 
 // Unique bus names only: a well-known or "local-direct" caller has no

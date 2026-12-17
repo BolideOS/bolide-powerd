@@ -207,6 +207,13 @@ MceCompatibilityBridge::MceCompatibilityBridge(
                 this,
                 &MceCompatibilityBridge::onChargerConnectedChanged);
     }
+    if (m_radios) {
+        // The idle shutdown turns the user's request off without a request
+        // from the shell, whose toggle has to follow it.
+        connect(m_radios, &RadioController::bleIdleShutdown, this, [this] {
+            emitSignal(QStringLiteral("radio_states_ind"), {radioStates()});
+        });
+    }
     m_bus.connect(
         QString(), QStringLiteral("/com/nokia/time"),
         QStringLiteral("com.nokia.time"), QStringLiteral("wakeup_event"),

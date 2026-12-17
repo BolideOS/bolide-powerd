@@ -24,6 +24,7 @@ set(POWERD_CORE_SOURCES
     mcedisplayadapter.cpp
     mcecompatibilitybridge.cpp
     kernelwakelock.cpp
+    helperprobe.cpp
     renderdisplaybackend.cpp
     belugapanelstate.cpp
     displaybrightness.cpp
@@ -60,6 +61,7 @@ set(POWERD_CORE_HEADERS
     mcedisplayadapter.h
     mcecompatibilitybridge.h
     kernelwakelock.h
+    helperprobe.h
     displaybackend.h
     renderdisplaybackend.h
     belugapanelstate.h
