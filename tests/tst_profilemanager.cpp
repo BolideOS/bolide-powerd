@@ -20,6 +20,8 @@ private slots:
     void testLoadDefaultProfiles();
     void testDefaultProfileCount();
     void testDefaultProfileIds();
+    void testPowerModeProfiles();
+    void testSavedWeekNameAndDescriptionMigrate();
     void testDefaultActiveProfile();
     void testDefaultWorkoutProfiles();
     
@@ -126,7 +128,7 @@ void TestProfileManager::testLoadDefaultProfiles()
 void TestProfileManager::testDefaultProfileCount()
 {
     m_manager->loadDefaultProfiles();
-    QCOMPARE(m_manager->profiles().size(), 10);
+    QCOMPARE(m_manager->profiles().size(), 13);
 }
 
 void TestProfileManager::testDefaultProfileIds()
@@ -135,6 +137,9 @@ void TestProfileManager::testDefaultProfileIds()
     
     QStringList expectedIds = {
         QStringLiteral("week"),
+        QStringLiteral("steps_only"),
+        QStringLiteral("time_only"),
+        QStringLiteral("workout"),
         QStringLiteral("hike_balanced"),
         QStringLiteral("max_battery"),
         QStringLiteral("ultra_saver_indoor"),
@@ -151,7 +156,100 @@ void TestProfileManager::testDefaultProfileIds()
         PowerProfile p = m_manager->profile(id);
         QVERIFY(p.isValid());
         QVERIFY(!p.name.isEmpty());
+        QVERIFY2(!p.description.isEmpty(),
+                 qPrintable(QStringLiteral("No description: ") + id));
     }
+}
+
+void TestProfileManager::testPowerModeProfiles()
+{
+    m_manager->loadDefaultProfiles();
+
+    const PowerProfile normal =
+        m_manager->profile(QStringLiteral("week"));
+    QCOMPARE(normal.name, QStringLiteral("Normal"));
+    QVERIFY(normal.sampling.heart_rate.mode !=
+            ProfileSamplingMode::Off);
+    QVERIFY(normal.sampling.step_counter.mode !=
+            ProfileSamplingMode::Off);
+
+    const PowerProfile steps =
+        m_manager->profile(QStringLiteral("steps_only"));
+    QCOMPARE(steps.sampling.heart_rate.mode,
+             ProfileSamplingMode::Off);
+    QVERIFY(steps.sampling.step_counter.mode !=
+            ProfileSamplingMode::Off);
+    QVERIFY(steps.features.dedicated_step_counter);
+    QCOMPARE(steps.sensors.heart_rate, SensorMode::Off);
+    QCOMPARE(steps.sensors.gps, GpsMode::Off);
+
+    const PowerProfile time =
+        m_manager->profile(QStringLiteral("time_only"));
+    QCOMPARE(time.sampling.heart_rate.mode, ProfileSamplingMode::Off);
+    QCOMPARE(time.sampling.step_counter.mode,
+             ProfileSamplingMode::Off);
+    QCOMPARE(time.sensors.accelerometer, SensorMode::Off);
+    QCOMPARE(time.sensors.heart_rate, SensorMode::Off);
+    QCOMPARE(time.sensors.gps, GpsMode::Off);
+    QCOMPARE(time.radios.ble.state, RadioState::Off);
+    QVERIFY(!time.system.tilt_to_wake);
+
+    const PowerProfile workout =
+        m_manager->profile(QStringLiteral("workout"));
+    QCOMPARE(workout.sensors.gps, GpsMode::Continuous);
+    QCOMPARE(workout.sensors.barometer, BaroMode::High);
+    QCOMPARE(workout.sensors.heart_rate, SensorMode::High);
+    QVERIFY(workout.sampling.heart_rate.mode !=
+            ProfileSamplingMode::Off);
+}
+
+void TestProfileManager::testSavedWeekNameAndDescriptionMigrate()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    ProfileManager defaults(dir.path());
+    defaults.loadDefaultProfiles();
+    QVERIFY(defaults.saveProfiles());
+
+    QFile file(dir.filePath(QStringLiteral("profiles.json")));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QJsonObject root =
+        QJsonDocument::fromJson(file.readAll()).object();
+    file.close();
+    QJsonArray profiles;
+    for (const QJsonValue &value :
+         root.value(QStringLiteral("profiles")).toArray()) {
+        QJsonObject profile = value.toObject();
+        const QString id =
+            profile.value(QStringLiteral("id")).toString();
+        if (id == QLatin1String("week")) {
+            profile[QStringLiteral("name")] = QStringLiteral("Week");
+            profile.remove(QStringLiteral("description"));
+        } else if (id == QLatin1String("health_indoor")) {
+            profile[QStringLiteral("name")] =
+                QStringLiteral("My Indoor");
+            profile.remove(QStringLiteral("description"));
+        }
+        profiles.append(profile);
+    }
+    root[QStringLiteral("profiles")] = profiles;
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    file.close();
+
+    ProfileManager reopened(dir.path());
+    QVERIFY(reopened.loadProfiles());
+    const PowerProfile week =
+        reopened.profile(QStringLiteral("week"));
+    QCOMPARE(week.name, QStringLiteral("Normal"));
+    QVERIFY(!week.description.isEmpty());
+    const PowerProfile indoor =
+        reopened.profile(QStringLiteral("health_indoor"));
+    QCOMPARE(indoor.name, QStringLiteral("My Indoor"));
+    QVERIFY(!indoor.description.isEmpty());
+    QVERIFY(reopened.hasProfile(QStringLiteral("steps_only")));
+    QVERIFY(reopened.hasProfile(QStringLiteral("time_only")));
+    QVERIFY(reopened.hasProfile(QStringLiteral("workout")));
 }
 
 void TestProfileManager::testDefaultActiveProfile()
@@ -202,6 +300,16 @@ void TestProfileManager::testDefaultWorkoutProfiles()
              QStringLiteral("hike_balanced"));
     QVERIFY(workouts.value(QStringLiteral("hiking")).isEmpty());
     QCOMPARE(workouts.value(QStringLiteral("ultra_hike")), QStringLiteral("ultra_saver_outdoor"));
+
+    // Every workout type the fitness app offers must have a power mode.
+    for (const QString &type : {QStringLiteral("indoor_run"),
+                                QStringLiteral("swimming"),
+                                QStringLiteral("strength"),
+                                QStringLiteral("yoga"),
+                                QStringLiteral("other")}) {
+        QVERIFY2(m_manager->hasProfile(workouts.value(type)),
+                 qPrintable(QStringLiteral("Unmapped workout: ") + type));
+    }
 }
 
 // ─── CRUD Operations ────────────────────────────────────────────────────────
@@ -469,7 +577,7 @@ void TestProfileManager::testSaveAndLoadProfiles()
     QVERIFY(newManager->loadProfiles());
     
     // Verify loaded state
-    QCOMPARE(newManager->profiles().size(), 12);
+    QCOMPARE(newManager->profiles().size(), 15);
     QVERIFY(newManager->hasProfile(QStringLiteral("p1")));
     QVERIFY(newManager->hasProfile(QStringLiteral("p2")));
     QCOMPARE(newManager->activeProfileId(), QStringLiteral("p2"));
@@ -557,7 +665,7 @@ void TestProfileManager::testMissingBuiltinsMergeWithoutDuplicates()
 
     ProfileManager reopened(m_tempDir->path());
     QVERIFY(reopened.loadProfiles());
-    QCOMPARE(reopened.profiles().size(), 11);
+    QCOMPARE(reopened.profiles().size(), 14);
     QCOMPARE(reopened.profile(QStringLiteral("week")).name,
              QStringLiteral("Customized Week"));
     QCOMPARE(reopened.activeProfileId(), QStringLiteral("custom"));
@@ -695,7 +803,7 @@ void TestProfileManager::testLoadFromNonExistentFile()
 {
     // Loading from empty directory should fall back to defaults
     QVERIFY(m_manager->loadProfiles());
-    QCOMPARE(m_manager->profiles().size(), 10); // Default profiles
+    QCOMPARE(m_manager->profiles().size(), 13); // Default profiles
     QCOMPARE(m_manager->activeProfileId(), QStringLiteral("week"));
 }
 
@@ -710,7 +818,7 @@ void TestProfileManager::testLoadInvalidJson()
     
     // Should fall back to defaults
     QVERIFY(!m_manager->loadProfiles()); // Returns false but loads defaults
-    QCOMPARE(m_manager->profiles().size(), 10);
+    QCOMPARE(m_manager->profiles().size(), 13);
 }
 
 void TestProfileManager::testLoadWithMissingActiveProfile()

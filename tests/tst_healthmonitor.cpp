@@ -27,6 +27,7 @@ private slots:
     void testTenMinuteHealthWakeCoalescesStepRecovery();
     void testTenMinuteWakeFailureFlushesWithoutRetry();
     void testTenMinuteWakeUnavailableIsExplicit();
+    void testProfilePolicyLimitsWithoutChangingSavedSettings();
     void testStaleHeartRateDeduplication();
     void testTenMinuteBurstReleasesLease();
     void testTenMinuteNoContactKeepsTenMinuteCadence();
@@ -323,6 +324,60 @@ void TestHealthMonitor::testTenMinuteWakeUnavailableIsExplicit()
              QStringLiteral("ten_minute_burst"));
     QVERIFY(monitor.settings().steps.enabled);
     QCOMPARE(leases.leaseCount(QStringLiteral("step_count")), 1);
+    monitor.stop();
+}
+
+void TestHealthMonitor::testProfilePolicyLimitsWithoutChangingSavedSettings()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    HealthStore store(dir.filePath(QStringLiteral("health.db")));
+    FakeSensorController controller;
+    controller.available
+        << QStringLiteral("heart_rate")
+        << QStringLiteral("step_count");
+    SensorLeaseManager leases(&controller);
+    HealthMonitor monitor(&store, &controller, &leases, dir.path());
+    HealthSettings saved = monitor.settings();
+    saved.retentionDays = 41;
+    QVERIFY(monitor.setSettings(saved));
+    monitor.start();
+    QVERIFY(monitor.m_stepTimer->isActive());
+    QCOMPARE(leases.leaseCount(QStringLiteral("step_count")), 1);
+
+    QFile file(dir.filePath(QStringLiteral("health_settings.json")));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QByteArray savedFile = file.readAll();
+    file.close();
+
+    // Steps only: heart rate stops, steps keep counting.
+    monitor.setProfilePolicy(false, true);
+    QVERIFY(monitor.settings().heartRate.enabled);
+    QVERIFY(!monitor.effectiveSettings().heartRate.enabled);
+    QVERIFY(monitor.effectiveSettings().steps.enabled);
+    QVERIFY(monitor.m_stepTimer->isActive());
+    QCOMPARE(leases.leaseCount(QStringLiteral("step_count")), 1);
+
+    // Time only: nothing is sampled, and the steps lease is released.
+    monitor.setProfilePolicy(false, false);
+    QVERIFY(monitor.settings().steps.enabled);
+    QVERIFY(!monitor.effectiveSettings().steps.enabled);
+    QVERIFY(!monitor.m_stepTimer->isActive());
+    QCOMPARE(leases.leaseCount(QStringLiteral("step_count")), 0);
+    QCOMPARE(monitor.diagnostics().value(
+                 QStringLiteral("profile_steps_allowed")).toBool(), false);
+    QCOMPARE(monitor.settings().retentionDays, 41);
+
+    // Leaving the profile restores what the user saved.
+    monitor.setProfilePolicy(true, true);
+    QVERIFY(monitor.effectiveSettings().heartRate.enabled);
+    QVERIFY(monitor.effectiveSettings().steps.enabled);
+    QVERIFY(monitor.m_stepTimer->isActive());
+    QCOMPARE(leases.leaseCount(QStringLiteral("step_count")), 1);
+
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), savedFile);
+    file.close();
     monitor.stop();
 }
 

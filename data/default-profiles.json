@@ -2,17 +2,23 @@
     "active_profile": "week",
     "workout_profiles": {
         "treadmill": "health_indoor",
+        "indoor_run": "health_indoor",
         "outdoor_run": "health_outdoor",
         "cycling": "performance_outdoor",
         "hike": "hike_balanced",
-        "ultra_hike": "ultra_saver_outdoor"
+        "ultra_hike": "ultra_saver_outdoor",
+        "swimming": "health_indoor",
+        "strength": "health_indoor",
+        "yoga": "health_indoor",
+        "other": "health_indoor"
     },
     "profiles": [
         {
             "id": "week",
-            "name": "Week",
+            "name": "Normal",
             "icon": "ios-calendar",
             "color": "#4CAF50",
+            "description": "Everyday wear. Steps, and heart rate every 10 minutes. Lasts about a week.",
             "builtin": true,
             "sensors": {
                 "accelerometer": "off",
@@ -68,10 +74,180 @@
             }
         },
         {
+            "id": "steps_only",
+            "name": "Steps only",
+            "icon": "ios-walk",
+            "color": "#26A69A",
+            "description": "Counts steps only. Heart rate and all other sensors are off.",
+            "builtin": true,
+            "sensors": {
+                "accelerometer": "off",
+                "gyroscope": "off",
+                "heart_rate": "off",
+                "hrv": "off",
+                "spo2": "off",
+                "barometer": "off",
+                "compass": "off",
+                "ambient_light": "off",
+                "gps": "off"
+            },
+            "sampling": {
+                "heart_rate": {
+                    "mode": "off",
+                    "interval_minutes": 10
+                },
+                "step_counter": {
+                    "mode": "profile",
+                    "interval_minutes": 10
+                }
+            },
+            "features": {
+                "dedicated_step_counter": true
+            },
+            "radios": {
+                "ble": { "state": "off" },
+                "wifi": { "state": "off" },
+                "lte": { "state": "off" },
+                "nfc": { "state": "off" }
+            },
+            "system": {
+                "background_sync": "off",
+                "always_on_display": false,
+                "tilt_to_wake": false
+            },
+            "cpu": {
+                "governor": "schedutil",
+                "max_cores": 1,
+                "screen_boost": true
+            },
+            "processes": {
+                "audio_enabled": false,
+                "pulseaudio": "stopped",
+                "btsyncd": "stopped",
+                "sensorfwd": "auto",
+                "mce": "auto"
+            },
+            "automation": {
+                "battery_rules": [],
+                "time_rules": [],
+                "workout_profiles": {}
+            }
+        },
+        {
+            "id": "time_only",
+            "name": "Time only",
+            "icon": "ios-time",
+            "color": "#607D8B",
+            "description": "Just the clock. Steps, heart rate and every sensor are off.",
+            "builtin": true,
+            "sensors": {
+                "accelerometer": "off",
+                "gyroscope": "off",
+                "heart_rate": "off",
+                "hrv": "off",
+                "spo2": "off",
+                "barometer": "off",
+                "compass": "off",
+                "ambient_light": "off",
+                "gps": "off"
+            },
+            "sampling": {
+                "heart_rate": {
+                    "mode": "off",
+                    "interval_minutes": 10
+                },
+                "step_counter": {
+                    "mode": "off",
+                    "interval_minutes": 10
+                }
+            },
+            "features": {
+                "dedicated_step_counter": false
+            },
+            "radios": {
+                "ble": { "state": "off" },
+                "wifi": { "state": "off" },
+                "lte": { "state": "off" },
+                "nfc": { "state": "off" }
+            },
+            "system": {
+                "background_sync": "off",
+                "always_on_display": false,
+                "tilt_to_wake": false
+            },
+            "cpu": {
+                "governor": "schedutil",
+                "max_cores": 1,
+                "screen_boost": true
+            },
+            "processes": {
+                "audio_enabled": false,
+                "pulseaudio": "stopped",
+                "btsyncd": "stopped",
+                "sensorfwd": "auto",
+                "mce": "auto"
+            },
+            "automation": {
+                "battery_rules": [],
+                "time_rules": [],
+                "workout_profiles": {}
+            }
+        },
+        {
+            "id": "workout",
+            "name": "Workout",
+            "icon": "ios-run",
+            "color": "#FF5722",
+            "description": "Training. GPS, altimeter, heart rate and motion sensors on.",
+            "builtin": true,
+            "sensors": {
+                "accelerometer": "medium",
+                "gyroscope": "medium",
+                "heart_rate": "high",
+                "hrv": "off",
+                "spo2": "off",
+                "barometer": "high",
+                "compass": "on_demand",
+                "ambient_light": "low",
+                "gps": "continuous"
+            },
+            "radios": {
+                "ble": {
+                    "state": "on",
+                    "sync_mode": "manual"
+                },
+                "wifi": { "state": "off" },
+                "lte": { "state": "off" },
+                "nfc": { "state": "off" }
+            },
+            "system": {
+                "background_sync": "when_radios_on",
+                "always_on_display": false,
+                "tilt_to_wake": true
+            },
+            "cpu": {
+                "governor": "auto",
+                "max_cores": 0,
+                "screen_boost": true
+            },
+            "processes": {
+                "audio_enabled": true,
+                "pulseaudio": "auto",
+                "btsyncd": "auto",
+                "mce": "auto"
+            },
+            "automation": {
+                "battery_rules": [],
+                "time_rules": [],
+                "workout_profiles": {}
+            }
+        },
+        {
             "id": "hike_balanced",
             "name": "Hike Balanced",
-            "icon": "ios-hiking",
+            "icon": "ios-compass",
             "color": "#2E7D32",
+            "description": "Hiking. GPS, altitude and heart rate adapt to save power.",
             "builtin": true,
             "sensors": {
                 "accelerometer": "off",
@@ -118,6 +294,7 @@
             "name": "Maximum Battery",
             "icon": "ios-battery-dead",
             "color": "#424242",
+            "description": "Sensors and radios off. Steps and heart rate follow Health settings.",
             "builtin": true,
             "sensors": {
                 "accelerometer": "off",
@@ -163,6 +340,7 @@
             "name": "Ultra Saver – Indoor",
             "icon": "ios-battery-dead",
             "color": "#9E9E9E",
+            "description": "Indoor workouts at minimum power. No GPS.",
             "builtin": true,
             "sensors": {
                 "accelerometer": "low",
@@ -208,6 +386,7 @@
             "name": "Ultra Saver – Outdoor",
             "icon": "ios-battery-charging",
             "color": "#795548",
+            "description": "Long outdoor days. Periodic GPS, low heart-rate rate.",
             "builtin": true,
             "sensors": {
                 "accelerometer": "low",
@@ -258,6 +437,7 @@
             "name": "Health – Indoor",
             "icon": "ios-heart",
             "color": "#E91E63",
+            "description": "Indoor workouts. Fast heart rate, motion sensors, no GPS.",
             "builtin": true,
             "sensors": {
                 "accelerometer": "medium",
@@ -308,6 +488,7 @@
             "name": "Health – Outdoor",
             "icon": "ios-walk",
             "color": "#4CAF50",
+            "description": "Outdoor runs and walks. Continuous GPS and fast heart rate.",
             "builtin": true,
             "sensors": {
                 "accelerometer": "medium",
@@ -358,6 +539,7 @@
             "name": "Smartwatch – Indoor",
             "icon": "ios-watch",
             "color": "#2196F3",
+            "description": "Indoor smartwatch use. Always-on display, medium heart rate.",
             "builtin": true,
             "sensors": {
                 "accelerometer": "medium",
@@ -411,6 +593,7 @@
             "name": "Smartwatch – Outdoor",
             "icon": "ios-sunny",
             "color": "#FF9800",
+            "description": "Outdoor smartwatch use. Always-on display, periodic GPS.",
             "builtin": true,
             "sensors": {
                 "accelerometer": "medium",
@@ -459,6 +642,7 @@
             "name": "Performance – Outdoor",
             "icon": "ios-speedometer",
             "color": "#F44336",
+            "description": "Everything at maximum. GPS, altimeter, heart rate, SpO2, compass.",
             "builtin": true,
             "sensors": {
                 "accelerometer": "workout",

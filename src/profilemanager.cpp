@@ -289,10 +289,14 @@ bool ProfileManager::loadProfiles()
                     saved.sampling = profile.sampling;
                 if (profilesMissingFeatures.contains(profileKey))
                     saved.features = profile.features;
+                if (saved.builtin && saved.description.isEmpty())
+                    saved.description = profile.description;
                 if (profile.id == QLatin1String("week") &&
                     saved.builtin) {
                     saved.cpu.screen_boost =
                         profile.cpu.screen_boost;
+                    if (saved.name == QLatin1String("Week"))
+                        saved.name = profile.name;
                 }
                 break;
             }

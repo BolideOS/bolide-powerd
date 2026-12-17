@@ -99,6 +99,7 @@ void BatteryMonitor::start()
     if (m_running)
         return;
     m_running = true;
+    adoptStaleInputSuspend();
     readBatteryLevel();
     readBatteryHealth();
     m_lastRecordedLevel = m_level;
@@ -1614,6 +1615,24 @@ void BatteryMonitor::enforceChargeLimit()
                     << "% <= " << (m_chargeLimitPercent - CHARGE_LIMIT_HYSTERESIS)
                     << "%), charging resumed";
         }
+    }
+}
+
+// A crashed powerd can leave input_suspend=1 behind. Take ownership of it so
+// the limit logic (or a disabled limit) releases the charger again.
+void BatteryMonitor::adoptStaleInputSuspend()
+{
+    if (m_inputSuspendPath.isEmpty() || m_chargingSuspended)
+        return;
+    QFile f(m_inputSuspendPath);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text) ||
+        f.readAll().trimmed() != "1")
+        return;
+    f.close();
+    m_chargingSuspended = true;
+    if (!m_chargeLimitEnabled && writeInputSuspend(false)) {
+        m_chargingSuspended = false;
+        qInfo() << "BatteryMonitor: Cleared stale charger suspend";
     }
 }
 

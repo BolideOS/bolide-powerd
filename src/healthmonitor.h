@@ -106,8 +106,18 @@ public:
     StopResult stop();
 
     // Settings
-    HealthSettings settings() const { return m_settings; }
+    // The persisted, user-edited settings. The active profile's policy is
+    // layered on top without ever being written back to disk.
+    HealthSettings settings() const { return m_userSettings; }
+    // Saved settings with the active profile's policy applied.
+    HealthSettings effectiveSettings() const { return m_settings; }
     bool setSettings(const HealthSettings &settings);
+
+    // The active profile may switch background heart-rate or step logging off.
+    // This is applied over the saved settings and never persisted.
+    void setProfilePolicy(bool heartRateAllowed, bool stepsAllowed);
+    bool profileAllowsHeartRate() const { return m_profileHeartRateAllowed; }
+    bool profileAllowsSteps() const { return m_profileStepsAllowed; }
 
     // Called when active profile changes — recalculate effective sensor config
     void onProfileChanged(const SensorConfig &profileSensorConfig);
@@ -148,7 +158,8 @@ private slots:
 
 private:
     void loadSettings();
-    void applySettings(const HealthSettings &settings);
+    void applySettings(const HealthSettings &userSettings);
+    HealthSettings withProfilePolicy(const HealthSettings &settings) const;
     void configureActivityClassifier();
     QString settingsPath() const;
     void refreshSettingsWatch();
@@ -218,7 +229,10 @@ private:
     BatteryMonitor *m_batteryMonitor;
     QString m_configDir;
 
-    HealthSettings m_settings;
+    HealthSettings m_settings;      // effective: saved settings + profile policy
+    HealthSettings m_userSettings;  // as saved by the user
+    bool m_profileHeartRateAllowed = true;
+    bool m_profileStepsAllowed = true;
     QFileSystemWatcher m_settingsWatcher;
     QTimer m_settingsReloadTimer;
     QString m_settingsReloadFault;

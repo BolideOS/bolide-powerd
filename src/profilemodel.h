@@ -168,7 +168,9 @@ inline GpsMode gpsModeFromString(const QString &s)
     return GpsMode::Off;
 }
 
-enum class ProfileSamplingMode { Profile, TenMinuteBurst };
+// Off suppresses the background logger for that metric while the profile is
+// active; Profile and TenMinuteBurst defer to the persisted health settings.
+enum class ProfileSamplingMode { Profile, TenMinuteBurst, Off };
 
 inline QString profileSamplingModeToString(ProfileSamplingMode mode)
 {
@@ -177,6 +179,8 @@ inline QString profileSamplingModeToString(ProfileSamplingMode mode)
         return QStringLiteral("profile");
     case ProfileSamplingMode::TenMinuteBurst:
         return QStringLiteral("ten_minute_burst");
+    case ProfileSamplingMode::Off:
+        return QStringLiteral("off");
     }
     return QStringLiteral("profile");
 }
@@ -189,6 +193,8 @@ inline ProfileSamplingMode profileSamplingModeFromString(
         mode == QLatin1String("10m_burst")) {
         return ProfileSamplingMode::TenMinuteBurst;
     }
+    if (mode == QLatin1String("off"))
+        return ProfileSamplingMode::Off;
     if (mode != QLatin1String("profile") && !mode.isEmpty()) {
         qWarning("Unknown ProfileSamplingMode '%s', defaulting to Profile",
                  qPrintable(value));
@@ -502,6 +508,9 @@ public:
     QString          name;
     QString          icon;
     QString          color;
+    // Optional one-line summary shown by the profile pickers. Display-only,
+    // so it does not take part in equality.
+    QString          description;
     bool             builtin = false;
     SensorConfig     sensors;
     ProfileSamplingConfig sampling;

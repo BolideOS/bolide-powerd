@@ -880,8 +880,34 @@ bool HealthMonitor::setSettings(const HealthSettings &settings)
     return true;
 }
 
-void HealthMonitor::applySettings(const HealthSettings &settings)
+HealthSettings HealthMonitor::withProfilePolicy(
+    const HealthSettings &saved) const
 {
+    HealthSettings effective = saved;
+    if (!m_profileHeartRateAllowed) {
+        effective.heartRate.enabled = false;
+        effective.hrv.enabled = false;
+        effective.spo2.enabled = false;
+    }
+    if (!m_profileStepsAllowed)
+        effective.steps.enabled = false;
+    return effective;
+}
+
+void HealthMonitor::setProfilePolicy(bool heartRateAllowed, bool stepsAllowed)
+{
+    if (m_profileHeartRateAllowed == heartRateAllowed &&
+        m_profileStepsAllowed == stepsAllowed)
+        return;
+    m_profileHeartRateAllowed = heartRateAllowed;
+    m_profileStepsAllowed = stepsAllowed;
+    applySettings(m_userSettings);
+}
+
+void HealthMonitor::applySettings(const HealthSettings &userSettings)
+{
+    m_userSettings = userSettings;
+    const HealthSettings settings = withProfilePolicy(userSettings);
     if (m_settings.toJson() == settings.toJson())
         return;
     const bool wasEnabled = m_settings.enabled;
@@ -2889,6 +2915,9 @@ QJsonObject HealthMonitor::diagnostics() const
 {
     QJsonObject result;
     result[QStringLiteral("enabled")] = m_settings.enabled;
+    result[QStringLiteral("profile_heart_rate_allowed")] =
+        m_profileHeartRateAllowed;
+    result[QStringLiteral("profile_steps_allowed")] = m_profileStepsAllowed;
     result[QStringLiteral("running")] = m_running;
     result[QStringLiteral("workout_active")] = m_workoutActive;
     result[QStringLiteral("hr_sampling_mode")] =
@@ -3113,10 +3142,11 @@ void HealthMonitor::loadSettings()
     const QFileInfo file(settingsPath());
     if (!file.exists() && !file.isSymLink())
         return;
-    if (!readHealthSettings(settingsPath(), m_settings, m_settingsReloadFault)) {
-        m_settings.enabled = false;
+    if (!readHealthSettings(settingsPath(), m_userSettings, m_settingsReloadFault)) {
+        m_userSettings.enabled = false;
         qWarning() << "HealthMonitor: Ignoring invalid health settings:" << m_settingsReloadFault;
     }
+    m_settings = withProfilePolicy(m_userSettings);
     configureActivityClassifier();
 }
 
@@ -3163,7 +3193,7 @@ void HealthMonitor::reloadSettings()
     if (!m_running)
         return;
     refreshSettingsWatch();
-    HealthSettings next = m_settings;
+    HealthSettings next = m_userSettings;
     QString fault;
     if (readHealthSettings(settingsPath(), next, fault)) {
         m_settingsReloadFault.clear();

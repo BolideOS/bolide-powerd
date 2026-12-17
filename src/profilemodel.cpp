@@ -432,6 +432,8 @@ QJsonObject PowerProfile::toJson() const
     o[QStringLiteral("name")]       = name;
     o[QStringLiteral("icon")]       = icon;
     o[QStringLiteral("color")]      = color;
+    if (!description.isEmpty())
+        o[QStringLiteral("description")] = description;
     if (builtin)
         o[QStringLiteral("builtin")] = true;
     o[QStringLiteral("sensors")]    = sensors.toJson();
@@ -452,6 +454,7 @@ PowerProfile PowerProfile::fromJson(const QJsonObject &obj)
     p.name       = obj.value(QStringLiteral("name")).toString();
     p.icon       = obj.value(QStringLiteral("icon")).toString();
     p.color      = obj.value(QStringLiteral("color")).toString();
+    p.description = obj.value(QStringLiteral("description")).toString();
     p.builtin    = obj.value(QStringLiteral("builtin")).toBool(false);
     p.sensors    = SensorConfig::fromJson(obj.value(QStringLiteral("sensors")).toObject());
     p.sampling   = ProfileSamplingConfig::fromJson(

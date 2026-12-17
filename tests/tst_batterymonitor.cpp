@@ -43,6 +43,8 @@ private slots:
     void testBelugaRevisionCapacityMapping();
     void testChargerConnectionIsIndependentOfCharging();
     void testBoundaryPersistenceWithoutLevelDrop();
+    void testChargeLimitPausesAndResumesWithHysteresis();
+    void testStaleChargerSuspendIsReleased();
     void testLegacyHistoryVersionOneStillLoads();
 
     // Battery health tests
@@ -668,6 +670,102 @@ void TestBatteryMonitor::testChargerConnectionIsIndependentOfCharging()
     QVERIFY(!monitor.chargerConnected());
     QCOMPARE(connectedChanged.count(), 1);
     QVERIFY(!connectedChanged.first().first().toBool());
+}
+
+void TestBatteryMonitor::testChargeLimitPausesAndResumesWithHysteresis()
+{
+    const QString batteryPath =
+        m_mockSysfsDir + QStringLiteral("/battery");
+    createMockSysfs(batteryPath, 80, QStringLiteral("Charging"));
+    const QString suspendPath =
+        batteryPath + QStringLiteral("/input_suspend");
+    auto writeSuspend = [&](const char *value) {
+        QFile file(suspendPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write(value);
+    };
+    auto readSuspend = [&]() {
+        QFile file(suspendPath);
+        return file.open(QIODevice::ReadOnly)
+            ? file.readAll().trimmed() : QByteArray("?");
+    };
+    writeSuspend("0");
+
+    BatteryMonitor monitor(m_configDir, m_mockSysfsDir);
+    monitor.setChargeLimitPercent(85);
+    monitor.setChargeLimitEnabled(true);
+    monitor.m_chargerConnected = true;
+
+    monitor.m_level = 84;
+    monitor.enforceChargeLimit();
+    QVERIFY(!monitor.chargingPaused());
+    QCOMPARE(readSuspend(), QByteArray("0"));
+
+    monitor.m_level = 85;
+    monitor.enforceChargeLimit();
+    QVERIFY(monitor.chargingPaused());
+    QCOMPARE(readSuspend(), QByteArray("1"));
+
+    // Inside the hysteresis band the charger stays held off.
+    monitor.m_level = 84;
+    monitor.enforceChargeLimit();
+    QVERIFY(monitor.chargingPaused());
+
+    monitor.m_level = 83;
+    monitor.enforceChargeLimit();
+    QVERIFY(!monitor.chargingPaused());
+    QCOMPARE(readSuspend(), QByteArray("0"));
+
+    // Choosing 100 % (limit off) always releases the charger.
+    monitor.m_level = 90;
+    monitor.enforceChargeLimit();
+    QVERIFY(monitor.chargingPaused());
+    monitor.setChargeLimitEnabled(false);
+    QVERIFY(!monitor.chargingPaused());
+    QCOMPARE(readSuspend(), QByteArray("0"));
+}
+
+void TestBatteryMonitor::testStaleChargerSuspendIsReleased()
+{
+    const QString batteryPath =
+        m_mockSysfsDir + QStringLiteral("/battery");
+    createMockSysfs(batteryPath, 70, QStringLiteral("Not charging"));
+    const QString suspendPath =
+        batteryPath + QStringLiteral("/input_suspend");
+    QFile file(suspendPath);
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write("1");
+    file.close();
+
+    // No limit configured: a suspend left by a crashed run is cleared.
+    {
+        BatteryMonitor monitor(m_configDir, m_mockSysfsDir);
+        monitor.start();
+        QVERIFY(!monitor.chargingPaused());
+        monitor.stop();
+    }
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll().trimmed(), QByteArray("0"));
+    file.close();
+
+    // Limit configured: powerd adopts it so the hysteresis can release it.
+    createMockSysfs(batteryPath, 89, QStringLiteral("Not charging"));
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write("1");
+    file.close();
+    BatteryMonitor limited(m_configDir, m_mockSysfsDir);
+    limited.setChargeLimitPercent(90);
+    limited.setChargeLimitEnabled(true);
+    limited.start();
+    QVERIFY(limited.chargingPaused());
+    limited.m_chargerConnected = true;
+    limited.m_level = 70;
+    limited.enforceChargeLimit();
+    QVERIFY(!limited.chargingPaused());
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll().trimmed(), QByteArray("0"));
+    file.close();
+    limited.stop();
 }
 
 void TestBatteryMonitor::testBoundaryPersistenceWithoutLevelDrop()

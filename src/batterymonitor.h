@@ -63,6 +63,8 @@ public:
     // Charge limit (battery protection)
     bool chargeLimitEnabled() const;
     int chargeLimitPercent() const;
+    // True while the charger input is held off by the limit.
+    bool chargingPaused() const { return m_chargingSuspended; }
     void setChargeLimitEnabled(bool enabled);
     void setChargeLimitPercent(int percent);
 
@@ -188,6 +190,7 @@ private:
 
     // Charge limit (battery protection)
     void enforceChargeLimit();
+    void adoptStaleInputSuspend();
     void loadSettings();
     void saveSettings();
     bool writeInputSuspend(bool suspend);

@@ -323,12 +323,13 @@ Powerd never labels the signal-observation timestamp as a hardware timestamp.
 
 Profiles separately declare the policy for health-owned background sampling,
 because `sensors.heart_rate: "off"` describes only the profile's raw sensor
-ownership. `sampling.heart_rate` supports `mode: "profile"` or
-`"ten_minute_burst"` plus optional `interval_minutes`/`interval_ms`;
-`sampling.step_counter` carries the step drain interval, and
+ownership. `sampling.heart_rate` supports `mode: "profile"`, `"ten_minute_burst"` or
+`"off"` plus optional `interval_minutes`/`interval_ms`;
+`sampling.step_counter` takes `"profile"` or `"off"` and carries the step drain
+interval, and
 `features.dedicated_step_counter` declares the independent hardware counter.
 PowerProfile defaults to `profile` with zero intervals and the feature false
-for older/custom JSON, while the Week profile is explicit:
+for older/custom JSON, while the Normal (`week`) profile is explicit:
 
 ```json
 {
@@ -350,6 +351,20 @@ for older/custom JSON, while the Week profile is explicit:
 
 These typed fields are included by `toJson()`, so `GetProfiles`, profile edits,
 and save/reload preserve them rather than discarding unmodeled JSON.
+
+`mode: "off"` is a profile *policy*, not a rewrite of the user's health
+settings. While the active profile has heart rate `off`, background HR (with
+HRV/SpO2) is not sampled; with step counter `off`, steps are not logged.
+`health_settings.json`, `GetHealthSettings`, `SetHealthSettings` and
+`HealthSettingsChanged` keep reporting what the user saved, so switching back
+to a profile that allows the sensor restores it with no re-configuration.
+`GetCurrentState().health` reports `profile_heart_rate_allowed` and
+`profile_steps_allowed`. A workout derives its own sampling from the mapped
+profile's sensors and is unaffected by this overlay.
+
+Profiles may carry an optional display-only `description` string, returned by
+`GetProfiles` for the power-mode pickers. Built-in profiles saved without one
+get the canonical text on the next start.
 
 ### Daily steps
 
@@ -762,7 +777,10 @@ recovery, and suspend/resume. This change is host-verified only.
 
 | Profile | Accel | Gyro | HR | HRV | SpO2 | Baro | Compass | ALS | GPS | BLE | Wi-Fi | AOD | What it's for |
 |---------|-------|------|----|-----|------|------|---------|-----|-----|-----|-------|-----|---------------|
-| Week | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Fresh install default: daily steps and 10-minute health HR use explicit leases |
+| Normal (`week`) | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Fresh install default: daily steps and 10-minute health HR use explicit leases |
+| Steps only | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Counts steps through the hardware counter; background HR is off |
+| Time only | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Just the clock: background HR and step logging are both off |
+| Workout | Med | Med | High | Off | Off | High | On-Demand | Low | Continuous | On (manual) | Off | Off | Training with GPS, altimeter, HR and motion sensors; map workout types to it |
 | Hike Balanced | Off* | Off | Lease* | Off | Off | Lease* | Off | Off | Lease* | Off | Off | Off | Sparse HR/GNSS/barometer leases with hardware step counter |
 | Maximum Battery | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Minimum optional hardware demand with health ownership left independent |
 | Ultra Saver Indoor | Low | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Off | Max battery life at home |
@@ -856,14 +874,39 @@ Map workout types to profiles so you can switch with one tap:
 ```json
 {
   "treadmill": "health_indoor",
+  "indoor_run": "health_indoor",
   "outdoor_run": "health_outdoor",
   "cycling": "performance_outdoor",
-  "hike": "hike_balanced"
+  "hike": "hike_balanced",
+  "ultra_hike": "ultra_saver_outdoor",
+  "swimming": "health_indoor",
+  "strength": "health_indoor",
+  "yoga": "health_indoor",
+  "other": "health_indoor"
 }
 ```
 
+The fitness workout settings let the user pick any profile per workout type
+(`SetWorkoutProfile`). A saved choice is never replaced; the canonical mapping
+only fills types that have none.
+
 Workout identifiers are exact. `hike` is mapped to `hike_balanced`; powerd does
 not normalize `hike` to `hiking` or accept `hiking` as an alias.
+
+## Battery protection (charge limit)
+
+`BatteryMonitor` can hold the charger input off to keep the cell below 100 %.
+`SetChargeLimitPercent(50..100)` and `SetChargeLimitEnabled(bool)` on
+`org.bolideos.powerd.ProfileManager` configure it; the UI maps 100 % to
+disabled. While the charger is connected and the level is at or above the
+limit, powerd writes `1` to `/sys/class/power_supply/battery/input_suspend`.
+It writes `0` again once the level is at or below limit − 2 (hysteresis),
+when the limit is disabled, and at shutdown. A `1` left behind by a crashed
+powerd is cleared at start when the limit is off, or adopted by the limit
+logic when it is on. The setting persists in the powerd settings file.
+`GetCurrentState().battery` reports `charge_limit_enabled`,
+`charge_limit_percent` and `charging_paused`, and `ChargeLimitChanged` fires
+on changes.
 
 ## Daemon-owned workout contract
 

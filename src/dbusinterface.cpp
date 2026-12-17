@@ -64,8 +64,10 @@ DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
         connect(m_healthMonitor, &HealthMonitor::healthDataUpdated,
                 this, &DBusInterface::HealthDataUpdated);
         connect(m_healthMonitor, &HealthMonitor::settingsChanged,
-                this, [this](const HealthSettings &settings) {
-            emit HealthSettingsChanged(compactJson(settings.toJson()));
+                this, [this](const HealthSettings &) {
+            // Clients edit the saved settings, not the profile-limited copy.
+            emit HealthSettingsChanged(
+                compactJson(m_healthMonitor->settings().toJson()));
         });
     }
     if (m_workoutController) {
@@ -560,6 +562,7 @@ QString DBusInterface::GetCurrentState()
         battery[QLatin1String("capacity_source")] = m_batteryMonitor->capacitySource();
         battery[QLatin1String("charge_limit_enabled")] = m_batteryMonitor->chargeLimitEnabled();
         battery[QLatin1String("charge_limit_percent")] = m_batteryMonitor->chargeLimitPercent();
+        battery[QLatin1String("charging_paused")] = m_batteryMonitor->chargingPaused();
         const QJsonObject observer = m_batteryMonitor->chargerObservationDiagnostics();
         if (!observer.isEmpty())
             battery[QLatin1String("charger_observer")] = observer;

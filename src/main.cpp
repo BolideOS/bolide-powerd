@@ -267,6 +267,9 @@ int main(int argc, char *argv[])
             return false;
         }
 
+        healthMonitor.setProfilePolicy(
+            profile.sampling.heart_rate.mode != ProfileSamplingMode::Off,
+            profile.sampling.step_counter.mode != ProfileSamplingMode::Off);
         healthMonitor.onProfileChanged(profile.sensors);
         if (!radioController.applyConfig(profile.radios)) {
             qWarning() << "Failed to apply radio config for profile"
@@ -439,6 +442,11 @@ int main(int argc, char *argv[])
             QDateTime::currentMSecsSinceEpoch());
     });
     if (!activeProfile.id.isEmpty()) {
+        healthMonitor.setProfilePolicy(
+            activeProfile.sampling.heart_rate.mode !=
+                ProfileSamplingMode::Off,
+            activeProfile.sampling.step_counter.mode !=
+                ProfileSamplingMode::Off);
         subsystems.requestRequirements(
             QStringLiteral("profile"),
             profileSubsystemRequirements(activeProfile),
@@ -446,7 +454,7 @@ int main(int argc, char *argv[])
     }
     subsystems.requestRequirements(
         QStringLiteral("health"),
-        healthSubsystemRequirements(healthMonitor.settings()),
+        healthSubsystemRequirements(healthMonitor.effectiveSettings()),
         QStringLiteral("background health"));
 
     QDBusConnection bus = QDBusConnection::systemBus();

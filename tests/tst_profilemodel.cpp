@@ -239,6 +239,10 @@ void TestProfileModel::testProfileSamplingModeConversion()
         ProfileSamplingMode::TenMinuteBurst);
     QCOMPARE(profileSamplingModeFromString(
         QStringLiteral("invalid")), ProfileSamplingMode::Profile);
+    QCOMPARE(profileSamplingModeToString(ProfileSamplingMode::Off),
+             QStringLiteral("off"));
+    QCOMPARE(profileSamplingModeFromString(QStringLiteral("off")),
+             ProfileSamplingMode::Off);
 }
 
 // ─── SensorConfig Tests ─────────────────────────────────────────────────────
@@ -713,6 +717,7 @@ void TestProfileModel::testPowerProfileJsonRoundTrip()
     original.sampling.heart_rate.interval_minutes = 10;
     original.sampling.step_counter.interval_minutes = 5;
     original.features.dedicated_step_counter = true;
+    original.description = QStringLiteral("Everyday wear.");
     
     BatteryRule br;
     br.threshold = 20;
@@ -723,6 +728,15 @@ void TestProfileModel::testPowerProfileJsonRoundTrip()
     PowerProfile restored = PowerProfile::fromJson(json);
     
     QCOMPARE(restored, original);
+    QCOMPARE(restored.description, QStringLiteral("Everyday wear."));
+    QVERIFY(!PowerProfile().toJson().contains(
+        QStringLiteral("description")));
+    original.sampling.heart_rate.mode = ProfileSamplingMode::Off;
+    QCOMPARE(PowerProfile::fromJson(original.toJson())
+                 .sampling.heart_rate.mode,
+             ProfileSamplingMode::Off);
+    original.sampling.heart_rate.mode =
+        ProfileSamplingMode::TenMinuteBurst;
     QCOMPARE(restored.id, QStringLiteral("test_profile"));
     QCOMPARE(restored.name, QStringLiteral("Test Profile"));
     QCOMPARE(restored.icon, QStringLiteral("ios-heart"));

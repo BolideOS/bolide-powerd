@@ -449,7 +449,7 @@ void TestDBusInterface::testGetProfilesReturnsJson()
 
     QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
     QVERIFY(doc.isArray());
-    QCOMPARE(doc.array().size(), 10); // 10 default profiles
+    QCOMPARE(doc.array().size(), 13); // 13 default profiles
     QJsonObject week;
     for (const QJsonValue &value : doc.array()) {
         if (value.toObject().value(QStringLiteral("id")).toString() ==
