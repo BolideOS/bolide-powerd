@@ -25,6 +25,7 @@ private slots:
     void testFreshHealthDefaults();
     void testTenMinuteSettingAndRawMotionIndependence();
     void testTenMinuteHealthWakeCoalescesStepRecovery();
+    void testHeartRateStaysInRamUntilWakeOrHour();
     void testTenMinuteWakeFailureFlushesWithoutRetry();
     void testTenMinuteWakeUnavailableIsExplicit();
     void testProfilePolicyLimitsWithoutChangingSavedSettings();
@@ -143,6 +144,7 @@ void TestHealthMonitor::testTenMinuteHealthWakeCoalescesStepRecovery()
     HealthMonitor monitor(&store, &controller, &leases, dir.path());
     useTestWakeAlarm(monitor, dir.path());
     monitor.start();
+    monitor.onDisplayStateChanged(QStringLiteral("off"));
 
     QVERIFY(!monitor.m_sampleTimer->isActive());
     QVERIFY(monitor.m_minuteHeartRateFd >= 0);
@@ -230,10 +232,68 @@ void TestHealthMonitor::testTenMinuteHealthWakeCoalescesStepRecovery()
 
     QVERIFY(!monitor.m_heartRateBurstActive);
     QVERIFY(!monitor.m_minuteHeartRateWakeHeld);
-    QVERIFY(!monitor.m_flushTimer->isActive());
+    // The reading stays in RAM. The coarse timer is only a backstop; the
+    // next health wake writes it once an hour has passed.
+    QVERIFY(monitor.m_flushTimer->isActive());
+    QVERIFY(!monitor.m_sampleBuffer.isEmpty());
+    monitor.flushIfDue();
+    QVERIFY(!monitor.m_sampleBuffer.isEmpty());
     QVERIFY(monitor.m_minuteHeartRateFd >= 0);
     QCOMPARE(leases.leaseCount(QStringLiteral("heart_rate")), 0);
     QCOMPARE(leases.leaseCount(QStringLiteral("step_count")), 1);
+    monitor.stop();
+}
+
+void TestHealthMonitor::testHeartRateStaysInRamUntilWakeOrHour()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    HealthStore store(dir.filePath(QStringLiteral("health.db")));
+    FakeSensorController controller;
+    SensorLeaseManager leases(&controller);
+    HealthMonitor monitor(&store, &controller, &leases, dir.path());
+    HealthSettings settings;
+    settings.enabled = true;
+    monitor.setSettings(settings);
+    monitor.start();
+
+    HealthStore::Sample sample;
+    sample.ts = QDateTime::currentMSecsSinceEpoch();
+    sample.metric = QStringLiteral("hr");
+    sample.value = 70;
+    sample.quality = 0;
+    sample.source = QStringLiteral("sensorfw");
+    sample.sourceTs = sample.ts;
+    monitor.m_sampleBuffer.append(sample);
+    monitor.m_lastSuccessfulFlushMs = sample.ts;
+    monitor.onDisplayStateChanged(QStringLiteral("off"));
+    monitor.flushIfDue();
+    QCOMPARE(monitor.m_sampleBuffer.size(), 1);
+
+    monitor.onDisplayStateChanged(QStringLiteral("on"));
+    QCOMPARE(monitor.m_sampleBuffer.size(), 0);
+    QVERIFY(store.open());
+    QCOMPARE(store.querySamples(QStringLiteral("hr"), 0, sample.ts + 1000).size(), 1);
+    store.close();
+
+    // The UI reads the store while the screen is on, so nothing waits.
+    sample.ts += 1000;
+    sample.value = 71;
+    monitor.m_sampleBuffer.append(sample);
+    monitor.flushIfDue();
+    QCOMPARE(monitor.m_sampleBuffer.size(), 0);
+
+    monitor.onDisplayStateChanged(QStringLiteral("off"));
+    sample.ts += 1000;
+    sample.value = 72;
+    monitor.m_sampleBuffer.append(sample);
+    monitor.m_lastSuccessfulFlushMs =
+        QDateTime::currentMSecsSinceEpoch() - (60LL * 60 * 1000) - 1;
+    monitor.flushIfDue();
+    QCOMPARE(monitor.m_sampleBuffer.size(), 0);
+    QVERIFY(store.open());
+    QCOMPARE(store.querySamples(QStringLiteral("hr"), 0, sample.ts + 1000).size(), 3);
+    store.close();
     monitor.stop();
 }
 

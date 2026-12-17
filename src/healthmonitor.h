@@ -217,6 +217,7 @@ private:
     void loadStepCounterState();
 
     bool flushBuffer();
+    void flushIfDue();
     bool reserveSampleSlots(int count);
     QString newJournalPath() const;
     bool resolvePendingJournals();
@@ -242,13 +243,14 @@ private:
     QTimer *m_sampleTimer;      // fires at the sampling interval
     QTimer *m_stepTimer;        // cumulative step counter check
     QTimer *m_stepWakeTimer;    // read the cumulative counter after a visible wake
-    QTimer *m_flushTimer;       // fires to batch-write buffered samples to DB
+    QTimer *m_flushTimer;       // coarse backstop; does not wake from suspend
     QTimer *m_heartRatePollTimer;
     QTimer *m_heartRateRetryTimer;
     QTimer *m_activityBurstTimer;
     QVector<HealthStore::Sample> m_sampleBuffer;
     QString m_persistenceFault;
     int m_flushFailureCount = 0;
+    qint64 m_lastSuccessfulFlushMs = 0;
     qint64 m_rejectedSampleCount = 0;
     bool m_journalBlocked = false;
 

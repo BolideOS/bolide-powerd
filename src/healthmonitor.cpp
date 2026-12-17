@@ -525,7 +525,9 @@ SensorConfig HealthSettings::effectiveSensorConfig(
 // ─── HealthMonitor implementation ───────────────────────────────────────────
 
 // Batch fallback flushes; Week health samples are flushed on their wake.
-static constexpr int FLUSH_INTERVAL_MS = 5 * 60 * 1000;
+// Screen-off commits ride the existing health wake. This is not a second
+// suspend wake. A crash can lose at most about one hour of unflushed samples.
+static constexpr int FLUSH_INTERVAL_MS = 60 * 60 * 1000;
 // Bounds memory when SQLite persistently fails; new input is refused beyond it.
 static constexpr int MAX_PENDING_SAMPLES = 1024;
 static constexpr int TEN_MINUTE_HR_INTERVAL_MS = 10 * 60 * 1000;
@@ -827,7 +829,8 @@ void HealthMonitor::start()
 
     // Flush timer is NOT started here — it starts on-demand when the
     // sample buffer first becomes non-empty (see ensureFlushTimer()).
-    // This avoids a 5-minute wakeup cycle when there is nothing to flush.
+    // It is a coarse timer, so it does not wake the watch from suspend.
+    // Screen-off commits happen on the existing health wake, at most hourly.
 
     // Start sampling based on effective config
     scheduleSampling();
@@ -1612,7 +1615,7 @@ void HealthMonitor::onSampleTimer()
          QDateTime::currentMSecsSinceEpoch() - m_lastStepRecoveryMs >=
              STEP_RECOVERY_INTERVAL_MS - STEP_RECOVERY_SLACK_MS)) {
         collectStepSample();
-        onFlushTimer();
+        flushIfDue();
     }
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     if (m_adaptiveHeartRateActive) {
@@ -1671,7 +1674,7 @@ void HealthMonitor::onSampleTimer()
         collectHeartRateSample();
     }
     if (coalescedSteps && !m_heartRateBurstActive)
-        onFlushTimer();
+        flushIfDue();
 }
 
 void HealthMonitor::onStepTimer()
@@ -1900,6 +1903,9 @@ void HealthMonitor::failMinuteHeartRateAlarm(const QString &fault)
     } else {
         releaseHeartRateWake();
     }
+    // The hourly commit rides this alarm. If the alarm is gone, write now
+    // so the samples are not stranded until the next screen wake.
+    onFlushTimer();
 }
 
 static QByteArray heartRateWakeLockName(int intervalMs)
@@ -2422,7 +2428,7 @@ void HealthMonitor::finishHeartRateAttempt(bool success, const QString &reason)
         useAdaptiveHeartRate(true, QStringLiteral("contact_confirmed"));
     }
     if (!minute)
-        onFlushTimer();
+        flushIfDue();
     if (m_minuteHeartRateFd >= 0) {
         const qint64 now = bootTimeMs();
         if (now < 0) {
@@ -2608,6 +2614,18 @@ void HealthMonitor::loadStepCounterState()
 
 // ─── Flush ──────────────────────────────────────────────────────────────────
 
+void HealthMonitor::flushIfDue()
+{
+    // With the screen on the UI reads the store, so commit at once. Only a
+    // screen-off burst keeps its reading in RAM.
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (!m_screenOn && m_lastSuccessfulFlushMs > 0 &&
+        now >= m_lastSuccessfulFlushMs &&
+        now - m_lastSuccessfulFlushMs < FLUSH_INTERVAL_MS)
+        return;
+    onFlushTimer();
+}
+
 void HealthMonitor::onFlushTimer()
 {
     flushBuffer();
@@ -2679,6 +2697,7 @@ bool HealthMonitor::flushBuffer()
 
     m_sampleBuffer.clear();
     m_persistenceFault.clear();
+    m_lastSuccessfulFlushMs = QDateTime::currentMSecsSinceEpoch();
 
     // Buffer is now empty — stop flush timer until new samples arrive
     m_flushTimer->stop();

@@ -378,7 +378,12 @@ SensorFW relays each timestamped `StepCounterChanged` event over D-Bus; powerd
 subscribes to the active session and commits a changed counter/delta atomically
 on that real event. In the default Week policy, the ten-minute recovery read
 commits before HR acquisition on the same wake as the ten-minute HR burst;
-the HR sample or terminal miss flushes when the burst completes. There is no
+the HR sample or terminal miss stays in RAM while the screen is off. It is
+written when the screen wakes, or on the existing health wake once an hour,
+whichever comes first; with the screen on it commits at once so the UI sees it.
+That hourly check does not add a suspend wake. A crash can lose at most about
+one hour of screen-off readings; step-counter changes still commit immediately.
+There is no
 separate step timer or deferred five-minute health wake. Other health modes
 retain a ten-minute recovery fallback. The periodic/read-on-wake path is not
 the only delivery mechanism. The dedicated step lease renews only on the
