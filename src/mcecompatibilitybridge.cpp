@@ -210,7 +210,7 @@ MceCompatibilityBridge::MceCompatibilityBridge(
     if (m_radios) {
         // The idle shutdown turns the user's request off without a request
         // from the shell, whose toggle has to follow it.
-        connect(m_radios, &RadioController::bleIdleShutdown, this, [this] {
+        connect(m_radios, &RadioController::radioIdleShutdown, this, [this] {
             emitSignal(QStringLiteral("radio_states_ind"), {radioStates()});
         });
     }

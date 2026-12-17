@@ -1,6 +1,4 @@
 #include "radiocontroller.h"
-#include "kernelwakelock.h"
-#include "monotonic.h"
 #include "subsystemcontroller.h"
 #include <QDBusConnection>
 #include <QDBusReply>
@@ -10,26 +8,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QPointer>
 #include <QSaveFile>
-
-namespace {
-const QByteArray kBleWakeLockName = QByteArrayLiteral("bolide_ble_idle");
-// Slack past the idle deadline, so the lock never lapses before it.
-constexpr qint64 kBleWakeLockMarginMs = 2000;
-// After a cue (an audio lease ended) the radio is watched this long even if
-// still in use, since a speaker drops its link a little after the sound ends.
-constexpr qint64 kBleKickHoldMs = 40 * 1000;
-
-qint64 nowMs()
-{
-    return monotonicNanoseconds() / 1000000;
-}
-}
-
-// qBound() binds these by reference, so C++14 needs a definition.
-constexpr int RadioController::DEFAULT_BLE_IDLE_TIMEOUT_MS;
-constexpr int RadioController::DEFAULT_BLE_IDLE_POLL_MS;
 
 RadioController::RadioController(QObject *parent)
     : RadioController(nullptr, parent)
@@ -56,6 +35,16 @@ RadioController::RadioController(SubsystemController *subsystems,
     , m_manualWifiRequested(false)
     , m_syncRequirementRequested(false)
     , m_syncWindowActive(false)
+    , m_bleIdle(makeIdleWatch(QStringLiteral("bluetooth"),
+                              QStringLiteral("Bluetooth"),
+                              QByteArrayLiteral("bolide_ble_idle"),
+                              &m_manualBleRequested,
+                              &RadioController::setBleState))
+    , m_wifiIdle(makeIdleWatch(QStringLiteral("wifi"),
+                               QStringLiteral("Wi-Fi"),
+                               QByteArrayLiteral("bolide_wifi_idle"),
+                               &m_manualWifiRequested,
+                               &RadioController::setWifiState))
 {
     qDebug() << "RadioController: Initializing radio control subsystem";
     
@@ -140,10 +129,6 @@ RadioController::RadioController(SubsystemController *subsystems,
     // Connect sync timer
     m_syncTimer->setTimerType(Qt::CoarseTimer);
     connect(m_syncTimer, &QTimer::timeout, this, &RadioController::onSyncTimer);
-    m_bleIdleTimer.setTimerType(Qt::CoarseTimer);
-    m_bleIdleTimer.setInterval(m_bleIdlePollMs);
-    connect(&m_bleIdleTimer, &QTimer::timeout,
-            this, &RadioController::pollBleIdle);
     m_syncWindowTimer->setSingleShot(true);
     m_syncWindowTimer->setTimerType(Qt::CoarseTimer);
     connect(m_syncWindowTimer, &QTimer::timeout,
@@ -179,7 +164,8 @@ void RadioController::stop()
     }
     m_manualBleRequested = false;
     m_manualWifiRequested = false;
-    syncBleIdleWatch(false);
+    m_bleIdle->sync(false);
+    m_wifiIdle->sync(false);
 }
 
 bool RadioController::applyConfig(const RadioConfig &config)
@@ -252,7 +238,8 @@ bool RadioController::setAirplaneMode(bool enabled)
         if (m_manualBleRequested || m_manualWifiRequested) {
             m_manualBleRequested = false;
             m_manualWifiRequested = false;
-            syncBleIdleWatch(false);
+            m_bleIdle->sync(false);
+            m_wifiIdle->sync(false);
             if (m_subsystems) {
                 ok = m_subsystems->requestRequirements(
                     QStringLiteral("radio-manual"), QSet<QString>(),
@@ -280,7 +267,7 @@ bool RadioController::setBleState(bool enabled)
         return false;
     }
     m_manualBleRequested = enabled;
-    syncBleIdleWatch(enabled);
+    m_bleIdle->sync(enabled);
     QSet<QString> requirements;
     if (m_manualBleRequested)
         requirements.insert(QStringLiteral("bluetooth"));
@@ -302,6 +289,7 @@ bool RadioController::setWifiState(bool enabled)
         return false;
     }
     m_manualWifiRequested = enabled;
+    m_wifiIdle->sync(enabled);
     QSet<QString> requirements;
     if (m_manualBleRequested)
         requirements.insert(QStringLiteral("bluetooth"));
@@ -538,206 +526,22 @@ void RadioController::stopSyncBundle()
         emit syncWindowChanged(false);
 }
 
-void RadioController::setBleActivityHelper(const QString &program)
+RadioIdleWatch *RadioController::makeIdleWatch(
+    const QString &subsystem, const QString &label,
+    const QByteArray &wakeLockName, const bool *requested,
+    bool (RadioController::*setState)(bool))
 {
-    if (program.isEmpty()) {
-        setBleActivityProbe(nullptr);
-        return;
-    }
-    QPointer<RadioController> self(this);
-    setBleActivityProbe([self, program](BleActivityReport report) {
-        if (self)
-            HelperProbe::run(self, program, std::move(report));
-    });
-}
-
-void RadioController::setBleActivityProbe(BleActivityProbe probe)
-{
-    m_bleProbe = std::move(probe);
-    syncBleIdleWatch(m_manualBleRequested);
-}
-
-void RadioController::setBleIdleTimeoutMs(int ms)
-{
-    m_bleIdleTimeoutMs = qMax(1, ms);
-}
-
-void RadioController::setBleIdlePollMs(int ms)
-{
-    m_bleIdlePollMs = qMax(1, ms);
-    m_bleIdleTimer.setInterval(m_bleIdlePollMs);
-}
-
-void RadioController::setBleBusyGuard(std::function<bool()> busy)
-{
-    m_bleBusy = std::move(busy);
-}
-
-void RadioController::setBleWakeLockDirectory(const QString &directory)
-{
-    releaseBleWakeLock();
-    m_bleWakeLockDirectory = directory;
-    if (m_bleIdleTimer.isActive() && m_bleIdleSinceMs >= 0)
-        holdBleWakeLock(m_bleIdleSinceMs + m_bleIdleTimeoutMs - nowMs() +
-                        m_bleIdlePollMs);
-}
-
-// Runs only while the user's Bluetooth request is on, so an idle system has
-// no extra timer. The idle clock starts at the request itself: a radio
-// that was switched on and never used should not outlive the timeout.
-void RadioController::syncBleIdleWatch(bool restartClock)
-{
-    if (!m_manualBleRequested || !m_bleProbe) {
-        m_bleIdleTimer.stop();
-        m_bleProbeInFlight = false;
-        ++m_bleProbeGeneration;
-        m_bleIdleSinceMs = -1;
-        m_bleKickUntilMs = 0;
-        releaseBleWakeLock();
-        return;
-    }
-    m_bleIdleTimer.setInterval(m_bleIdlePollMs);
-    if (!m_bleIdleTimer.isActive()) {
-        m_bleIdleTimer.start();
-        restartClock = true;
-    }
-    if (restartClock)
-        restartBleIdleClock();
-}
-
-void RadioController::restartBleIdleClock()
-{
-    m_bleIdleSinceMs = nowMs();
-    m_bleKickUntilMs = 0;
-    holdBleWakeLock(m_bleIdleTimeoutMs + m_bleIdlePollMs);
-}
-
-void RadioController::bleActivityMayHaveChanged()
-{
-    if (!m_manualBleRequested || !m_bleProbe)
-        return;
-    m_bleKickUntilMs = nowMs() + kBleKickHoldMs;
-    holdBleWakeLock(kBleKickHoldMs);
-    pollBleIdle();
-}
-
-void RadioController::pollBleIdle()
-{
-    if (!m_manualBleRequested || !m_bleProbe) {
-        syncBleIdleWatch(false);
-        return;
-    }
-    if (m_bleBusy && m_bleBusy()) {
-        noteBleBusy(QStringLiteral("busy"));
-        return;
-    }
-    if (bleHeldByPolicy()) {
-        noteBleBusy(QStringLiteral("held"));
-        return;
-    }
-    if (m_bleProbeInFlight)
-        return;
-    m_bleProbeInFlight = true;
-    const quint64 generation = ++m_bleProbeGeneration;
-    QPointer<RadioController> self(this);
-    m_bleProbe([self, generation](BleActivity activity) {
-        if (self)
-            self->onBleProbeResult(generation, activity);
-    });
-}
-
-// A profile (Manual mode), a workout or a sync window can hold Bluetooth on
-// through its own requirement. The user's request is never what keeps the
-// radio up then, so it is not the idle watch's to cut and the toggle must
-// not be flipped off under a radio that stays on.
-bool RadioController::bleHeldByPolicy() const
-{
-    return m_subsystems &&
-           m_subsystems->isRequiredByOther(
-               QStringLiteral("bluetooth"), QStringLiteral("radio-manual"));
-}
-
-void RadioController::noteBleBusy(const QString &why)
-{
-    m_bleLastActivity = why;
-    m_bleIdleSinceMs = -1;
-    // After a cue the lock rides out the window in which a disconnect is
-    // still expected; past it, a busy radio does not need the system awake.
-    if (nowMs() >= m_bleKickUntilMs)
-        releaseBleWakeLock();
-}
-
-void RadioController::onBleProbeResult(quint64 generation, BleActivity activity)
-{
-    if (generation != m_bleProbeGeneration || !m_manualBleRequested)
-        return;
-    m_bleProbeInFlight = false;
-    const bool busy = m_bleBusy && m_bleBusy();
-    if (bleHeldByPolicy()) {
-        noteBleBusy(QStringLiteral("held"));
-        return;
-    }
-    if (busy || activity != BleActivity::Idle) {
-        // Not being able to tell is never grounds to cut a radio off, and an
-        // idle stretch has to be seen end to end.
-        if (busy)
-            noteBleBusy(QStringLiteral("busy"));
-        else if (activity == BleActivity::Active)
-            noteBleBusy(QStringLiteral("active"));
-        else
-            noteBleBusy(QStringLiteral("unknown"));
-        return;
-    }
-    m_bleLastActivity = QStringLiteral("idle");
-    const qint64 now = nowMs();
-    if (m_bleIdleSinceMs < 0) {
-        m_bleIdleSinceMs = now;
-        holdBleWakeLock(m_bleIdleTimeoutMs + m_bleIdlePollMs);
-    }
-    const qint64 idleMs = now - m_bleIdleSinceMs;
-    if (idleMs >= m_bleIdleTimeoutMs)
-        shutdownIdleBle(idleMs);
-}
-
-void RadioController::shutdownIdleBle(qint64 idleMs)
-{
-    qWarning() << "Bluetooth radio idle for" << idleMs / 1000
-               << "s, switching it off";
-    ++m_bleIdleShutdowns;
-    setBleState(false);
-    emit bleIdleShutdown();
-}
-
-// A timed kernel wake lock, so a lapse in this process cannot hold the
-// system awake longer than the countdown it serves.
-void RadioController::holdBleWakeLock(qint64 ms)
-{
-    if (m_bleWakeLockDirectory.isEmpty())
-        return;
-    const qint64 until = nowMs() + ms;
-    if (m_bleWakeLockHeld && until <= m_bleWakeLockUntilMs)
-        return;
-    QString error;
-    if (KernelWakeLock::acquire(m_bleWakeLockDirectory, kBleWakeLockName,
-                                static_cast<int>(ms + kBleWakeLockMarginMs),
-                                &error)) {
-        m_bleWakeLockHeld = true;
-        m_bleWakeLockUntilMs = until;
-    } else {
-        qWarning() << "Bluetooth idle wake-lock acquire failed:" << error;
-    }
-}
-
-void RadioController::releaseBleWakeLock()
-{
-    if (!m_bleWakeLockHeld)
-        return;
-    m_bleWakeLockHeld = false;
-    m_bleWakeLockUntilMs = 0;
-    QString error;
-    if (!KernelWakeLock::release(m_bleWakeLockDirectory, kBleWakeLockName,
-                                 &error))
-        qWarning() << "Bluetooth idle wake-lock release failed:" << error;
+    return new RadioIdleWatch(label, wakeLockName, {
+        [requested] { return *requested; },
+        [this, subsystem] {
+            return m_subsystems &&
+                   m_subsystems->isRequiredByOther(
+                       subsystem, QStringLiteral("radio-manual"));
+        },
+        [this, subsystem, setState] {
+            (this->*setState)(false);
+            emit radioIdleShutdown(subsystem);
+        }}, this);
 }
 
 QJsonObject RadioController::diagnostics() const
@@ -752,15 +556,8 @@ QJsonObject RadioController::diagnostics() const
         m_currentConfig.ble.state == RadioState::On;
     result[QStringLiteral("wifi_requested")] =
         m_currentConfig.wifi.state == RadioState::On;
-    QJsonObject idle;
-    idle[QStringLiteral("watching")] = m_bleIdleTimer.isActive();
-    idle[QStringLiteral("last_activity")] = m_bleLastActivity;
-    idle[QStringLiteral("idle_ms")] = m_bleIdleSinceMs >= 0
-        ? static_cast<double>(nowMs() - m_bleIdleSinceMs) : 0.0;
-    idle[QStringLiteral("timeout_ms")] = m_bleIdleTimeoutMs;
-    idle[QStringLiteral("shutdowns")] = m_bleIdleShutdowns;
-    idle[QStringLiteral("wake_lock_held")] = m_bleWakeLockHeld;
-    result[QStringLiteral("ble_idle")] = idle;
+    result[QStringLiteral("ble_idle")] = m_bleIdle->diagnostics();
+    result[QStringLiteral("wifi_idle")] = m_wifiIdle->diagnostics();
     return result;
 }
 

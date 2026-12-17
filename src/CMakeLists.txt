@@ -15,6 +15,7 @@ set(POWERD_CORE_SOURCES
     sensorfwbackend.cpp
     sysfsbackend.cpp
     radiocontroller.cpp
+    radioidlewatch.cpp
     systemcontroller.cpp
     automationengine.cpp
     activityclassifier.cpp
@@ -52,6 +53,7 @@ set(POWERD_CORE_HEADERS
     sensorfwbackend.h
     sysfsbackend.h
     radiocontroller.h
+    radioidlewatch.h
     systemcontroller.h
     automationengine.h
     activityclassifier.h
