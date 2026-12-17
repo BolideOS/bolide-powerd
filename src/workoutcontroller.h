@@ -199,6 +199,7 @@ private:
     QTimer m_startVerificationTimer;
     qint64 m_startVerificationDeadlineMs;
     qint64 m_lastStartLeaseRenewalMs;
+    bool m_advancingStart;
     int m_startVerificationTimeoutMs;
 
     static const QString kWorkoutCaller;

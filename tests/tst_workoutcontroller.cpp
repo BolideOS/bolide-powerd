@@ -26,6 +26,13 @@ public:
         if (program == QLatin1String("/usr/libexec/bolide-subsystemctl") &&
             arguments.value(0) == QLatin1String("status")) {
             const QString subsystem = arguments.value(1);
+            if (subsystem == unavailable) {
+                result.output = subsystem +
+                    QStringLiteral(" degraded gnss-provider-not-installed\n"
+                                   "hardware-") + subsystem +
+                    QStringLiteral(" active liveness-verified");
+                return result;
+            }
             const QString value = states.value(
                 subsystem, QStringLiteral("unknown"));
             if (subsystem == QLatin1String("touch")) {
@@ -88,6 +95,7 @@ public:
 
     QMap<QString, QString> states;
     QString failStarts;
+    QString unavailable;
 };
 
 class WorkoutFixture
@@ -149,7 +157,9 @@ private slots:
     void testUnavailableSensorAndGnssFaults();
     void testAsyncStartWaitsForVerifiedRequirementsAndLeases();
     void testAsyncStartVerificationTimeoutRollsBack();
+    void testStartLeaseRenewalDoesNotRecurse();
     void testPermanentSubsystemFailureFailsStartImmediately();
+    void testMissingGnssProviderFailsGpsWorkoutButNotProfile();
     void testWorkoutPersistsGpsAndBarometerSamples();
     void testUnavailableReadbackNeverClaimsVerification();
     void testDbusXmlContract();
@@ -552,6 +562,47 @@ void TestWorkoutController::testPermanentSubsystemFailureFailsStartImmediately()
 }
 
 void TestWorkoutController::
+    testMissingGnssProviderFailsGpsWorkoutButNotProfile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    WorkoutFixture fixture(dir.path(), false, true);
+    fixture.runner.unavailable = QStringLiteral("gnss");
+
+    const QSet<QString> requirements = profileSubsystemRequirements(
+        fixture.profiles.profile(
+            fixture.profiles.workoutProfileId(
+                QStringLiteral("outdoor_run"))));
+    QVERIFY(requirements.contains(QStringLiteral("gnss")));
+
+    // Selecting a GPS profile settles even though no GNSS provider exists,
+    // so the next profile switch is not rejected as "transitioning".
+    QVERIFY(fixture.subsystems.requestRequirements(
+        QStringLiteral("profile"), requirements,
+        QStringLiteral("profile switch")));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !fixture.subsystems.isTransitioning(), 5000);
+    QVERIFY(fixture.subsystems.isRequirementsApplied(
+        QStringLiteral("profile"), requirements));
+    QVERIFY(!fixture.subsystems.isActive(QStringLiteral("gnss")));
+
+    // A GPS workout must still refuse to start without the provider.
+    QVERIFY(!fixture.workout.startWorkout(QStringLiteral("outdoor_run")));
+    QVERIFY(!fixture.workout.active());
+    const QJsonObject faults = fixture.workout.state()
+        .value(QStringLiteral("faults")).toObject();
+    QCOMPARE(faults.value(QStringLiteral("start")).toString(),
+             QStringLiteral("subsystem_unavailable"));
+    QCOMPARE(faults.value(QStringLiteral("gnss")).toString(),
+             QStringLiteral("gnss-provider-not-installed"));
+    QCOMPARE(fixture.leases.leaseCount(), 0);
+
+    QVERIFY(fixture.subsystems.requestRequirements(
+        QStringLiteral("profile"), QSet<QString>(),
+        QStringLiteral("normal")));
+}
+
+void TestWorkoutController::
     testAsyncStartVerificationTimeoutRollsBack()
 {
     QTemporaryDir dir;
@@ -575,6 +626,35 @@ void TestWorkoutController::
                  .value(QStringLiteral("faults")).toObject()
                  .value(QStringLiteral("start")).toString(),
              QStringLiteral("verification_timeout"));
+}
+
+void TestWorkoutController::testStartLeaseRenewalDoesNotRecurse()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    WorkoutFixture fixture(dir.path(), false, true);
+    fixture.workout.m_startVerificationTimeoutMs = 60000;
+    fixture.sensors.failNextIntervalApply = true;
+
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("hike")));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        fixture.workout.m_startPhase ==
+            WorkoutController::StartPhase::LeaseVerificationPending,
+        5000);
+
+    // A start still waiting for a heart rate after 30 s renews its leases.
+    // Each renewal emits leasesChanged, which used to re-enter the renewal
+    // until the stack overflowed and powerd crashed.
+    int renewals = 0;
+    QObject::connect(&fixture.leases, &SensorLeaseManager::leasesChanged,
+                     &fixture.workout, [&]() { ++renewals; });
+    fixture.workout.m_lastStartLeaseRenewalMs = 1;
+    QVERIFY(fixture.workout.advanceStartTransition());
+    QVERIFY(renewals <= fixture.workout.m_leaseIds.size());
+    QVERIFY(fixture.workout.m_lastStartLeaseRenewalMs > 1);
+    QCOMPARE(fixture.workout.state()
+                 .value(QStringLiteral("status")).toString(),
+             QStringLiteral("starting"));
 }
 
 void TestWorkoutController::testWorkoutPersistsGpsAndBarometerSamples()

@@ -449,6 +449,7 @@ private slots:
     void testLastReferenceStopsBundle();
     void testDegradedStateIsFailure();
     void testPermanentDegradedStartFailsWithoutWaitingForDeadline();
+    void testLiveModemHeldByAudioIsNotStopped();
     void testPendingTransactionRetry();
     void testLongAsyncJobCompletesWithoutRollback();
     void testSettledTouchChangeDoesNotProbeOrRestartOtherBundles();
@@ -610,15 +611,64 @@ void TestSubsystems::testPermanentDegradedStartFailsWithoutWaitingForDeadline()
     QElapsedTimer elapsed;
     elapsed.start();
     QVERIFY(controller.requestRequirements(
-        QStringLiteral("profile"), {QStringLiteral("gnss")},
+        QStringLiteral("profile"),
+        {QStringLiteral("gnss"), QStringLiteral("sensors")},
         QStringLiteral("gps")));
     QTRY_VERIFY_WITH_TIMEOUT(!failures.isEmpty(), 5000);
     QVERIFY(elapsed.elapsed() < 5000);
     QCOMPARE(failures.first().value(0).toString(), QStringLiteral("gnss"));
     QCOMPARE(failures.first().value(1).toString(),
              QStringLiteral("gnss-provider-not-installed"));
-    QVERIFY(!controller.isApplied(
-        QStringLiteral("profile"), QStringLiteral("gnss")));
+    // The missing provider must not wedge the transaction: the rest of the
+    // profile applies and later profile switches are not rejected.
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.isTransitioning(), 5000);
+    QVERIFY(controller.isActive(QStringLiteral("sensors")));
+    QVERIFY(!controller.isActive(QStringLiteral("gnss")));
+    QVERIFY(controller.isRequirementsApplied(
+        QStringLiteral("profile"),
+        {QStringLiteral("gnss"), QStringLiteral("sensors")}));
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("profile"), {QStringLiteral("sensors")},
+        QStringLiteral("normal")));
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.isTransitioning(), 5000);
+    QVERIFY(controller.isRequirementsApplied(
+        QStringLiteral("profile"), {QStringLiteral("sensors")}));
+    QCOMPARE(runner.states.value(QStringLiteral("gnss")),
+             QStringLiteral("inactive"));
+}
+
+void TestSubsystems::testLiveModemHeldByAudioIsNotStopped()
+{
+    FakeSubsystemRunner runner;
+    // Audio boots the modem Q6, so a status probe reports it live without a
+    // modem unit and stopping it fails while audio runs.
+    runner.states[QStringLiteral("modem")] = QStringLiteral("faulted");
+    runner.hardwareStates[QStringLiteral("modem")] =
+        QStringLiteral("faulted");
+    runner.hardwareReasons[QStringLiteral("modem")] =
+        QStringLiteral("live-without-active-unit:inactive");
+    runner.reasons[QStringLiteral("modem")] =
+        QStringLiteral("hardware-stop-failed");
+    runner.failStops = QStringLiteral("modem");
+    SubsystemController controller(&runner);
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("profile"), {QStringLiteral("audio")},
+        QStringLiteral("workout")));
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.isTransitioning(), 5000);
+    QVERIFY(controller.isActive(QStringLiteral("audio")));
+    QVERIFY(controller.isRequirementsApplied(
+        QStringLiteral("profile"), {QStringLiteral("audio")}));
+    QVERIFY(controller.diagnostics()
+                .value(QStringLiteral("last_error")).toString().isEmpty());
+
+    // Once audio is gone the modem is released with it.
+    runner.failStops.clear();
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("profile"), {QStringLiteral("sensors")},
+        QStringLiteral("normal")));
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.isTransitioning(), 5000);
+    QCOMPARE(runner.states.value(QStringLiteral("modem")),
+             QStringLiteral("inactive"));
 }
 
 void TestSubsystems::testPendingTransactionRetry()

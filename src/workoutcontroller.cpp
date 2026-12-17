@@ -10,6 +10,7 @@
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QScopedValueRollback>
 #include <QUuid>
 #include <QDebug>
 #include <limits>
@@ -121,6 +122,7 @@ WorkoutController::WorkoutController(
     , m_startVerificationTimer()
     , m_startVerificationDeadlineMs(0)
     , m_lastStartLeaseRenewalMs(0)
+    , m_advancingStart(false)
     , m_startVerificationTimeoutMs(
           DEFAULT_START_VERIFICATION_TIMEOUT_MS)
 {
@@ -315,6 +317,9 @@ bool WorkoutController::startWorkout(const QString &workoutType)
         return false;
     if (!beginProfileTransaction(
             profile, QStringLiteral("workout start ") + workoutType)) {
+        // The start step already rolled back with its specific reason.
+        if (m_startPhase == StartPhase::Idle)
+            return false;
         return rollbackStart(QStringLiteral("profile_transaction_failed"));
     }
     if (m_startPhase != StartPhase::Idle) {
@@ -438,6 +443,13 @@ bool WorkoutController::advanceStartTransition()
     if (m_startPhase == StartPhase::Idle)
         return m_active;
 
+    // Renewing a lease emits leasesChanged, which calls back into this
+    // function. Without the guard the renewal below recursed until the stack
+    // overflowed whenever a start waited more than 30 s for a heart rate.
+    if (m_advancingStart)
+        return true;
+    const QScopedValueRollback<bool> advancing(m_advancingStart, true);
+
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     if (m_startVerificationDeadlineMs > 0 &&
         nowMs >= m_startVerificationDeadlineMs) {
@@ -455,6 +467,20 @@ bool WorkoutController::advanceStartTransition()
              !m_subsystems->isRequirementsApplied(
                  QStringLiteral("profile"), requirements))) {
             return true;
+        }
+        // A required subsystem that can never come up (no GNSS provider)
+        // no longer blocks the profile transaction, so the start must refuse
+        // it here instead of running a GPS workout without GPS.
+        if (m_subsystems) {
+            for (const QString &subsystem : requirements) {
+                const QString reason = m_subsystems->state(subsystem).reason;
+                if (SubsystemController::isPermanentStartFailure(reason)) {
+                    recordFault(subsystem, reason);
+                    failStartVerification(
+                        QStringLiteral("subsystem_unavailable"));
+                    return false;
+                }
+            }
         }
         if (!commitProfileTransaction()) {
             failStartVerification(QStringLiteral("profile_commit_failed"));

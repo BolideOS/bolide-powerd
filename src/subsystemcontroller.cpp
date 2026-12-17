@@ -230,6 +230,8 @@ struct SubsystemController::AsyncResult {
     QString reason;
     QMap<QString, State> states;
     QMap<QString, QSet<QString>> applied;
+    // Subsystems that stayed permanently degraded (reason cannot clear).
+    QMap<QString, QString> unavailable;
 };
 
 SubsystemCommandRunner::Result ProcessSubsystemCommandRunner::run(
@@ -656,6 +658,13 @@ SubsystemController::executeAsyncRequirements(
             verifiedStart(subsystem, state)) {
             continue;
         }
+        // A provider that is not installed cannot be started by retrying.
+        // Leave it degraded so the rest of the profile still applies and the
+        // transaction settles instead of failing every few seconds.
+        if (permanentStartDegradation(state)) {
+            result.unavailable.insert(subsystem, state.reason);
+            continue;
+        }
         const bool restart =
             activeUnits.contains(subsystem);
         SubsystemCommandRunner::Result submitted;
@@ -694,6 +703,10 @@ SubsystemController::executeAsyncRequirements(
             break;
         }
         if (!verifiedStart(subsystem, state)) {
+            if (permanentStartDegradation(state)) {
+                result.unavailable.insert(subsystem, state.reason);
+                continue;
+            }
             result.success = false;
             result.subsystem = subsystem;
             result.reason = timedOut
@@ -726,7 +739,14 @@ SubsystemController::executeAsyncRequirements(
                 state.hardwareValue == QLatin1String("active") ||
                 state.hardwareValue == QLatin1String("degraded") ||
                 state.hardwareValue == QLatin1String("faulted");
+            // The ADSP shares the modem Q6 and rmt_storage, so a live modem
+            // is owned by the audio stack while audio is required. Stopping
+            // it then always fails and would wedge the transaction.
+            const bool heldByAudio =
+                subsystem == QLatin1String("modem") &&
+                desired.contains(QStringLiteral("audio"));
             const bool needsStop = !desired.contains(subsystem) &&
+                !heldByAudio &&
                 !verifiedStop(subsystem, state) &&
                 !(!activeUnits.contains(subsystem) &&
                   terminalUnownedHardwareFault(subsystem, state)) &&
@@ -967,6 +987,10 @@ void SubsystemController::handleAsyncResult(const AsyncResult &result)
         m_sensorStartupResetPending = false;
         m_appliedRequirements = result.applied;
         m_lastError.clear();
+        for (auto it = result.unavailable.constBegin();
+             it != result.unavailable.constEnd(); ++it) {
+            emit transitionFailed(it.key(), it.value());
+        }
         for (auto it = result.applied.constBegin();
              it != result.applied.constEnd(); ++it)
             emit requirementsApplied(it.key());

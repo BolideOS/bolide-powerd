@@ -668,9 +668,20 @@ A workout start whose required subsystem reports a permanent degraded state
 (`gnss-provider-not-installed`) fails at the next subsystem poll with
 `faults.start = subsystem_unavailable` and rolls the profile back, instead of
 waiting out the 120 s transaction deadline. Other degraded reasons keep the
-normal retry behavior. A stop that waits for an async profile restore reports
+normal retry behavior. Selecting a power profile that merely needs such a
+subsystem (any GPS profile, including Workout) does not fail the profile
+transaction: the unavailable subsystem stays `degraded`, the rest of the
+profile (sensors, audio) applies, and later profile switches are not
+rejected as transitioning. A stop that waits for an async profile restore reports
 `profile: restore_failed` only while the restore is pending; the fault is
-cleared when the stop completes.
+cleared when the stop completes. A modem that audio holds live (the Q6 and
+rmt_storage are shared with the ADSP stack) is not stopped while audio is
+running, so a profile switch no longer fails with
+`startup:modem:stop-submission-failed`. The 30 s sensor-lease renewal while a
+workout start waits in `lease_verification_pending` is guarded against
+re-entry: `renewLease` emits `leasesChanged`, which re-enters
+`advanceStartTransition`, and that used to recurse until powerd overflowed its
+stack.
 The native evdev reader acquires a two-second kernel suspend hold before
 posting a physical press to Qt. The renderer acquires a fifteen-second hold
 before panel control and renews it every five seconds only while the panel
