@@ -502,6 +502,7 @@ private slots:
     void testRadioSyncWindowIsBoundedAndRetryable();
     void testRadioRequestedIgnoresProfileSyncState();
     void testBleIdleShutdownSwitchesOffAnUnusedRadio();
+    void testBleIdleShutdownLeavesProfileHeldRadiosAlone();
     void testBleIdleShutdownTrustsOnlyAFullIdleStretch();
     void testBleIdleShutdownHoldsAWakeLockOnlyWhileCounting();
     void testAirplaneModeOverridesPolicyButNotManualRadios();
@@ -2672,6 +2673,56 @@ void TestSubsystems::testBleIdleShutdownSwitchesOffAnUnusedRadio()
     config.ble.state = RadioState::On;
     QVERIFY(radio.applyConfig(config));
     QVERIFY(!radio.m_bleIdleTimer.isActive());
+}
+
+void TestSubsystems::testBleIdleShutdownLeavesProfileHeldRadiosAlone()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    RadioController radio(&controller);
+    QSignalSpy shutdowns(&radio, &RadioController::bleIdleShutdown);
+    radio.setBleActivityProbe(
+        [](RadioController::BleActivityReport report) {
+            report(RadioController::BleActivity::Idle);
+        });
+    const auto poll = [&radio] {
+        QVERIFY(QMetaObject::invokeMethod(
+            &radio, "pollBleIdle", Qt::DirectConnection));
+    };
+
+    // A profile that calls for Bluetooth keeps it on, however idle it is,
+    // and the toggle is not flipped off under a radio that stays up.
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("profile"), {QStringLiteral("bluetooth")},
+        QStringLiteral("test")));
+    QVERIFY(radio.setBleState(true));
+    radio.m_bleIdleSinceMs = testNowMs() - 121000;
+    poll();
+    QVERIFY(radio.bleRequested());
+    QCOMPARE(shutdowns.count(), 0);
+    QCOMPARE(radio.m_bleIdleSinceMs, qint64(-1));
+    QVERIFY(controller.isActive(QStringLiteral("bluetooth")));
+
+    // A profile that does not (Week) leaves the radio to the idle watch,
+    // which still wants a full idle stretch after the profile let go.
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("profile"), QSet<QString>(), QStringLiteral("test")));
+    poll();
+    QCOMPARE(shutdowns.count(), 0);
+    radio.m_bleIdleSinceMs = testNowMs() - 121000;
+    poll();
+    QCOMPARE(shutdowns.count(), 1);
+    QVERIFY(!radio.bleRequested());
+    QTRY_VERIFY(!controller.isActive(QStringLiteral("bluetooth")));
+
+    // Wi-Fi demand never counts as a reason to hold Bluetooth.
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("profile"), {QStringLiteral("wifi")},
+        QStringLiteral("test")));
+    QVERIFY(radio.setBleState(true));
+    radio.m_bleIdleSinceMs = testNowMs() - 121000;
+    poll();
+    QCOMPARE(shutdowns.count(), 2);
 }
 
 void TestSubsystems::testBleIdleShutdownTrustsOnlyAFullIdleStretch()

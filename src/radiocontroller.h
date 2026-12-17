@@ -110,6 +110,7 @@ private:
     void syncBleIdleWatch(bool restartClock);
     void restartBleIdleClock();
     void noteBleBusy(const QString &why);
+    bool bleHeldByPolicy() const;
     void onBleProbeResult(quint64 generation, BleActivity activity);
     void shutdownIdleBle(qint64 idleMs);
     void holdBleWakeLock(qint64 ms);

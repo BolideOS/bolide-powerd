@@ -1274,6 +1274,17 @@ bool SubsystemController::isRequirementsApplied(
     return m_appliedRequirements.value(owner) == subsystems;
 }
 
+bool SubsystemController::isRequiredByOther(
+    const QString &subsystem, const QString &exceptOwner) const
+{
+    for (auto it = m_intendedRequirements.constBegin();
+         it != m_intendedRequirements.constEnd(); ++it) {
+        if (it.key() != exceptOwner && it.value().contains(subsystem))
+            return true;
+    }
+    return false;
+}
+
 bool SubsystemController::hasPendingRequirements(
     const QString &owner) const
 {

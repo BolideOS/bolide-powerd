@@ -631,6 +631,10 @@ void RadioController::pollBleIdle()
         noteBleBusy(QStringLiteral("busy"));
         return;
     }
+    if (bleHeldByPolicy()) {
+        noteBleBusy(QStringLiteral("held"));
+        return;
+    }
     if (m_bleProbeInFlight)
         return;
     m_bleProbeInFlight = true;
@@ -640,6 +644,17 @@ void RadioController::pollBleIdle()
         if (self)
             self->onBleProbeResult(generation, activity);
     });
+}
+
+// A profile (Manual mode), a workout or a sync window can hold Bluetooth on
+// through its own requirement. The user's request is never what keeps the
+// radio up then, so it is not the idle watch's to cut and the toggle must
+// not be flipped off under a radio that stays on.
+bool RadioController::bleHeldByPolicy() const
+{
+    return m_subsystems &&
+           m_subsystems->isRequiredByOther(
+               QStringLiteral("bluetooth"), QStringLiteral("radio-manual"));
 }
 
 void RadioController::noteBleBusy(const QString &why)
@@ -658,6 +673,10 @@ void RadioController::onBleProbeResult(quint64 generation, BleActivity activity)
         return;
     m_bleProbeInFlight = false;
     const bool busy = m_bleBusy && m_bleBusy();
+    if (bleHeldByPolicy()) {
+        noteBleBusy(QStringLiteral("held"));
+        return;
+    }
     if (busy || activity != BleActivity::Idle) {
         // Not being able to tell is never grounds to cut a radio off, and an
         // idle stretch has to be seen end to end.
