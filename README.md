@@ -1289,6 +1289,8 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `RenewWakeLease` | `leaseId, ttlMs` | JSON result string | Extend a wake lease to `now + ttlMs` |
 | `ReleaseWakeLease` | `leaseId` | JSON result string | Release a wake lease |
 | `GetWakeLeaseState` | none | JSON string | Whether wake leases exist and each lease's expiry |
+| `GetRadioSyncSchedule` | none | JSON string | Scheduled radio sync per radio (`bluetooth`, `wifi`): `interval_minutes` (0 = off), `start_minute` of the day, and the `next_fire` epoch second (-1 when off) |
+| `SetRadioSyncSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Turn the radio on at the start time and every 30 min, 1, 2, 4, 8, 12 or 24 h after it, until the 2 minute idle shutdown turns it off again; 0 switches the schedule off |
 | `ImportLegacyHealthBatch` | `batchJson: string` | JSON result string | Atomically import a read-only fitness migration batch |
 | `GetImportedHealthRecord` | `destinationId: string` | JSON string | Exact authoritative payload readback |
 | `GetImportedHealthRecords` | `kind, offset, limit` | JSON string | Bounded ordered imported-record cursor, at most 500 |

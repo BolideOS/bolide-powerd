@@ -26,6 +26,7 @@
 #include "subsystemcontroller.h"
 #include "subsystempolicy.h"
 #include "radiocontroller.h"
+#include "radiosyncscheduler.h"
 #include "systemcontroller.h"
 #include "automationengine.h"
 #include "healthstore.h"
@@ -490,11 +491,20 @@ int main(int argc, char *argv[])
             radioController.bleIdle().activityMayHaveChanged();
     });
 
+    // Bluetooth or Wi-Fi comes on at the times the user scheduled, so the
+    // watch can sync; the idle shutdown above turns it off again.
+    RadioSyncScheduler radioSync(
+        configDir + QLatin1String("/radio-sync.json"), &app);
+    radioSync.setStarter([&radioController](const QString &radio) {
+        return radioController.startScheduledSync(radio);
+    });
+    radioSync.start();
+
     DBusInterface dbusIface(&profileManager, &batteryMonitor, &healthMonitor,
                             &healthStore, &sensorLeases, &subsystems,
                             &workoutController, &userLifecycle,
                             &displayController, &systemController,
-                            &audioLeases, &wakeLeases);
+                            &audioLeases, &wakeLeases, &radioSync);
 
     // Relay battery changes to D-Bus signal (must be after dbusIface construction)
     QObject::connect(&batteryMonitor, &BatteryMonitor::significantChange,

@@ -16,6 +16,7 @@ set(POWERD_CORE_SOURCES
     sysfsbackend.cpp
     radiocontroller.cpp
     radioidlewatch.cpp
+    radiosyncscheduler.cpp
     systemcontroller.cpp
     automationengine.cpp
     activityclassifier.cpp
@@ -54,6 +55,7 @@ set(POWERD_CORE_HEADERS
     sysfsbackend.h
     radiocontroller.h
     radioidlewatch.h
+    radiosyncscheduler.h
     systemcontroller.h
     automationengine.h
     activityclassifier.h

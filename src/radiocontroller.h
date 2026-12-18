@@ -41,6 +41,12 @@ public:
     RadioIdleWatch &bleIdle() { return *m_bleIdle; }
     RadioIdleWatch &wifiIdle() { return *m_wifiIdle; }
 
+    // Switches a radio ("bluetooth" or "wifi") on for a scheduled sync as
+    // the user's own request, so the idle watch turns it off again. Returns
+    // "started", "already_on", "airplane" or "failed"; airplane mode keeps
+    // the schedule from starting anything.
+    QString startScheduledSync(const QString &radio);
+
     // Airplane mode shuts Wi-Fi, Bluetooth and the modem down whatever the
     // profile or its sync schedule says, and keeps policy from starting them
     // again. The user can still switch a radio on by hand. The flag survives
@@ -67,6 +73,8 @@ signals:
     // The idle shutdown switched the user's request for a radio ("bluetooth"
     // or "wifi") off.
     void radioIdleShutdown(const QString &subsystem);
+    // A scheduled sync switched the user's request for a radio on.
+    void radioScheduledStart(const QString &subsystem);
 
 private slots:
     void onSyncTimer();

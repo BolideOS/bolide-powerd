@@ -6,6 +6,10 @@ After=dbus.service
 Type=dbus
 BusName=org.bolideos.powerd
 ExecStart=/usr/bin/bolide-powerd
+# Qt writes plain stderr lines, which journald files as info and its
+# MaxLevelStore=warning then drops, so every powerd warning (a radio idle
+# shutdown, a failed helper) was lost. A syslog priority prefix keeps them.
+Environment="QT_MESSAGE_PATTERN=%%{if-fatal}<2>%%{endif}%%{if-critical}<3>%%{endif}%%{if-warning}<4>%%{endif}%%{if-info}<6>%%{endif}%%{if-debug}<7>%%{endif}%%{message}"
 Restart=on-failure
 RestartSec=5
 

@@ -270,6 +270,15 @@
     <method name="GetWakeLeaseState">
       <arg name="result" type="s" direction="out"/>
     </method>
+    <method name="GetRadioSyncSchedule">
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="SetRadioSyncSchedule">
+      <arg name="radio" type="s" direction="in"/>
+      <arg name="intervalMinutes" type="i" direction="in"/>
+      <arg name="startMinute" type="i" direction="in"/>
+      <arg name="accepted" type="b" direction="out"/>
+    </method>
     <method name="RequestInteractionBoost">
       <arg name="durationMs" type="i" direction="in"/>
       <arg name="accepted" type="b" direction="out"/>
@@ -282,6 +291,8 @@
     </signal>
 
     <signal name="ProfilesChanged"/>
+
+    <signal name="RadioSyncScheduleChanged"/>
 
     <signal name="WorkoutStarted">
       <arg name="workoutType" type="s"/>

@@ -22,6 +22,7 @@ class WorkoutController;
 class UserLifecycleController;
 class DisplayController;
 class SystemController;
+class RadioSyncScheduler;
 
 class DBusInterface : public QDBusAbstractAdaptor
 {
@@ -38,7 +39,8 @@ public:
                            DisplayController *display = nullptr,
                            SystemController *system = nullptr,
                            AudioLeaseManager *audioLeases = nullptr,
-                           WakeLeaseManager *wakeLeases = nullptr);
+                           WakeLeaseManager *wakeLeases = nullptr,
+                           RadioSyncScheduler *radioSync = nullptr);
 
 public Q_SLOTS:
     // Profile management
@@ -127,6 +129,12 @@ public Q_SLOTS:
     QString ReleaseWakeLease(const QString &leaseId);
     QString GetWakeLeaseState();
 
+    // Scheduled radio sync: Bluetooth or Wi-Fi comes on at a set time and
+    // every interval after it, then the idle shutdown turns it off again.
+    QString GetRadioSyncSchedule();
+    bool SetRadioSyncSchedule(const QString &radio, int intervalMinutes,
+                              int startMinute);
+
 Q_SIGNALS:
     void ActiveProfileChanged(const QString &id, const QString &name);
     void ProfilesChanged();
@@ -141,6 +149,7 @@ Q_SIGNALS:
     void HealthSettingsChanged(const QString &settingsJson);
     void HealthDataUpdated(const QString &metric);
     void DisplayStateChanged(const QString &stateJson);
+    void RadioSyncScheduleChanged();
 
 private Q_SLOTS:
     void onProfileManagerActiveProfileChanged(const QString &id, const QString &name);
@@ -179,6 +188,7 @@ private:
     SystemController *m_systemController;
     AudioLeaseManager *m_audioLeases;
     WakeLeaseManager *m_wakeLeases;
+    RadioSyncScheduler *m_radioSync;
     QHash<quint64, PendingDisplayReply> m_pendingDisplayReplies;
     QString m_cachedProfilesJson;  // Invalidated on ProfilesChanged
 

@@ -304,6 +304,21 @@ bool RadioController::setWifiState(bool enabled)
     return applied;
 }
 
+QString RadioController::startScheduledSync(const QString &radio)
+{
+    const bool ble = radio == QLatin1String("bluetooth");
+    if (!ble && radio != QLatin1String("wifi"))
+        return QStringLiteral("failed");
+    if (m_airplaneMode)
+        return QStringLiteral("airplane");
+    if (ble ? m_manualBleRequested : m_manualWifiRequested)
+        return QStringLiteral("already_on");
+    if (!(ble ? setBleState(true) : setWifiState(true)))
+        return QStringLiteral("failed");
+    emit radioScheduledStart(radio);
+    return QStringLiteral("started");
+}
+
 bool RadioController::setLteState(const QString &state)
 {
     // LTE/modem control varies by hardware — no generic solution exists yet

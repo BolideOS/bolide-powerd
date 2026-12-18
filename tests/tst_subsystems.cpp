@@ -511,6 +511,8 @@ private slots:
     void testIdleShutdownHoldsAWakeLockOnlyWhileCounting();
     void testIdleShutdownCountsEachRadioSeparately();
     void testAirplaneModeOverridesPolicyButNotManualRadios();
+    void testScheduledSyncStartsARadioTheIdleWatchThenStops_data();
+    void testScheduledSyncStartsARadioTheIdleWatchThenStops();
     void testAirplaneModePersistsAcrossRestart();
 };
 
@@ -3038,6 +3040,66 @@ void TestSubsystems::testRadioSyncWindowIsBoundedAndRetryable()
                  .value(QStringLiteral("retry_pending")).toBool());
     QVERIFY(radio.diagnostics()
                 .value(QStringLiteral("sync_subsystem")).toString().isEmpty());
+}
+
+void TestSubsystems::testScheduledSyncStartsARadioTheIdleWatchThenStops_data()
+{
+    addIdleRadioRows();
+}
+
+void TestSubsystems::testScheduledSyncStartsARadioTheIdleWatchThenStops()
+{
+    QFETCH(bool, ble);
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    RadioController radio(&controller);
+    const IdleTarget target{radio, ble};
+    RadioIdleWatch &watch = target.watch();
+    QSignalSpy starts(&radio, &RadioController::radioScheduledStart);
+    QSignalSpy shutdowns(&radio, &RadioController::radioIdleShutdown);
+    watch.setProbe([](RadioIdleWatch::Report report) {
+        report(RadioIdleWatch::Activity::Idle);
+    });
+
+    QCOMPARE(radio.startScheduledSync(QStringLiteral("nfc")),
+             QStringLiteral("failed"));
+    QCOMPARE(starts.count(), 0);
+
+    // The sync is the user's own request, so the idle watch is counting.
+    QCOMPARE(radio.startScheduledSync(target.subsystem()),
+             QStringLiteral("started"));
+    QVERIFY(target.requested());
+    QVERIFY(watch.m_timer.isActive());
+    QCOMPARE(starts.count(), 1);
+    QCOMPARE(starts.first().first().toString(), target.subsystem());
+    QTRY_VERIFY(controller.isActive(target.subsystem()));
+    QVERIFY(!controller.isActive(target.otherSubsystem()));
+
+    // Already on, by hand or from an earlier sync: nothing to restart.
+    QCOMPARE(radio.startScheduledSync(target.subsystem()),
+             QStringLiteral("already_on"));
+    QCOMPARE(starts.count(), 1);
+
+    // Nothing is forced off: the idle watch does it after its idle stretch.
+    QCOMPARE(shutdowns.count(), 0);
+    watch.m_idleSinceMs = testNowMs() - 121000;
+    QVERIFY(pollIdleWatch(watch));
+    QVERIFY(!target.requested());
+    QCOMPARE(shutdowns.count(), 1);
+    QTRY_VERIFY(!controller.isActive(target.subsystem()));
+
+    // The next scheduled sync starts it again.
+    QCOMPARE(radio.startScheduledSync(target.subsystem()),
+             QStringLiteral("started"));
+    QCOMPARE(starts.count(), 2);
+
+    // Airplane mode keeps the schedule from starting a radio.
+    QVERIFY(radio.setAirplaneMode(true));
+    QTRY_VERIFY(!controller.isActive(target.subsystem()));
+    QCOMPARE(radio.startScheduledSync(target.subsystem()),
+             QStringLiteral("airplane"));
+    QVERIFY(!target.requested());
+    QCOMPARE(starts.count(), 2);
 }
 
 void TestSubsystems::testAirplaneModeOverridesPolicyButNotManualRadios()

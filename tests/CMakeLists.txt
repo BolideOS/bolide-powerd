@@ -64,6 +64,10 @@ else()
     add_test(NAME tst_subsystems COMMAND tst_subsystems)
 endif()
 
+add_executable(tst_radiosyncscheduler tst_radiosyncscheduler.cpp)
+target_link_libraries(tst_radiosyncscheduler Qt5::Test powerd-core)
+add_test(NAME tst_radiosyncscheduler COMMAND tst_radiosyncscheduler)
+
 add_executable(tst_wakelease tst_wakelease.cpp)
 target_link_libraries(tst_wakelease Qt5::Test Qt5::DBus powerd-core)
 if(DBUS_RUN_SESSION)
