@@ -1291,6 +1291,11 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `GetWakeLeaseState` | none | JSON string | Whether wake leases exist and each lease's expiry |
 | `GetRadioSyncSchedule` | none | JSON string | Scheduled radio sync per radio (`bluetooth`, `wifi`): `interval_minutes` (0 = off), `start_minute` of the day, and the `next_fire` epoch second (-1 when off) |
 | `SetRadioSyncSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Turn the radio on at the start time and every 30 min, 1, 2, 4, 8, 12 or 24 h after it, until the 2 minute idle shutdown turns it off again; 0 switches the schedule off |
+| `GetRadioOffSchedule` | none | JSON string | Scheduled radio *off* nudge per radio (`bluetooth`, `wifi`): same `interval_minutes`/`start_minute`/`next_fire` shape as the sync schedule, reusing the identical `RadioSyncScheduler` mechanism (one-shot `CLOCK_REALTIME_ALARM` timers, no polling) for the opposite direction |
+| `SetRadioOffSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Switch the radio off at the start time and every interval after it (e.g. "Bluetooth off from 23:00, every 8 h"); this is a nudge, not a lock — the user, a profile, or the sync schedule can still switch the radio back on inside the window; 0 switches the schedule off |
+| `GetDisplayTimeoutMs` | none | int | Current persisted screen-inactivity timeout in milliseconds (default 7000, i.e. today's behaviour) |
+| `SetDisplayTimeoutMs` | `ms: int` | bool | Persist a new inactivity timeout; must be one of `GetDisplayTimeoutChoicesMs()`. Read by both the inactivity timer and the lifecycle arm, so it takes effect immediately with no restart |
+| `GetDisplayTimeoutChoicesMs` | none | JSON string | Allowed timeout values in ms: `[5000, 7000, 15000, 30000, 60000, 120000, 300000]` (5 s, 7 s, 15 s, 30 s, 1 min, 2 min, 5 min) |
 | `ImportLegacyHealthBatch` | `batchJson: string` | JSON result string | Atomically import a read-only fitness migration batch |
 | `GetImportedHealthRecord` | `destinationId: string` | JSON string | Exact authoritative payload readback |
 | `GetImportedHealthRecords` | `kind, offset, limit` | JSON string | Bounded ordered imported-record cursor, at most 500 |

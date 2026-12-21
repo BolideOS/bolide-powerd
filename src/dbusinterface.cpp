@@ -28,7 +28,8 @@ DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
                              SystemController *system,
                              AudioLeaseManager *audioLeases,
                              WakeLeaseManager *wakeLeases,
-                             RadioSyncScheduler *radioSync)
+                             RadioSyncScheduler *radioSync,
+                             RadioSyncScheduler *radioOffSchedule)
     : QDBusAbstractAdaptor(pm)
     , m_profileManager(pm)
     , m_batteryMonitor(bm)
@@ -43,6 +44,7 @@ DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
     , m_audioLeases(audioLeases)
     , m_wakeLeases(wakeLeases)
     , m_radioSync(radioSync)
+    , m_radioOffSchedule(radioOffSchedule)
 {
     // Connect ProfileManager signals to D-Bus signals
     connect(m_profileManager, &ProfileManager::activeProfileChanged,
@@ -65,6 +67,11 @@ DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
     if (m_radioSync) {
         connect(m_radioSync, &RadioSyncScheduler::scheduleChanged,
                 this, &DBusInterface::RadioSyncScheduleChanged);
+    }
+
+    if (m_radioOffSchedule) {
+        connect(m_radioOffSchedule, &RadioSyncScheduler::scheduleChanged,
+                this, &DBusInterface::RadioOffScheduleChanged);
     }
 
     // Forward health monitor signals
@@ -603,6 +610,9 @@ QString DBusInterface::GetCurrentState()
             m_displayController->diagnostics();
     if (m_radioSync)
         state[QLatin1String("radio_sync")] = m_radioSync->diagnostics();
+    if (m_radioOffSchedule)
+        state[QLatin1String("radio_off_schedule")] =
+            m_radioOffSchedule->diagnostics();
 
     QJsonDocument doc(state);
     return QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
@@ -1092,6 +1102,50 @@ bool DBusInterface::SetRadioSyncSchedule(
         m_lifecycleController->setDemand(
             QStringLiteral("settings"), true, 30);
     return m_radioSync->setSchedule(radio, intervalMinutes, startMinute);
+}
+
+QString DBusInterface::GetRadioOffSchedule()
+{
+    if (!m_radioOffSchedule)
+        return QStringLiteral("{}");
+    return compactJson(m_radioOffSchedule->toJson());
+}
+
+bool DBusInterface::SetRadioOffSchedule(
+    const QString &radio, int intervalMinutes, int startMinute)
+{
+    if (!m_radioOffSchedule)
+        return false;
+    if (m_lifecycleController)
+        m_lifecycleController->setDemand(
+            QStringLiteral("settings"), true, 30);
+    return m_radioOffSchedule->setSchedule(
+        radio, intervalMinutes, startMinute);
+}
+
+int DBusInterface::GetDisplayTimeoutMs()
+{
+    if (!m_displayController)
+        return 7000;
+    return m_displayController->inactivityTimeoutMs();
+}
+
+bool DBusInterface::SetDisplayTimeoutMs(int ms)
+{
+    if (!m_displayController)
+        return false;
+    if (!m_displayController->setInactivityTimeoutMs(ms))
+        return false;
+    emit DisplayTimeoutChanged(ms);
+    return true;
+}
+
+QString DBusInterface::GetDisplayTimeoutChoicesMs()
+{
+    QJsonArray choices;
+    for (int ms : DisplayController::inactivityTimeoutChoicesMs())
+        choices.append(ms);
+    return compactJson(QJsonObject{{QStringLiteral("choices"), choices}});
 }
 
 QString DBusInterface::wakeLeaseUnavailable() const

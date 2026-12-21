@@ -40,7 +40,8 @@ public:
                            SystemController *system = nullptr,
                            AudioLeaseManager *audioLeases = nullptr,
                            WakeLeaseManager *wakeLeases = nullptr,
-                           RadioSyncScheduler *radioSync = nullptr);
+                           RadioSyncScheduler *radioSync = nullptr,
+                           RadioSyncScheduler *radioOffSchedule = nullptr);
 
 public Q_SLOTS:
     // Profile management
@@ -135,6 +136,22 @@ public Q_SLOTS:
     bool SetRadioSyncSchedule(const QString &radio, int intervalMinutes,
                               int startMinute);
 
+    // Scheduled radio off: the reverse nudge, for a bedtime/off window (for
+    // example "Bluetooth off from 23:00"). Like the sync schedule, this is a
+    // one-shot nudge: it switches the radio off at the chosen time, but does
+    // not block the user, a profile or the sync schedule from switching it
+    // back on inside the window.
+    QString GetRadioOffSchedule();
+    bool SetRadioOffSchedule(const QString &radio, int intervalMinutes,
+                             int startMinute);
+
+    // Screen inactivity timeout, in milliseconds, before the panel blanks
+    // with no interaction leases held. See
+    // DisplayController::inactivityTimeoutChoicesMs() for the allowed values.
+    int GetDisplayTimeoutMs();
+    bool SetDisplayTimeoutMs(int ms);
+    QString GetDisplayTimeoutChoicesMs();
+
 Q_SIGNALS:
     void ActiveProfileChanged(const QString &id, const QString &name);
     void ProfilesChanged();
@@ -150,6 +167,8 @@ Q_SIGNALS:
     void HealthDataUpdated(const QString &metric);
     void DisplayStateChanged(const QString &stateJson);
     void RadioSyncScheduleChanged();
+    void RadioOffScheduleChanged();
+    void DisplayTimeoutChanged(int ms);
 
 private Q_SLOTS:
     void onProfileManagerActiveProfileChanged(const QString &id, const QString &name);
@@ -189,6 +208,7 @@ private:
     AudioLeaseManager *m_audioLeases;
     WakeLeaseManager *m_wakeLeases;
     RadioSyncScheduler *m_radioSync;
+    RadioSyncScheduler *m_radioOffSchedule;
     QHash<quint64, PendingDisplayReply> m_pendingDisplayReplies;
     QString m_cachedProfilesJson;  // Invalidated on ProfilesChanged
 

@@ -8,8 +8,12 @@
 
 #include <QDateTime>
 #include <QDebug>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QSaveFile>
 #include <QUuid>
 #include <algorithm>
 #include <climits>
@@ -36,7 +40,11 @@ constexpr int kInternalOperationTimeoutMs = 120000;
 // A blank that cannot finish in this time is retried by the blank watchdog.
 constexpr int kInternalDisplayOperationTimeoutMs = 30000;
 constexpr int kRecoveryDelayMs = 2000;
-constexpr int kNativeInactivityTimeoutMs = 7000;
+// Default screen-off timeout, and the choices offered for it. Keep in step
+// with DisplayUi.timeoutChoicesMs in bolide-shell.
+constexpr int kDefaultInactivityTimeoutMs = 7000;
+const int kInactivityTimeoutChoicesMs[] = {
+    5000, 7000, 15000, 30000, 60000, 120000, 300000};
 constexpr int kNativeInactivityRetryMs = 1000;
 // A finger resting on the panel (press-and-hold) keeps the display on, but
 // never longer than this after the contact began, so a stuck or stray
@@ -109,6 +117,7 @@ DisplayController::DisplayController(
     , m_touchQuiesce([](QString *reason) {
           return TouchQuiesce::disableEasyWake(reason);
       })
+    , m_inactivityTimeoutMs(kDefaultInactivityTimeoutMs)
 {
     connect(&m_operationTimer, &QTimer::timeout,
             this, &DisplayController::onOperationTimeout);
@@ -329,7 +338,7 @@ void DisplayController::noteUserInteraction()
         !m_backendAvailable || !m_displayKnown || !displayOn() ||
         !m_leases.isEmpty())
         return;
-    m_nativeInactivityTimer.start(kNativeInactivityTimeoutMs);
+    m_nativeInactivityTimer.start(m_inactivityTimeoutMs);
 }
 
 bool DisplayController::cancelPendingInactivityBlank()
@@ -544,6 +553,7 @@ QJsonObject DisplayController::state() const
         m_appliedPolicy.tapEnabled;
     result[QStringLiteral("blank_policy")] =
         m_appliedPolicy.blankPolicy;
+    result[QStringLiteral("inactivity_timeout_ms")] = m_inactivityTimeoutMs;
     result[QStringLiteral("battery_level")] = level;
     result[QStringLiteral("charging")] = charging;
     result[QStringLiteral("charger_connected")] = chargerConnected;
@@ -1648,7 +1658,7 @@ void DisplayController::onNativeInactivityTimeout()
             (monotonicNanoseconds() - m_touchContactSinceNs) / 1000000;
         if (heldMs >= 0 && heldMs < kHeldContactMaxMs) {
             m_nativeInactivityTimer.start(static_cast<int>(
-                std::min<qint64>(kNativeInactivityTimeoutMs,
+                std::min<qint64>(m_inactivityTimeoutMs,
                                  kHeldContactMaxMs - heldMs)));
             return;
         }
@@ -2395,7 +2405,7 @@ void DisplayController::scheduleNativeInactivity()
         return;
     }
     if (!m_nativeInactivityTimer.isActive())
-        m_nativeInactivityTimer.start(kNativeInactivityTimeoutMs);
+        m_nativeInactivityTimer.start(m_inactivityTimeoutMs);
 }
 
 void DisplayController::setBlankOwed(bool owed)
@@ -2498,4 +2508,62 @@ void DisplayController::clearFaultIfApplied()
     m_unknownReason.clear();
     m_faultRetryable = false;
 }
+
+QList<int> DisplayController::inactivityTimeoutChoicesMs()
+{
+    QList<int> choices;
+    for (int ms : kInactivityTimeoutChoicesMs)
+        choices.append(ms);
+    return choices;
+}
+
+void DisplayController::setInactivityTimeoutStatePath(const QString &path)
+{
+    m_inactivityTimeoutStatePath = path;
+    loadInactivityTimeout();
+}
+
+void DisplayController::loadInactivityTimeout()
+{
+    m_inactivityTimeoutMs = kDefaultInactivityTimeoutMs;
+    if (m_inactivityTimeoutStatePath.isEmpty())
+        return;
+    QFile file(m_inactivityTimeoutStatePath);
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    bool ok = false;
+    const int ms = file.readAll().trimmed().toInt(&ok);
+    if (ok && inactivityTimeoutChoicesMs().contains(ms))
+        m_inactivityTimeoutMs = ms;
+}
+
+bool DisplayController::setInactivityTimeoutMs(int ms)
+{
+    if (!inactivityTimeoutChoicesMs().contains(ms))
+        return false;
+    if (ms == m_inactivityTimeoutMs)
+        return true;
+    if (!m_inactivityTimeoutStatePath.isEmpty()) {
+        QDir().mkpath(QFileInfo(m_inactivityTimeoutStatePath).absolutePath());
+        QSaveFile file(m_inactivityTimeoutStatePath);
+        if (!file.open(QIODevice::WriteOnly)) {
+            qWarning() << "Display: cannot save inactivity timeout,"
+                       << file.errorString();
+            return false;
+        }
+        file.write(QByteArray::number(ms));
+        if (!file.commit()) {
+            qWarning() << "Display: cannot save inactivity timeout,"
+                       << file.errorString();
+            return false;
+        }
+    }
+    m_inactivityTimeoutMs = ms;
+    // A shorter timeout than the one a pending blank was armed with should
+    // take effect at once rather than waiting for the next interaction.
+    if (m_nativeInactivityArmed && m_nativeInactivityTimer.isActive())
+        m_nativeInactivityTimer.start(m_inactivityTimeoutMs);
+    return true;
+}
+
 

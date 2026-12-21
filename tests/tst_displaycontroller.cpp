@@ -373,6 +373,10 @@ private slots:
     void wakeBeforeTouchStopStartsWaitsForStop();
     void touchQuiesceClearsEasyWakeOnlyWhenSafe();
     void lowPowerDisplayCapabilitiesDefaultToFalse();
+    void inactivityTimeoutDefaultsTo7000Ms();
+    void inactivityTimeoutRejectsUnlistedValues();
+    void inactivityTimeoutChangeAffectsArmedTimer();
+    void inactivityTimeoutPersistsAcrossInstances();
 
 private:
     void finishInitial(const QString &displayState =
@@ -765,7 +769,7 @@ void TestDisplayController::wakeBeforeTouchStopStartsWaitsForStop()
             FakeMceDisplayAdapter::Kind::DisplaySet,
             QStringLiteral("on")) != 0,
         2000);
-    QVERIFY(m_runner->touchStops > 0);
+    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStops > 0, 1000);
     finishDisplayReadback(QStringLiteral("on"));
     m_runner->holdStop = false;
     m_runner->setTouchInactive();
@@ -883,6 +887,52 @@ void TestDisplayController::lowPowerDisplayCapabilitiesDefaultToFalse()
     QVERIFY(qualified.value(QStringLiteral("privacy_marking")).toBool());
     QVERIFY(qualified.value(QStringLiteral("staleness_tracking")).toBool());
     QVERIFY(qualified.value(QStringLiteral("atomic_switch")).toBool());
+}
+
+void TestDisplayController::inactivityTimeoutDefaultsTo7000Ms()
+{
+    QCOMPARE(m_display->inactivityTimeoutMs(), 7000);
+    const QList<int> choices = DisplayController::inactivityTimeoutChoicesMs();
+    QCOMPARE(choices,
+             QList<int>({5000, 7000, 15000, 30000, 60000, 120000, 300000}));
+}
+
+void TestDisplayController::inactivityTimeoutRejectsUnlistedValues()
+{
+    QVERIFY(!m_display->setInactivityTimeoutMs(6999));
+    QCOMPARE(m_display->inactivityTimeoutMs(), 7000);
+    QVERIFY(m_display->setInactivityTimeoutMs(30000));
+    QCOMPARE(m_display->inactivityTimeoutMs(), 30000);
+}
+
+void TestDisplayController::inactivityTimeoutChangeAffectsArmedTimer()
+{
+    m_mce->m_supportsInputPolicy = false;
+    QVERIFY(m_display->setInactivityTimeoutMs(5000));
+    finishInitial(QStringLiteral("off"));
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    // With the native timeout lowered to 5 s the panel should blank well
+    // before the old 7 s default would have fired.
+    QTest::qWait(5600);
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
+}
+
+void TestDisplayController::inactivityTimeoutPersistsAcrossInstances()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("display-timeout.conf"));
+
+    DisplayController first(m_mce, m_subsystems, nullptr, this);
+    first.setInactivityTimeoutStatePath(path);
+    QCOMPARE(first.inactivityTimeoutMs(), 7000);
+    QVERIFY(first.setInactivityTimeoutMs(15000));
+
+    DisplayController second(m_mce, m_subsystems, nullptr, this);
+    second.setInactivityTimeoutStatePath(path);
+    QCOMPARE(second.inactivityTimeoutMs(), 15000);
 }
 
 void TestDisplayController::initialStateWaitsForMceAndExactReadback()

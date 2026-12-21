@@ -190,6 +190,8 @@ int main(int argc, char *argv[])
         selectDisplayBackend(std::move(nativeDisplayCandidate));
     DisplayController displayController(
         displayBackend.get(), &subsystems, &batteryMonitor, &app);
+    displayController.setInactivityTimeoutStatePath(
+        configDir + QLatin1String("/display-timeout.conf"));
     SystemController systemController(&app);
     qInfo() << "System controller initialized, systemd available:"
             << systemController.isSystemdAvailable();
@@ -500,11 +502,35 @@ int main(int argc, char *argv[])
     });
     radioSync.start();
 
+    // The reverse of the above: Bluetooth or Wi-Fi goes off at the chosen
+    // time (for example overnight), the same way the sync schedule nudges a
+    // radio on. It is a one-shot nudge, not a lock: the user, a profile or
+    // the sync schedule above can still switch the radio back on inside the
+    // window, same as the idle shutdown can undo a scheduled sync.
+    RadioSyncScheduler radioOffSchedule(
+        configDir + QLatin1String("/radio-off-schedule.json"), &app);
+    radioOffSchedule.setStarter([&radioController](const QString &radio) {
+        if (radioController.airplaneMode())
+            return QStringLiteral("airplane");
+        const bool ble = radio == QLatin1String("bluetooth");
+        const bool alreadyOff =
+            ble ? !radioController.bleRequested()
+                : !radioController.wifiRequested();
+        const bool ok = ble ? radioController.setBleState(false)
+                            : radioController.setWifiState(false);
+        if (!ok)
+            return QStringLiteral("failed");
+        return alreadyOff ? QStringLiteral("already_off")
+                          : QStringLiteral("started");
+    });
+    radioOffSchedule.start();
+
     DBusInterface dbusIface(&profileManager, &batteryMonitor, &healthMonitor,
                             &healthStore, &sensorLeases, &subsystems,
                             &workoutController, &userLifecycle,
                             &displayController, &systemController,
-                            &audioLeases, &wakeLeases, &radioSync);
+                            &audioLeases, &wakeLeases, &radioSync,
+                            &radioOffSchedule);
 
     // Relay battery changes to D-Bus signal (must be after dbusIface construction)
     QObject::connect(&batteryMonitor, &BatteryMonitor::significantChange,

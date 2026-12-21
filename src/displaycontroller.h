@@ -56,6 +56,14 @@ public:
     QString stateJson() const;
     QJsonObject diagnostics() const;
 
+    // The idle timeout before the panel blanks with no interaction leases
+    // held, in milliseconds. Persisted so the choice survives a restart.
+    // Defaults to the native 7 s timeout.
+    static QList<int> inactivityTimeoutChoicesMs();
+    void setInactivityTimeoutStatePath(const QString &path);
+    int inactivityTimeoutMs() const { return m_inactivityTimeoutMs; }
+    bool setInactivityTimeoutMs(int ms);
+
 signals:
     void operationFinished(quint64 operationId,
                            const QJsonObject &result);
@@ -274,6 +282,7 @@ private:
     void markStateUnknown(const QString &reason);
     void markStateFault(const QString &reason, bool retryable);
     void clearFaultIfApplied();
+    void loadInactivityTimeout();
 
     DisplayBackend *m_backend;
     SubsystemController *m_subsystems;
@@ -328,6 +337,10 @@ private:
     qint64 m_touchContactSinceNs = 0;
     // Clears easy-wake in-process before a physical blank. Replaced by tests.
     std::function<bool(QString *reason)> m_touchQuiesce;
+    // Persisted inactivity timeout; defaults to the native 7 s timeout until
+    // loaded from (or changed and saved to) m_inactivityTimeoutStatePath.
+    int m_inactivityTimeoutMs;
+    QString m_inactivityTimeoutStatePath;
     friend class TestDisplayController;
 };
 
