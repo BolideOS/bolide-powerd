@@ -70,6 +70,7 @@ signals:
     void stateChanged(const QJsonObject &state);
     void displayStateChanged(const QString &state);
     void displayKnownChanged(bool known);
+    void physicalButtonBlankedDisplay();
 
 private slots:
     void onBackendAvailabilityChanged(bool available);

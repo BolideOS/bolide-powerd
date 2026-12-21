@@ -357,6 +357,7 @@ private slots:
     void retryableTouchStartFailureIsNotApplied();
     void retryableTouchStopFailureKeepsLease();
     void releasingLeaseWaitsForOnAfterUnexpectedBlank();
+    void releasingLeaseAfterPhysicalOffKeepsDisplayDark();
     void publicTimeoutReconcilesLateTouchActivation();
     void queuedPublicOperationHonorsOwnDeadline();
     void aodLpmReadbackCompletesBlankRequest();
@@ -514,7 +515,11 @@ void TestDisplayController::physicalButtonTogglesNativeDisplay()
     native.finishInitial(QStringLiteral("off"));
     QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
 
+    QSignalSpy blanked(
+        &controller, &DisplayController::physicalButtonBlankedDisplay);
     QVERIFY(controller.handlePhysicalButtonInput(1000000, 1005000));
+    // A press that wakes the display is not a blanking press.
+    QCOMPARE(blanked.count(), 0);
     const quint64 wake = native.nextPending(
         FakeMceDisplayAdapter::Kind::DisplaySet, QStringLiteral("on"));
     QVERIFY(wake != 0);
@@ -530,6 +535,7 @@ void TestDisplayController::physicalButtonTogglesNativeDisplay()
 
     const qint64 beforeOff = QDateTime::currentMSecsSinceEpoch();
     QVERIFY(!controller.handlePhysicalButtonInput(2000000, 2005000));
+    QCOMPARE(blanked.count(), 1);
     const qint64 afterOff = QDateTime::currentMSecsSinceEpoch();
     const qint64 offMs = static_cast<qint64>(
         controller.state().value(offKey).toDouble());
@@ -1932,6 +1938,38 @@ void TestDisplayController::releasingLeaseWaitsForOnAfterUnexpectedBlank()
                  QStringLiteral("applied"));
     QCOMPARE(m_display->state().value(QStringLiteral("lease_count")).toInt(), 0);
     QCOMPARE(m_runner->touchStarts, 1);
+}
+
+void TestDisplayController::releasingLeaseAfterPhysicalOffKeepsDisplayDark()
+{
+    startNativeWithTouchActive();
+    m_display->m_touchQuiesce = [](QString *) { return true; };
+    QSignalSpy finished(m_display, &DisplayController::operationFinished);
+    const auto owner = QStringLiteral("mce-compat::1.1:blank");
+    const auto acquire = m_display->acquireInputLease(
+        owner, QStringLiteral("blanking-pause"), 60000);
+    QTRY_VERIFY_WITH_TIMEOUT(!resultFor(finished, acquire).isEmpty(), 1000);
+    const auto leaseId = resultFor(finished, acquire)
+        .value(QStringLiteral("lease_id")).toString();
+    QVERIFY(!leaseId.isEmpty());
+
+    QVERIFY(!m_display->handlePhysicalButtonInput(2000000, 2005000));
+    // The release queues behind the key's blank, as the alarm snooze does.
+    const auto release = m_display->releaseInputLease(owner, leaseId);
+    finishBlank();
+    m_runner->setTouchInactive();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !resultFor(finished, release).isEmpty(), 3000);
+    QCOMPARE(resultFor(finished, release)
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
+    QCOMPARE(m_display->state()
+                 .value(QStringLiteral("lease_count")).toInt(), 0);
+    QCOMPARE(m_mce->nextPending(
+                 FakeMceDisplayAdapter::Kind::DisplaySet,
+                 QStringLiteral("on")),
+             quint64(0));
+    QVERIFY(!m_display->displayOn());
 }
 
 void TestDisplayController::

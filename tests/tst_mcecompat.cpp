@@ -4,7 +4,7 @@
 #include "displaycontroller.h"
 #include "common.h"
 #include "mcecompatibilitybridge.h"
-
+#include "monotonic.h"
 #include <QDBusConnectionInterface>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
@@ -100,6 +100,8 @@ private slots:
     void cpuKeepaliveReleaseFailureIsExplicit();
     void genericDisplayOnUsesNativeInactivity();
     void blanksAfterSevenSecondsWithoutALease();
+    void powerKeyThatBlanksALitDisplayAnswersTheAlarm();
+    void introspectionIsWellFormedForQmlClients();
     void backlightIsServedPersistedAndRestoredOnUnblank();
     void bridgeStartAnnouncesTheCurrentBrightness();
 
@@ -513,6 +515,52 @@ void TestMceCompatibilityBridge::blanksAfterSevenSecondsWithoutALease()
     QCOMPARE(m_display->displayState(), QStringLiteral("on"));
     QTRY_COMPARE_WITH_TIMEOUT(
         m_display->displayState(), QStringLiteral("off"), 2000);
+}
+
+void TestMceCompatibilityBridge::powerKeyThatBlanksALitDisplayAnswersTheAlarm()
+{
+    QVERIFY(m_display->requestDisplayState(true) != 0);
+    QTRY_COMPARE(m_display->displayState(), QStringLiteral("on"));
+    QCOMPARE(m_alarmFeedback, 0);
+    QVERIFY(!m_display->handlePhysicalButtonInput(
+        monotonicNanoseconds(), monotonicNanoseconds()));
+    QTRY_COMPARE(m_alarmFeedback, 1);
+}
+
+void TestMceCompatibilityBridge::introspectionIsWellFormedForQmlClients()
+{
+    // The QML DBusInterface parses this reply to learn which signals to
+    // match; a nested document made it drop every mce signal.
+    const struct { QString path; QString member; } cases[] = {
+        {kRequestPath, QStringLiteral("req_display_blanking_pause")},
+        {QStringLiteral("/com/nokia/mce/signal"),
+         QStringLiteral("alarm_ui_feedback_ind")},
+    };
+    for (const auto &item : cases) {
+        QDBusMessage request = QDBusMessage::createMethodCall(
+            kMce, item.path,
+            QStringLiteral("org.freedesktop.DBus.Introspectable"),
+            QStringLiteral("Introspect"));
+        QDBusPendingCallWatcher watcher(m_client.asyncCall(request, 2000));
+        QEventLoop loop;
+        QTimer::singleShot(2500, &loop, &QEventLoop::quit);
+        QObject::connect(&watcher, &QDBusPendingCallWatcher::finished,
+                         &loop, &QEventLoop::quit);
+        loop.exec();
+        QVERIFY(watcher.isFinished());
+        const QString xml = watcher.reply().arguments().value(0).toString();
+        QXmlStreamReader reader(xml);
+        bool sawMember = false;
+        while (!reader.atEnd()) {
+            reader.readNext();
+            if (reader.isStartElement() &&
+                reader.attributes().value(QLatin1String("name")) ==
+                    item.member)
+                sawMember = true;
+        }
+        QVERIFY2(!reader.hasError(), qPrintable(reader.errorString()));
+        QVERIFY2(sawMember, qPrintable(item.path));
+    }
 }
 
 void TestMceCompatibilityBridge::backlightIsServedPersistedAndRestoredOnUnblank()

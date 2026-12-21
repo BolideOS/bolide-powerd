@@ -324,6 +324,7 @@ bool DisplayController::handlePhysicalButtonInput(
                 it->physicalGraceExpired = true;
                 continueWork();
             });
+        emit physicalButtonBlankedDisplay();
         return false;
     }
     notePhysicalWakeInput(
@@ -2080,6 +2081,11 @@ bool DisplayController::touchRequired(
     if (!supportsInputPolicy()) {
         if (operation.type == OperationType::Display)
             return operation.displayOn;
+        // Releasing a lease never needs touch on a dark panel; asking for it
+        // would wake the display with the inactivity blank disarmed.
+        if (operation.type == OperationType::ReleaseLease ||
+            operation.type == OperationType::ExpireLease)
+            return displayOn();
         return displayOn() ||
             operation.type == OperationType::AcquireLease ||
             !m_leases.isEmpty();

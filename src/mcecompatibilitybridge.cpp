@@ -82,9 +82,6 @@ bool callerOwnsService(
 QString requestIntrospection()
 {
     return QStringLiteral(R"XML(
-<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
-<node>
  <interface name="com.nokia.mce.request">
   <method name="get_display_status"><arg direction="out" type="s" name="display_state_curr"/></method>
   <method name="req_display_state_on"/>
@@ -128,16 +125,12 @@ QString requestIntrospection()
   <method name="reset_config"><arg direction="in" type="s" name="key"/><arg direction="out" type="i" name="count"/></method>
   <method name="get_version"><arg direction="out" type="s" name="version"/></method>
  </interface>
-</node>
 )XML");
 }
 
 QString signalIntrospection()
 {
     return QStringLiteral(R"XML(
-<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
-<node>
  <interface name="com.nokia.mce.signal">
   <signal name="display_status_ind"><arg type="s" name="display_state_curr"/></signal>
   <signal name="system_inactivity_ind"><arg type="b" name="inactive"/></signal>
@@ -154,7 +147,6 @@ QString signalIntrospection()
   <signal name="alarm_ui_feedback_ind"><arg type="s" name="event"/></signal>
   <signal name="config_change_ind"><arg type="s" name="key"/><arg type="v" name="value"/></signal>
  </interface>
-</node>
 )XML");
 }
 
@@ -197,6 +189,10 @@ MceCompatibilityBridge::MceCompatibilityBridge(
                 this, &MceCompatibilityBridge::onDisplayStateChanged);
         connect(m_display, &DisplayController::operationFinished,
                 this, &MceCompatibilityBridge::onDisplayOperationFinished);
+        // A press that blanks a lit display is still the power-key answer to
+        // a ringing alarm, which the presenter turns into a snooze.
+        connect(m_display, &DisplayController::physicalButtonBlankedDisplay,
+                this, &MceCompatibilityBridge::notePhysicalWakeInput);
     }
     if (m_battery) {
         connect(m_battery, &BatteryMonitor::levelChanged,
