@@ -319,6 +319,9 @@ private:
     int m_blankReissues;
     int m_blankFailures;
     int m_blankCancels = 0;
+    // Wall-clock time a physical key-off last started; lets lifecycle
+    // transactions issued before it drop their stale display-on restore.
+    qint64 m_lastPhysicalOffUnixMs = 0;
     QString m_lastBlankFailure;
     bool m_recoveryQueued;
     bool m_touchContactDown = false;

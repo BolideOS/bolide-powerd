@@ -520,8 +520,18 @@ void TestDisplayController::physicalButtonTogglesNativeDisplay()
     QVERIFY(wakeReadback != 0);
     native.finish(wakeReadback, true, QStringLiteral("on"));
     QTRY_COMPARE(controller.displayState(), QStringLiteral("on"));
+    // A physical wake is not a key-off: lifecycle compat restores stay valid.
+    const QString offKey = QStringLiteral("last_physical_off_unix_ms");
+    QCOMPARE(controller.state().value(offKey).toDouble(), 0.0);
 
+    const qint64 beforeOff = QDateTime::currentMSecsSinceEpoch();
     QVERIFY(!controller.handlePhysicalButtonInput(2000000, 2005000));
+    const qint64 afterOff = QDateTime::currentMSecsSinceEpoch();
+    const qint64 offMs = static_cast<qint64>(
+        controller.state().value(offKey).toDouble());
+    QVERIFY(offMs >= beforeOff && offMs <= afterOff);
+    QVERIFY(controller.stateJson().contains(
+        QStringLiteral("\"last_physical_off_unix_ms\":%1").arg(offMs)));
     quint64 blank = 0;
     QTRY_VERIFY_WITH_TIMEOUT(
         (blank = native.nextPending(

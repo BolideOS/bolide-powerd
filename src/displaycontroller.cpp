@@ -298,6 +298,7 @@ bool DisplayController::handlePhysicalButtonInput(
         m_nativeInactivityTimer.stop();
         m_touchContactDown = false;
         setBlankOwed(true);
+        m_lastPhysicalOffUnixMs = QDateTime::currentMSecsSinceEpoch();
         Operation operation;
         operation.type = OperationType::Display;
         operation.displayOn = false;
@@ -529,6 +530,8 @@ QJsonObject DisplayController::state() const
     result[QStringLiteral("fault")] =
         m_fault.isEmpty() ? m_unknownReason : m_fault;
     result[QStringLiteral("fault_retryable")] = m_faultRetryable;
+    result[QStringLiteral("last_physical_off_unix_ms")] =
+        static_cast<double>(m_lastPhysicalOffUnixMs);
     result[QStringLiteral("display_state")] =
         m_appliedDisplayState;
     result[QStringLiteral("display_on")] = displayOn();
