@@ -73,6 +73,10 @@ private slots:
     void testUnreadableJournalBlocksIngestionAndIsPreserved();
     void testHealthSchemaMigrationPreservesSamples();
     void testWorkoutImportLedgerSurvivesReopen();
+    void testMovementBurstPiggybacksOnPeriodicHrWakeAndRecordsSample();
+    void testHeartRateCadenceAllowListAcceptsAndRejectsValues();
+    void testChargingGateSkipsHeartRateBurstWhenConfigured();
+    void testConsumptionSampleRecordsOffWristBackoffOutcome();
 
 private:
     static void useTestWakeAlarm(HealthMonitor &monitor, const QString &path);
@@ -1540,6 +1544,11 @@ void TestHealthMonitor::testAdaptiveIdleAndStrongStepEvidencePolicy()
         QStringLiteral("ten_minute_burst");
     settings.activity.enabled = true;
     settings.activity.diagnostics = true;
+    // This test asserts the adaptive step/HR escalation lease invariants;
+    // the movement burst is a separate, independently-tested feature and
+    // would transiently hold an accelerometer lease on the same periodic
+    // wake, so disable it here to keep those invariants exact.
+    settings.activity.sleepMovementEnabled = false;
     QVERIFY(monitor.setSettings(settings));
     monitor.setBatteryState(80, false);
     monitor.start();
@@ -2874,6 +2883,189 @@ void TestHealthMonitor::testWorkoutImportLedgerSurvivesReopen()
              QStringLiteral("duplicate"));
     QCOMPARE(reopened.recentWorkouts(10).size(), 1);
     reopened.close();
+}
+
+void TestHealthMonitor::testMovementBurstPiggybacksOnPeriodicHrWakeAndRecordsSample()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    HealthStore store(dir.filePath(QStringLiteral("health.db")));
+    FakeSensorController controller;
+    controller.available << QStringLiteral("heart_rate")
+                         << QStringLiteral("step_count")
+                         << QStringLiteral("accelerometer");
+    SensorLeaseManager leases(&controller);
+    HealthMonitor monitor(&store, &controller, &leases, dir.path());
+    useTestWakeAlarm(monitor, dir.path());
+    HealthSettings settings;
+    settings.enabled = true;
+    settings.heartRate.enabled = true;
+    settings.heartRate.samplingMode = QStringLiteral("ten_minute_burst");
+    settings.heartRate.cadenceSeconds = 600;
+    settings.steps.enabled = true;
+    settings.activity.sleepMovementEnabled = true;
+    // Keep the burst short so the test does not need to wait out the
+    // production 3-second default.
+    settings.activity.movementBurstDurationMs = 1000;
+    QVERIFY(monitor.setSettings(settings));
+    monitor.setBatteryState(80, false);
+    monitor.start();
+
+    advanceAlarm(monitor);
+    QTRY_COMPARE(leases.leaseCount(QStringLiteral("heart_rate")), 1);
+
+    SensorController::SensorReading hr;
+    hr.valid = true;
+    hr.fresh = true;
+    hr.value = 65;
+    hr.quality = 0;
+    hr.observedAtMs = QDateTime::currentMSecsSinceEpoch();
+    hr.sourceTimestampMs = hr.observedAtMs;
+    hr.source = QStringLiteral("sensorfw");
+    hr.timestampOrigin = QStringLiteral("sensorfw_signal_observation");
+    hr.sequence = 1;
+    hr.backendGeneration = 1;
+    hr.sessionMarker = 1;
+    monitor.onMinuteHeartRateReading(hr);
+
+    // The movement burst piggybacks on this same wake: a transient
+    // accelerometer lease is taken without acquiring any new wakeup, and the
+    // heart-rate wake is held open until the (short) burst completes.
+    QTRY_COMPARE(leases.leaseCount(QStringLiteral("accelerometer")), 1);
+    QVERIFY(monitor.m_minuteHeartRateWakeHeld);
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        leases.leaseCount(QStringLiteral("accelerometer")) == 0, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(!monitor.m_minuteHeartRateWakeHeld, 5000);
+    QVERIFY(!monitor.m_movementBurstActive);
+
+    monitor.flushBuffer();
+    QVERIFY(store.open());
+    const QJsonArray movement = store.queryLatest(QStringLiteral("movement"), 1);
+    QCOMPARE(movement.size(), 1);
+    store.close();
+    monitor.stop();
+}
+
+void TestHealthMonitor::testHeartRateCadenceAllowListAcceptsAndRejectsValues()
+{
+    HealthSettings expected;
+    expected.enabled = true;
+    expected.heartRate.enabled = true;
+    expected.heartRate.samplingMode = QStringLiteral("ten_minute_burst");
+    expected.steps.enabled = true;
+    HealthSettings parsed;
+    QString fault;
+
+    for (int cadence : {300, 600, 900, 1800, 3600}) {
+        expected.heartRate.cadenceSeconds = cadence;
+        QVERIFY(HealthSettings::parseJson(
+            QJsonDocument(expected.toJson()).toJson(), parsed, fault));
+        QCOMPARE(parsed.heartRate.cadenceSeconds, cadence);
+    }
+
+    QJsonObject json = expected.toJson();
+    QJsonObject heartRate = json.value(QStringLiteral("heart_rate")).toObject();
+    heartRate[QStringLiteral("cadence_seconds")] = 450;
+    json[QStringLiteral("heart_rate")] = heartRate;
+    QVERIFY(!HealthSettings::parseJson(
+        QJsonDocument(json).toJson(), parsed, fault));
+    QVERIFY(fault.contains(QStringLiteral("cadence_seconds")));
+}
+
+void TestHealthMonitor::testChargingGateSkipsHeartRateBurstWhenConfigured()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    HealthStore store(dir.filePath(QStringLiteral("health.db")));
+    FakeSensorController controller;
+    controller.available << QStringLiteral("heart_rate")
+                         << QStringLiteral("step_count");
+    SensorLeaseManager leases(&controller);
+    HealthMonitor monitor(&store, &controller, &leases, dir.path());
+    useTestWakeAlarm(monitor, dir.path());
+    HealthSettings settings;
+    settings.enabled = true;
+    settings.heartRate.enabled = true;
+    settings.heartRate.samplingMode = QStringLiteral("ten_minute_burst");
+    settings.heartRate.cadenceSeconds = 600;
+    settings.heartRate.skipWhenCharging = true;
+    settings.steps.enabled = true;
+    QVERIFY(monitor.setSettings(settings));
+    monitor.setBatteryState(80, /*charging=*/true);
+    monitor.start();
+
+    advanceAlarm(monitor);
+    QTest::qWait(200);
+    QCOMPARE(leases.leaseCount(QStringLiteral("heart_rate")), 0);
+    const QJsonArray audit =
+        leases.diagnostics().value(QStringLiteral("audit")).toArray();
+    bool skipRecorded = false;
+    for (const QJsonValue &value : audit) {
+        if (value.toObject().value(QStringLiteral("event")).toString() ==
+            QLatin1String("hr_burst_skipped_charging"))
+            skipRecorded = true;
+    }
+    QVERIFY(skipRecorded);
+    monitor.stop();
+}
+
+void TestHealthMonitor::testConsumptionSampleRecordsOffWristBackoffOutcome()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    HealthStore store(dir.filePath(QStringLiteral("health.db")));
+    FakeSensorController controller;
+    controller.available << QStringLiteral("heart_rate")
+                         << QStringLiteral("step_count");
+    SensorLeaseManager leases(&controller);
+    HealthMonitor monitor(&store, &controller, &leases, dir.path());
+    useTestWakeAlarm(monitor, dir.path());
+    monitor.start();
+
+    auto setSteps = [&](int value) {
+        controller.stepCount.valid = true;
+        controller.stepCount.fresh = true;
+        controller.stepCount.value = value;
+        controller.stepCount.source = QStringLiteral("sensorfw");
+        controller.stepCount.sourceTimestampMs =
+            QDateTime::currentMSecsSinceEpoch();
+        controller.stepCount.timestampOrigin =
+            QStringLiteral("sensorfw_signal_observation");
+        monitor.onStepCountReadingAvailable(controller.stepCount);
+    };
+    auto miss = [&](const QString &reason) {
+        monitor.startHeartRateBurst();
+        monitor.finishHeartRateAttempt(false, reason);
+    };
+
+    // Two consecutive no-contact misses arm the off-wrist back-off, so the
+    // next 10-minute tick skips the heart-rate attempt entirely (and would
+    // leave no hr/hr_miss row in health.db). Confirm the consumption
+    // telemetry still records why, so this is diagnosable after the fact.
+    setSteps(100);
+    miss(QStringLiteral("no_contact"));
+    miss(QStringLiteral("no_contact"));
+    QVERIFY(monitor.offWristHeartRateBackoffApplies(true));
+    monitor.onSampleTimer();
+    QVERIFY(!monitor.m_heartRateBurstActive);
+    QCOMPARE(monitor.m_lastHeartRateWakeOutcome,
+             QStringLiteral("off_wrist_backoff"));
+
+    monitor.recordConsumptionSample(QStringLiteral("hr_wake"));
+    monitor.flushBuffer();
+    QVERIFY(store.open());
+    const QJsonArray consumption =
+        store.queryLatest(QStringLiteral("consumption"), 1);
+    QCOMPARE(consumption.size(), 1);
+    const QJsonObject metadata =
+        consumption.first().toObject().value(QStringLiteral("metadata"))
+            .toObject();
+    QCOMPARE(metadata.value(QStringLiteral("hr_outcome")).toString(),
+              QStringLiteral("off_wrist_backoff"));
+    QCOMPARE(metadata.value(QStringLiteral("hr_off_wrist_skips")).toInt(), 1);
+    store.close();
+    monitor.stop();
 }
 
 QTEST_MAIN(TestHealthMonitor)

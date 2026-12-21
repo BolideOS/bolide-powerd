@@ -28,6 +28,10 @@ struct HealthMetricConfig {
     SensorMode minimumMode = SensorMode::Low;
     QString samplingMode = QStringLiteral("profile");
     int cadenceSeconds = 0;
+    // Worn/charging gate: skip this metric's periodic burst while the watch
+    // is on the charger (the cheapest "not worn" proxy we have). Default
+    // false preserves existing behaviour exactly.
+    bool skipWhenCharging = false;
 };
 
 struct HealthActivityConfig {
@@ -57,6 +61,12 @@ struct HealthActivityConfig {
     int cooldownSeconds = 300;
     int maxProbesPerHour = 4;
     int lowBatteryPercent = 20;
+    // Sleep-movement logging: a short accelerometer burst piggybacked on the
+    // already-held periodic HR wake, reduced on-device to a movement count —
+    // never raw samples to disk. Default true per the explicit feature ask;
+    // disable to recover the handful of seconds of extra wake time per tick.
+    bool sleepMovementEnabled = true;
+    int movementBurstDurationMs = 3000;
 };
 
 struct HealthSettings {
@@ -149,6 +159,7 @@ private slots:
     void onHeartRatePoll();
     void onHeartRateRetry();
     void onActivityBurstTimeout();
+    void onMovementBurstTimeout();
     void onActivityLeaseExpired(
         const QString &leaseId, const QString &sensorName);
     void onStepCountReadingAvailable(
@@ -186,6 +197,15 @@ private:
     bool startActivityBurst();
     void finishActivityBurst(const QString &fault = QString());
     void stopActivityBurst();
+    bool startMovementBurst();
+    void finishMovementBurst(const QString &fault = QString());
+    void stopMovementBurst();
+    void recordMovementSample(
+        const ActivityClassifier::Result &result, const QString &fault);
+    // Consumption telemetry: a single cheap sample at each existing wake —
+    // charge_counter delta, wake source, and whether HR/movement ran — never
+    // a reason for a new wakeup by itself.
+    void recordConsumptionSample(const QString &wakeSource);
     void useAdaptiveHeartRate(bool active, const QString &reason);
     void stopSampling();
     void stopHeartRateSampling();
@@ -202,7 +222,7 @@ private:
     void finishHeartRateAttempt(bool success, const QString &reason);
     void startTenMinuteHeartRateAlarm();
     void startMinuteHeartRateAlarm();
-    void startHeartRateAlarm(int intervalMs);
+    void startHeartRateAlarm(int intervalMs, bool periodicBurst);
     void stopMinuteHeartRateAlarm();
     void armMinuteHeartRateAlarm(qint64 deadlineMs);
     void failMinuteHeartRateAlarm(const QString &fault);
@@ -273,6 +293,23 @@ private:
 
     QString m_activityLeaseId;
     bool m_activityBurstActive;
+    // Sleep-movement burst: independent of the adaptive-activity engine
+    // above, piggybacked on the periodic HR wake only.
+    QString m_movementLeaseId;
+    bool m_movementBurstActive = false;
+    ActivityClassifier m_movementClassifier;
+    QTimer *m_movementBurstTimer = nullptr;
+    qint64 m_movementBurstStartedMs = 0;
+    int m_movementBurstCount = 0;
+    QString m_movementFault;
+    // Consumption telemetry: charge_counter deltas sampled only at existing
+    // wakes, never a new one.
+    qint64 m_lastConsumptionChargeCounterUah = -1;
+    qint64 m_wakeCount = 0;
+    // Why the latest HR wake did/didn't attempt a reading, persisted into the
+    // consumption sample so still/off-wrist backoff skips (which otherwise
+    // leave no row in health.db) are diagnosable after the fact.
+    QString m_lastHeartRateWakeOutcome;
     bool m_adaptiveHeartRateActive;
     bool m_pendingAdaptiveActivation;
     qint64 m_nextActivityCheckMs;
@@ -333,6 +370,11 @@ private:
     QString m_wakeLockDirectory = QStringLiteral("/sys/power");
     bool m_minuteHeartRateWakeHeld = false;
     int m_healthWakeIntervalMs = 0;
+    // True while m_healthWakeIntervalMs reflects the periodic (ten-minute
+    // class) HR wake cadence rather than the adaptive minute-burst mode.
+    // Tracked explicitly so the cadence itself can be reconfigured without
+    // losing the mode distinction that several call sites rely on.
+    bool m_periodicBurstMode = false;
     qint64 m_lastHeartRateWakeOverdueMs = 0;
 
     friend class TestHealthMonitor;

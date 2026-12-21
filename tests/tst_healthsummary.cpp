@@ -133,6 +133,109 @@ private slots:
             QStringLiteral("sleep")).toObject()
             .value(QStringLiteral("rem_minutes")).toInt(),
             104);
+        QCOMPARE(summary.value(
+            QStringLiteral("sleep")).toObject()
+            .value(QStringLiteral("source")).toString(),
+            QStringLiteral("legacy_import"));
+    }
+
+    void estimatesSleepLocallyFromMovementWhenNoImportExists()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        HealthStore store(
+            dir.filePath(QStringLiteral("health.db")));
+        QVERIFY(store.open());
+
+        // Synthetic night: 22:00 to 05:50 next day at the same 10-minute
+        // cadence as the periodic HR wake, mostly still with a single
+        // isolated restless blip that must not split the session.
+        const QDateTime nightStart(
+            QDate(2024, 3, 1), QTime(22, 0));
+        QVector<HealthStore::Sample> samples;
+        const int slotCount = 48;
+        const int restlessIndex = 24;
+        for (int index = 0; index < slotCount; ++index) {
+            HealthStore::Sample sample;
+            sample.ts = nightStart.toMSecsSinceEpoch()
+                + index * 10 * 60000LL;
+            sample.metric = QStringLiteral("movement");
+            sample.value = index == restlessIndex ? 2 : 1;
+            sample.quality = 0;
+            sample.source = QStringLiteral("accelerometer");
+            sample.sourceTs = sample.ts;
+            samples.append(sample);
+        }
+        QVERIFY(store.writeSamples(samples));
+
+        const qint64 generatedAtMs =
+            nightStart.toMSecsSinceEpoch()
+            + (slotCount - 1) * 10 * 60000LL + 10 * 60000LL;
+        const qint64 dayStart =
+            QDateTime(QDate(2024, 3, 1), QTime(0, 0))
+                .toMSecsSinceEpoch();
+        const QJsonObject summary = store.dailyHealthSummary(
+            dayStart, dayStart + 24 * 3600000LL, generatedAtMs);
+
+        const QJsonObject sleep =
+            summary.value(QStringLiteral("sleep")).toObject();
+        QVERIFY(sleep.value(QStringLiteral("available")).toBool());
+        QCOMPARE(sleep.value(QStringLiteral("source")).toString(),
+            QStringLiteral("local_estimate"));
+        QCOMPARE(sleep.value(
+            QStringLiteral("duration_minutes")).toInt(), 470);
+        QCOMPARE(sleep.value(
+            QStringLiteral("still_minutes")).toInt(), 460);
+        QCOMPARE(sleep.value(
+            QStringLiteral("awake_minutes")).toInt(), 10);
+        QCOMPARE(sleep.value(
+            QStringLiteral("quality_score")).toInt(), 98);
+        // Never fabricates sleep stages it did not actually measure.
+        QCOMPARE(sleep.value(
+            QStringLiteral("deep_minutes")).toInt(), 0);
+        QCOMPARE(sleep.value(
+            QStringLiteral("rem_minutes")).toInt(), 0);
+    }
+
+    void sleepUnavailableWithInsufficientMovementData()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        HealthStore store(
+            dir.filePath(QStringLiteral("health.db")));
+        QVERIFY(store.open());
+
+        // Only a couple of overnight movement samples: far below the
+        // minimum needed to honestly claim a detected sleep session.
+        const QDateTime nightStart(
+            QDate(2024, 3, 1), QTime(23, 0));
+        QVector<HealthStore::Sample> samples;
+        for (int index = 0; index < 3; ++index) {
+            HealthStore::Sample sample;
+            sample.ts = nightStart.toMSecsSinceEpoch()
+                + index * 10 * 60000LL;
+            sample.metric = QStringLiteral("movement");
+            sample.value = 1;
+            sample.quality = 0;
+            sample.source = QStringLiteral("accelerometer");
+            sample.sourceTs = sample.ts;
+            samples.append(sample);
+        }
+        QVERIFY(store.writeSamples(samples));
+
+        const qint64 generatedAtMs =
+            nightStart.toMSecsSinceEpoch() + 3 * 10 * 60000LL;
+        const qint64 dayStart =
+            QDateTime(QDate(2024, 3, 1), QTime(0, 0))
+                .toMSecsSinceEpoch();
+        const QJsonObject summary = store.dailyHealthSummary(
+            dayStart, dayStart + 24 * 3600000LL, generatedAtMs);
+
+        const QJsonObject sleep =
+            summary.value(QStringLiteral("sleep")).toObject();
+        QVERIFY(!sleep.value(QStringLiteral("available")).toBool());
+        QCOMPARE(sleep.value(QStringLiteral("source")).toString(),
+            QStringLiteral("none"));
     }
 };
 

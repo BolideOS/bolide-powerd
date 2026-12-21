@@ -655,6 +655,10 @@ void BatteryMonitor::readBatteryLevel()
                       status.compare(QLatin1String("Full"), Qt::CaseInsensitive) == 0);
         statusFile.close();
     }
+
+    const int counter = readBestSource(QStringLiteral("charge_counter"), true);
+    if (counter != 0)
+        m_chargeCounterUah = counter;
 }
 
 void BatteryMonitor::refreshForHealthGate()

@@ -55,6 +55,10 @@ public:
     QString capacitySource() const;
     QString healthConfidence() const;
     QJsonObject healthInfo() const;
+    // Coulomb counter reading in µAh (0 if the sysfs node is unavailable).
+    // Used only for cheap consumption telemetry; callers compute their own
+    // deltas between samples.
+    int chargeCounterUah() const { return m_chargeCounterUah; }
 
     static QString normalizeHardwareRevision(const QByteArray &deviceTreeValue);
     static QString normalizeHardwareRevisionName(const QString &revision);
@@ -173,6 +177,7 @@ private:
     int m_currentNowUa;          // current_now in µA
     int m_temperatureDeci;       // temp in 0.1°C
     int m_cycleCount;            // cycle_count
+    int m_chargeCounterUah = 0;  // charge_counter in µAh (0 = unavailable)
 
     // Exponential moving average for smoothing
     double m_emaCapacityUah;     // smoothed learned capacity

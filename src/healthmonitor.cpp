@@ -52,7 +52,20 @@ static QJsonObject metricConfigToJson(const HealthMetricConfig &c)
     obj[QLatin1String("sampling_mode")] = c.samplingMode;
     if (c.cadenceSeconds > 0)
         obj[QLatin1String("cadence_seconds")] = c.cadenceSeconds;
+    obj[QLatin1String("skip_when_charging")] = c.skipWhenCharging;
     return obj;
+}
+
+// Allowed HR cadences in periodic "ten_minute_burst" mode (seconds).
+// Historically hardcoded to 600; now user-configurable within this set.
+static bool isAllowedHeartRateCadenceSeconds(int seconds)
+{
+    static const int kAllowed[] = {300, 600, 900, 1800, 3600};
+    for (int v : kAllowed) {
+        if (v == seconds)
+            return true;
+    }
+    return false;
 }
 
 static HealthMetricConfig metricConfigFromJson(const QJsonObject &obj)
@@ -69,8 +82,12 @@ static HealthMetricConfig metricConfigFromJson(const QJsonObject &obj)
         c.samplingMode = QStringLiteral("ten_minute_burst");
     c.cadenceSeconds = obj.value(
         QLatin1String("cadence_seconds")).toInt(0);
-    if (c.samplingMode == QLatin1String("ten_minute_burst"))
-        c.cadenceSeconds = 600;
+    if (c.samplingMode == QLatin1String("ten_minute_burst") &&
+        !isAllowedHeartRateCadenceSeconds(c.cadenceSeconds)) {
+        c.cadenceSeconds = 600;  // default when unset/invalid
+    }
+    c.skipWhenCharging = obj.value(
+        QLatin1String("skip_when_charging")).toBool(false);
     return c;
 }
 
@@ -119,6 +136,10 @@ static QJsonObject activityConfigToJson(const HealthActivityConfig &c)
         c.maxProbesPerHour;
     obj[QStringLiteral("low_battery_percent")] =
         c.lowBatteryPercent;
+    obj[QStringLiteral("sleep_movement_enabled")] =
+        c.sleepMovementEnabled;
+    obj[QStringLiteral("movement_burst_duration_ms")] =
+        c.movementBurstDurationMs;
     return obj;
 }
 
@@ -190,6 +211,12 @@ static HealthActivityConfig activityConfigFromJson(
         QStringLiteral("max_probes_per_hour")).toInt(c.maxProbesPerHour);
     c.lowBatteryPercent = obj.value(
         QStringLiteral("low_battery_percent")).toInt(c.lowBatteryPercent);
+    c.sleepMovementEnabled = obj.value(
+        QStringLiteral("sleep_movement_enabled"))
+            .toBool(c.sleepMovementEnabled);
+    c.movementBurstDurationMs = obj.value(
+        QStringLiteral("movement_burst_duration_ms"))
+            .toInt(c.movementBurstDurationMs);
     return c;
 }
 
@@ -276,7 +303,8 @@ bool HealthSettings::parseJson(const QByteArray &json, HealthSettings &settings,
             if (it.key() != QLatin1String("enabled") &&
                 it.key() != QLatin1String("minimum_mode") &&
                 it.key() != QLatin1String("sampling_mode") &&
-                it.key() != QLatin1String("cadence_seconds")) {
+                it.key() != QLatin1String("cadence_seconds") &&
+                it.key() != QLatin1String("skip_when_charging")) {
                 return reject(name + QStringLiteral(" contains an unknown field"));
             }
         }
@@ -295,8 +323,12 @@ bool HealthSettings::parseJson(const QByteArray &json, HealthSettings &settings,
             return reject(name + QStringLiteral(".sampling_mode is unsupported"));
         const auto cadence = spec.value(QLatin1String("cadence_seconds"));
         if (!cadence.isUndefined() && cadence.toInt(-1) != 0 &&
-            !(burst && cadence.toInt(-1) == 600)) {
+            !(burst && isAllowedHeartRateCadenceSeconds(cadence.toInt(-1)))) {
             return reject(name + QStringLiteral(".cadence_seconds does not match the mode"));
+        }
+        const auto skipCharging = spec.value(QLatin1String("skip_when_charging"));
+        if (!skipCharging.isUndefined() && !skipCharging.isBool()) {
+            return reject(name + QStringLiteral(".skip_when_charging must be a boolean"));
         }
         const auto activity = obj.value(QStringLiteral("activity"));
         if (!activity.isUndefined()) {
@@ -330,7 +362,9 @@ bool HealthSettings::parseJson(const QByteArray &json, HealthSettings &settings,
                     QStringLiteral("active_hold_seconds"),
                     QStringLiteral("cooldown_seconds"),
                     QStringLiteral("max_probes_per_hour"),
-                    QStringLiteral("low_battery_percent")
+                    QStringLiteral("low_battery_percent"),
+                    QStringLiteral("sleep_movement_enabled"),
+                    QStringLiteral("movement_burst_duration_ms")
                 };
                 if (!allowed.contains(it.key()))
                     return reject(
@@ -338,7 +372,8 @@ bool HealthSettings::parseJson(const QByteArray &json, HealthSettings &settings,
             }
             for (const QString &name :
                  QStringList{QStringLiteral("enabled"),
-                             QStringLiteral("diagnostics")}) {
+                             QStringLiteral("diagnostics"),
+                             QStringLiteral("sleep_movement_enabled")}) {
                 const auto value = spec.value(name);
                 if (!value.isUndefined() && !value.isBool())
                     return reject(name + QStringLiteral(" must be a boolean"));
@@ -367,6 +402,15 @@ bool HealthSettings::parseJson(const QByteArray &json, HealthSettings &settings,
             if (burstDuration < 10000 || burstDuration > 15000)
                 return reject(QStringLiteral(
                     "activity.burst_duration_ms must be 10000..15000"));
+            const int movementBurstDuration = spec.value(
+                QStringLiteral("movement_burst_duration_ms"))
+                .toInt(settings.activity.movementBurstDurationMs);
+            if (movementBurstDuration < 1000 ||
+                movementBurstDuration > 10000) {
+                return reject(QStringLiteral(
+                    "activity.movement_burst_duration_ms must be "
+                    "1000..10000"));
+            }
             if (activeCadence != 60) {
                 return reject(QStringLiteral(
                     "activity.active_hr_cadence_seconds must be 60"));
@@ -661,6 +705,7 @@ HealthMonitor::HealthMonitor(HealthStore *store, SensorController *sensors,
     , m_heartRatePollTimer(new QTimer(this))
     , m_heartRateRetryTimer(new QTimer(this))
     , m_activityBurstTimer(new QTimer(this))
+    , m_movementBurstTimer(new QTimer(this))
     , m_screenOn(true)
     , m_workoutActive(false)
     , m_running(false)
@@ -719,6 +764,8 @@ HealthMonitor::HealthMonitor(HealthStore *store, SensorController *sensors,
     m_heartRateRetryTimer->setTimerType(Qt::CoarseTimer);
     m_activityBurstTimer->setSingleShot(true);
     m_activityBurstTimer->setTimerType(Qt::CoarseTimer);
+    m_movementBurstTimer->setSingleShot(true);
+    m_movementBurstTimer->setTimerType(Qt::CoarseTimer);
 
     connect(m_sampleTimer, &QTimer::timeout, this, &HealthMonitor::onSampleTimer);
     connect(m_stepTimer, &QTimer::timeout, this, [this]() {
@@ -734,6 +781,8 @@ HealthMonitor::HealthMonitor(HealthStore *store, SensorController *sensors,
     connect(m_heartRateRetryTimer, &QTimer::timeout, this, &HealthMonitor::onHeartRateRetry);
     connect(m_activityBurstTimer, &QTimer::timeout,
             this, &HealthMonitor::onActivityBurstTimeout);
+    connect(m_movementBurstTimer, &QTimer::timeout,
+            this, &HealthMonitor::onMovementBurstTimeout);
     m_settingsReloadTimer.setSingleShot(true);
     m_settingsReloadTimer.setInterval(80);
     connect(&m_settingsReloadTimer, &QTimer::timeout, this, &HealthMonitor::reloadSettings);
@@ -759,11 +808,17 @@ HealthMonitor::HealthMonitor(HealthStore *store, SensorController *sensors,
                 finishActivityBurst(
                     QStringLiteral("sensor_error:%1").arg(error));
             }
+            if (sensor == QLatin1String("accelerometer") &&
+                m_movementBurstActive) {
+                finishMovementBurst(
+                    QStringLiteral("sensor_error:%1").arg(error));
+            }
         });
         connect(m_sensors, &SensorController::backendChanged, this,
                 [this](const QString &) {
             if (!m_sensors->isReady()) {
                 stopActivityBurst();
+                stopMovementBurst();
                 m_activityStepBins.clear();
                 m_lastActivityStepEvidenceMs = 0;
                 m_pendingAdaptiveActivation = false;
@@ -1134,7 +1189,7 @@ bool HealthMonitor::stepRecoveryCoalescedWithHeartRate() const
         m_settings.heartRate.samplingMode ==
             QLatin1String("ten_minute_burst") &&
         m_minuteHeartRateFd >= 0 &&
-        m_healthWakeIntervalMs == TEN_MINUTE_HR_INTERVAL_MS;
+        m_periodicBurstMode;
 }
 
 bool HealthMonitor::adaptiveHealthEnabled() const
@@ -1184,7 +1239,10 @@ bool HealthMonitor::offWristHeartRateBackoffApplies(bool stepsRead) const
         m_consecutiveNoContactMisses - OFF_WRIST_BACKOFF_AFTER_MISSES + 1, 8);
     const qint64 gap = qMin<qint64>(
         OFF_WRIST_MAX_GAP_MS,
-        static_cast<qint64>(TEN_MINUTE_HR_INTERVAL_MS) << doublings);
+        static_cast<qint64>(
+            m_healthWakeIntervalMs > 0
+                ? m_healthWakeIntervalMs : TEN_MINUTE_HR_INTERVAL_MS)
+            << doublings);
     const qint64 age = bootTimeMs() - m_lastNoContactBootMs;
     return age >= 0 && age < gap - STILL_HR_ALARM_SLACK_MS;
 }
@@ -1529,6 +1587,143 @@ void HealthMonitor::stopActivityBurst()
     m_activityBurstActive = false;
 }
 
+bool HealthMonitor::startMovementBurst()
+{
+    // Sleep-movement logging only ever piggybacks on the periodic (ten-
+    // minute class) HR wake window; it must never justify its own wakeup,
+    // and must never run concurrently with the adaptive minute-burst path
+    // or an active workout.
+    if (m_movementBurstActive || !m_settings.activity.sleepMovementEnabled ||
+        !m_sensors || !m_sensorLeases || m_workoutActive ||
+        !m_minuteHeartRateWakeHeld || !m_periodicBurstMode) {
+        return false;
+    }
+
+    const int accelIntervalMs =
+        qBound(10, m_settings.activity.accelerometerIntervalMs, 200);
+    const int burstMs =
+        qBound(500, m_settings.activity.movementBurstDurationMs, 10000);
+
+    m_movementLeaseId = m_sensorLeases->acquireLease(
+        QStringLiteral("bolide-powerd-health"),
+        QStringLiteral("sleep-movement-burst"),
+        QStringLiteral("accelerometer"),
+        accelIntervalMs,
+        burstMs + 2000);
+    if (m_movementLeaseId.isEmpty()) {
+        m_movementFault = QStringLiteral("sensor_unavailable");
+        return false;
+    }
+
+    m_movementBurstActive = true;
+    m_movementFault.clear();
+    m_movementBurstStartedMs = QDateTime::currentMSecsSinceEpoch();
+    ++m_movementBurstCount;
+    m_movementBurstTimer->start(burstMs);
+    return true;
+}
+
+void HealthMonitor::recordMovementSample(
+    const ActivityClassifier::Result &result, const QString &fault)
+{
+    if (!m_store)
+        return;
+    HealthStore::Sample sample;
+    sample.ts = QDateTime::currentMSecsSinceEpoch();
+    sample.metric = QStringLiteral("movement");
+    // 0 = unknown/insufficient data, 1 = still, 2 = active — a reduced,
+    // on-device classification only; raw accelerometer samples are never
+    // written to disk.
+    if (!fault.isEmpty() ||
+        result.state == ActivityClassifier::State::Unknown) {
+        sample.value = 0;
+        sample.quality = 2; // weak signal
+    } else {
+        sample.value =
+            result.state == ActivityClassifier::State::Active ? 2 : 1;
+        sample.quality = 0;
+    }
+    sample.source = QStringLiteral("accelerometer");
+    sample.metadata[QStringLiteral("confidence")] = result.confidence;
+    sample.metadata[QStringLiteral("samples")] = result.samples;
+    sample.metadata[QStringLiteral("active_samples")] =
+        result.activeSamples;
+    sample.metadata[QStringLiteral("quiet_samples")] = result.quietSamples;
+    sample.metadata[QStringLiteral("peak_deviation_mg")] =
+        result.peakDeviationMg;
+    if (!fault.isEmpty())
+        sample.metadata[QStringLiteral("fault")] = fault;
+    m_sampleBuffer.append(sample);
+}
+
+void HealthMonitor::recordConsumptionSample(const QString &wakeSource)
+{
+    if (!m_store || !reserveSampleSlots(1))
+        return;
+    HealthStore::Sample sample;
+    sample.ts = QDateTime::currentMSecsSinceEpoch();
+    sample.metric = QStringLiteral("consumption");
+    const qint64 counterUah = m_batteryMonitor
+        ? m_batteryMonitor->chargeCounterUah() : 0;
+    qint64 deltaUah = 0;
+    if (m_lastConsumptionChargeCounterUah >= 0 && counterUah != 0) {
+        deltaUah = counterUah - m_lastConsumptionChargeCounterUah;
+    }
+    if (counterUah != 0)
+        m_lastConsumptionChargeCounterUah = counterUah;
+    sample.value = static_cast<double>(deltaUah);
+    sample.quality = counterUah != 0 ? 0 : 2;
+    sample.source = QStringLiteral("coulomb_counter");
+    sample.metadata[QStringLiteral("wake_source")] = wakeSource;
+    sample.metadata[QStringLiteral("wake_count")] = m_wakeCount;
+    sample.metadata[QStringLiteral("hr_burst_active")] =
+        m_heartRateBurstActive;
+    sample.metadata[QStringLiteral("movement_burst_active")] =
+        m_movementBurstActive;
+    sample.metadata[QStringLiteral("charge_counter_uah")] = counterUah;
+    sample.metadata[QStringLiteral("charging")] = m_charging;
+    if (!m_lastHeartRateWakeOutcome.isEmpty())
+        sample.metadata[QStringLiteral("hr_outcome")] =
+            m_lastHeartRateWakeOutcome;
+    sample.metadata[QStringLiteral("hr_still_skips")] =
+        m_stillHeartRateSkipCount;
+    sample.metadata[QStringLiteral("hr_off_wrist_skips")] =
+        m_offWristHeartRateSkipCount;
+    m_sampleBuffer.append(sample);
+}
+
+void HealthMonitor::finishMovementBurst(const QString &fault)
+{
+    if (!m_movementBurstActive) {
+        releaseHeartRateWake();
+        return;
+    }
+    m_movementBurstTimer->stop();
+    m_movementBurstActive = false;
+    if (!m_movementLeaseId.isEmpty() && m_sensorLeases) {
+        m_sensorLeases->releaseLease(
+            m_movementLeaseId, QStringLiteral("bolide-powerd-health"));
+        m_movementLeaseId.clear();
+    }
+    ActivityClassifier::Result result;
+    if (fault.isEmpty())
+        result = m_movementClassifier.finish();
+    m_movementFault = fault;
+    recordMovementSample(result, fault);
+    releaseHeartRateWake();
+}
+
+void HealthMonitor::stopMovementBurst()
+{
+    m_movementBurstTimer->stop();
+    if (!m_movementLeaseId.isEmpty() && m_sensorLeases) {
+        m_sensorLeases->releaseLease(
+            m_movementLeaseId, QStringLiteral("bolide-powerd-health"));
+    }
+    m_movementLeaseId.clear();
+    m_movementBurstActive = false;
+}
+
 void HealthMonitor::useAdaptiveHeartRate(
     bool active, const QString &reason)
 {
@@ -1567,6 +1762,7 @@ void HealthMonitor::stopSampling()
 void HealthMonitor::stopHeartRateSampling()
 {
     stopActivityBurst();
+    stopMovementBurst();
     m_adaptiveHeartRateActive = false;
     m_nextActivityCheckMs = 0;
     stopMinuteHeartRateAlarm();
@@ -1645,6 +1841,7 @@ void HealthMonitor::onSampleTimer()
             QLatin1String("ten_minute_burst")) {
         if (stillHeartRateBackoffApplies(coalescedSteps)) {
             ++m_stillHeartRateSkipCount;
+            m_lastHeartRateWakeOutcome = QStringLiteral("still_backoff");
             if (m_sensorLeases) {
                 m_sensorLeases->recordAudit(
                     QStringLiteral("hr_burst_skipped_still"),
@@ -1656,6 +1853,7 @@ void HealthMonitor::onSampleTimer()
             }
         } else if (offWristHeartRateBackoffApplies(coalescedSteps)) {
             ++m_offWristHeartRateSkipCount;
+            m_lastHeartRateWakeOutcome = QStringLiteral("off_wrist_backoff");
             if (m_sensorLeases) {
                 m_sensorLeases->recordAudit(
                     QStringLiteral("hr_burst_skipped_off_wrist"),
@@ -1667,10 +1865,19 @@ void HealthMonitor::onSampleTimer()
                      {QStringLiteral("age_ms"),
                       bootTimeMs() - m_lastNoContactBootMs}});
             }
+        } else if (m_settings.heartRate.skipWhenCharging && m_charging) {
+            m_lastHeartRateWakeOutcome = QStringLiteral("charging_skip");
+            if (m_sensorLeases) {
+                m_sensorLeases->recordAudit(
+                    QStringLiteral("hr_burst_skipped_charging"),
+                    QStringLiteral("heart_rate"), QJsonObject());
+            }
         } else {
+            m_lastHeartRateWakeOutcome = QStringLiteral("attempted");
             startHeartRateBurst();
         }
     } else if (m_settings.heartRate.enabled || m_settings.hrv.enabled) {
+        m_lastHeartRateWakeOutcome = QStringLiteral("attempted");
         collectHeartRateSample();
     }
     if (coalescedSteps && !m_heartRateBurstActive)
@@ -1688,12 +1895,20 @@ void HealthMonitor::onActivityBurstTimeout()
     finishActivityBurst();
 }
 
+void HealthMonitor::onMovementBurstTimeout()
+{
+    finishMovementBurst();
+}
+
 void HealthMonitor::onActivityLeaseExpired(
     const QString &leaseId, const QString &sensorName)
 {
     if (sensorName == QLatin1String("accelerometer") &&
         m_activityBurstActive && leaseId == m_activityLeaseId) {
         finishActivityBurst(QStringLiteral("lease_expired"));
+    } else if (sensorName == QLatin1String("accelerometer") &&
+               m_movementBurstActive && leaseId == m_movementLeaseId) {
+        finishMovementBurst(QStringLiteral("lease_expired"));
     } else if (sensorName == QLatin1String("heart_rate") &&
                m_heartRateBurstActive &&
                leaseId == m_heartRateLeaseId) {
@@ -1705,10 +1920,14 @@ void HealthMonitor::onActivityLeaseExpired(
 void HealthMonitor::onAccelerometerReadingAvailable(
     const SensorController::SensorReading &reading)
 {
-    if (!m_activityBurstActive || !reading.valid)
-        return;
-    m_activityClassifier.addSample(
-        reading.hardwareTimestampUs, reading.x, reading.y, reading.z);
+    if (m_activityBurstActive && reading.valid) {
+        m_activityClassifier.addSample(
+            reading.hardwareTimestampUs, reading.x, reading.y, reading.z);
+    }
+    if (m_movementBurstActive && reading.valid) {
+        m_movementClassifier.addSample(
+            reading.hardwareTimestampUs, reading.x, reading.y, reading.z);
+    }
 }
 
 void HealthMonitor::collectHeartRateSample()
@@ -1786,19 +2005,23 @@ void HealthMonitor::beginHeartRateAttempt()
 
 void HealthMonitor::startTenMinuteHeartRateAlarm()
 {
-    startHeartRateAlarm(TEN_MINUTE_HR_INTERVAL_MS);
+    const int cadenceSeconds = m_settings.heartRate.cadenceSeconds > 0
+        ? m_settings.heartRate.cadenceSeconds
+        : TEN_MINUTE_HR_INTERVAL_MS / 1000;
+    startHeartRateAlarm(cadenceSeconds * 1000, true);
 }
 
 void HealthMonitor::startMinuteHeartRateAlarm()
 {
-    startHeartRateAlarm(MINUTE_HR_INTERVAL_MS);
+    startHeartRateAlarm(MINUTE_HR_INTERVAL_MS, false);
 }
 
-void HealthMonitor::startHeartRateAlarm(int intervalMs)
+void HealthMonitor::startHeartRateAlarm(int intervalMs, bool periodicBurst)
 {
     if (m_minuteHeartRateFd >= 0)
         return;
     m_healthWakeIntervalMs = intervalMs;
+    m_periodicBurstMode = periodicBurst;
     m_lastHeartRateWakeOverdueMs = 0;
     m_minuteHeartRateFault.clear();
     timespec resolution{};
@@ -1896,8 +2119,7 @@ void HealthMonitor::failMinuteHeartRateAlarm(const QString &fault)
                << fault;
     stopMinuteHeartRateAlarm();
     if (m_heartRateBurstActive) {
-        if (m_healthWakeIntervalMs == TEN_MINUTE_HR_INTERVAL_MS &&
-            !m_adaptiveHeartRateActive)
+        if (m_periodicBurstMode && !m_adaptiveHeartRateActive)
             m_heartRateAttempt = 1;
         finishHeartRateAttempt(false, QStringLiteral("wake_alarm_unavailable"));
     } else {
@@ -1908,9 +2130,9 @@ void HealthMonitor::failMinuteHeartRateAlarm(const QString &fault)
     onFlushTimer();
 }
 
-static QByteArray heartRateWakeLockName(int intervalMs)
+static QByteArray heartRateWakeLockName(bool periodicBurst)
 {
-    return intervalMs == TEN_MINUTE_HR_INTERVAL_MS
+    return periodicBurst
         ? QByteArrayLiteral("bolide_hr_10m")
         : QByteArrayLiteral("bolide_hr_minute");
 }
@@ -1920,11 +2142,11 @@ bool HealthMonitor::acquireHeartRateWake()
     // The sensor's data events need not wake the AP. Bound this hold in the
     // kernel as well, so daemon failure cannot leave suspend inhibited.
     const int timeoutMs =
-        m_healthWakeIntervalMs == TEN_MINUTE_HR_INTERVAL_MS
+        m_periodicBurstMode
         ? TEN_MINUTE_HR_WAKE_TIMEOUT_MS : MINUTE_HR_WAKE_TIMEOUT_MS;
     QString error;
     if (!KernelWakeLock::acquire(
-            m_wakeLockDirectory, heartRateWakeLockName(m_healthWakeIntervalMs),
+            m_wakeLockDirectory, heartRateWakeLockName(m_periodicBurstMode),
             timeoutMs, &error)) {
         failMinuteHeartRateAlarm(QStringLiteral("wake_lock: ") + error);
         return false;
@@ -1940,7 +2162,7 @@ void HealthMonitor::releaseHeartRateWake()
     m_minuteHeartRateWakeHeld = false;
     QString error;
     if (!KernelWakeLock::release(
-            m_wakeLockDirectory, heartRateWakeLockName(m_healthWakeIntervalMs),
+            m_wakeLockDirectory, heartRateWakeLockName(m_periodicBurstMode),
             &error)) {
         m_minuteHeartRateFault = QStringLiteral("wake_unlock: ") + error;
         qWarning() << "HealthMonitor: HR wake lock will expire in the kernel:"
@@ -2010,8 +2232,7 @@ void HealthMonitor::processMinuteHeartRateAlarm()
     }
 
     if (m_heartRateBurstActive) {
-        if (m_healthWakeIntervalMs == TEN_MINUTE_HR_INTERVAL_MS &&
-            !m_adaptiveHeartRateActive)
+        if (m_periodicBurstMode && !m_adaptiveHeartRateActive)
             m_heartRateAttempt = 1;
         finishHeartRateAttempt(false, m_heartRateLastFault.isEmpty()
             ? QStringLiteral("timeout") : m_heartRateLastFault);
@@ -2027,17 +2248,20 @@ void HealthMonitor::processMinuteHeartRateAlarm()
         0, now - m_nextMinuteHeartRateMs);
     // Start from this wake, not from any earlier windows lost to suspend.
     m_nextMinuteHeartRateMs = now + currentHeartRateCadenceMs();
-    if (m_healthWakeIntervalMs == TEN_MINUTE_HR_INTERVAL_MS) {
+    if (m_periodicBurstMode) {
         m_minuteHeartRateDeadlineMs =
             now + TEN_MINUTE_HR_WAKE_TIMEOUT_MS;
         armMinuteHeartRateAlarm(m_minuteHeartRateDeadlineMs);
         if (m_minuteHeartRateFd < 0 || !acquireHeartRateWake())
             return;
+        ++m_wakeCount;
         onSampleTimer();
         if (!m_heartRateBurstActive && !m_activityBurstActive) {
             m_minuteHeartRateDeadlineMs = 0;
             armMinuteHeartRateAlarm(m_nextMinuteHeartRateMs);
-            releaseHeartRateWake();
+            recordConsumptionSample(QStringLiteral("hr_wake"));
+            if (!startMovementBurst())
+                releaseHeartRateWake();
         }
         return;
     }
@@ -2344,8 +2568,7 @@ void HealthMonitor::finishHeartRateAttempt(bool success, const QString &reason)
     }
     const bool minute = m_settings.usesMinuteHeartRateBurst();
     const bool preserveScheduledCadence =
-        !minute && !isFastHeartRatePending() &&
-        m_healthWakeIntervalMs == TEN_MINUTE_HR_INTERVAL_MS;
+        !minute && !isFastHeartRatePending() && m_periodicBurstMode;
     const qint64 scheduledHeartRateDeadlineMs =
         m_nextMinuteHeartRateMs;
     bool sensorReleased = true;
@@ -2444,7 +2667,10 @@ void HealthMonitor::finishHeartRateAttempt(bool success, const QString &reason)
         }
         armMinuteHeartRateAlarm(m_nextMinuteHeartRateMs);
     }
-    releaseHeartRateWake();
+    if (m_periodicBurstMode)
+        recordConsumptionSample(QStringLiteral("hr_wake"));
+    if (!m_periodicBurstMode || !startMovementBurst())
+        releaseHeartRateWake();
 }
 
 bool HealthMonitor::acceptHeartRateReading(
@@ -2559,8 +2785,10 @@ void HealthMonitor::recordHeartRateMiss(const QString &reason)
     sample.metadata[QStringLiteral("attempts")] = m_heartRateAttempt + 1;
     sample.metadata[QStringLiteral("retries")] = m_heartRateAttempt;
     sample.metadata[QStringLiteral("cadence_ms")] =
-        m_settings.usesMinuteHeartRateBurst() ? MINUTE_HR_INTERVAL_MS
-                                              : TEN_MINUTE_HR_INTERVAL_MS;
+        m_settings.usesMinuteHeartRateBurst()
+            ? MINUTE_HR_INTERVAL_MS
+            : (m_healthWakeIntervalMs > 0
+                   ? m_healthWakeIntervalMs : TEN_MINUTE_HR_INTERVAL_MS);
     sample.metadata[QStringLiteral("quiet_miss")] =
         isQuietHeartRateMiss(reason);
     sample.metadata[QStringLiteral("boot_id")] = m_currentStepBootId;
@@ -2960,7 +3188,9 @@ QJsonObject HealthMonitor::diagnostics() const
         result[QStringLiteral("hr_cadence_seconds")] =
             m_settings.usesMinuteHeartRateBurst()
             ? MINUTE_HR_INTERVAL_MS / 1000
-            : TEN_MINUTE_HR_INTERVAL_MS / 1000;
+            : (m_healthWakeIntervalMs > 0
+                   ? m_healthWakeIntervalMs / 1000
+                   : TEN_MINUTE_HR_INTERVAL_MS / 1000);
         result[QStringLiteral("hr_wake_alarm_armed")] = m_minuteHeartRateFd >= 0;
         result[QStringLiteral("hr_wake_delivery_guarded")] =
             m_heartRateWakeDeliveryGuarded;
@@ -3023,6 +3253,14 @@ QJsonObject HealthMonitor::diagnostics() const
     motionGate[QStringLiteral("evaluations")] =
         m_activityBurstCount;
     result[QStringLiteral("activity_motion_gate")] = motionGate;
+    result[QStringLiteral("sleep_movement_enabled")] =
+        m_settings.activity.sleepMovementEnabled;
+    result[QStringLiteral("movement_burst_active")] = m_movementBurstActive;
+    result[QStringLiteral("movement_burst_count")] = m_movementBurstCount;
+    result[QStringLiteral("movement_fault")] = m_movementFault;
+    result[QStringLiteral("wake_count")] = m_wakeCount;
+    result[QStringLiteral("skip_when_charging")] =
+        m_settings.heartRate.skipWhenCharging;
     if (m_settings.activity.diagnostics) {
         QJsonObject activity =
             ActivityClassifier::toJson(m_lastActivityResult);
@@ -3186,6 +3424,19 @@ void HealthMonitor::configureActivityClassifier()
     policy.quietDeviationMg =
         m_settings.activity.quietDeviationMg;
     m_activityClassifier.setPolicy(policy);
+
+    // The sleep-movement burst is much shorter, so it needs its own
+    // (smaller) minimum-sample expectation; the deviation/ratio thresholds
+    // are shared since both read the same hardware.
+    ActivityClassifier::Policy movementPolicy = policy;
+    const int expectedMovementSamples = qMax(
+        2,
+        m_settings.activity.movementBurstDurationMs /
+            m_settings.activity.accelerometerIntervalMs);
+    movementPolicy.minimumSamples = qMax(2, expectedMovementSamples / 2);
+    movementPolicy.minimumActiveStreak =
+        qMax(1, m_settings.activity.minimumActiveStreak / 2);
+    m_movementClassifier.setPolicy(movementPolicy);
 }
 
 void HealthMonitor::refreshSettingsWatch()

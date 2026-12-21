@@ -118,6 +118,7 @@ private:
                               const QString *receiptId = nullptr);
     bool replayReceiptExists(const QString &journalId, bool *failed) const;
     bool exec(const char *sql);
+    QJsonObject locallyEstimatedSleepSession(qint64 generatedAtMs) const;
     QJsonObject importWorkoutEnvelopeInternal(
         const QString &payloadJson, bool allowOversize,
         bool manageTransaction = true);

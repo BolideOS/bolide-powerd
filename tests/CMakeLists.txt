@@ -46,6 +46,10 @@ add_executable(tst_healthsummary tst_healthsummary.cpp)
 target_link_libraries(tst_healthsummary Qt5::Test powerd-core)
 add_test(NAME tst_healthsummary COMMAND tst_healthsummary)
 
+add_executable(tst_bandstepsimport tst_bandstepsimport.cpp)
+target_link_libraries(tst_bandstepsimport Qt5::Test powerd-core)
+add_test(NAME tst_bandstepsimport COMMAND tst_bandstepsimport)
+
 add_executable(tst_workoutcontroller tst_workoutcontroller.cpp)
 target_link_libraries(tst_workoutcontroller Qt5::Test powerd-core)
 add_test(NAME tst_workoutcontroller COMMAND tst_workoutcontroller)

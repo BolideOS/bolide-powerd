@@ -96,6 +96,41 @@ QJsonObject legacyFailure(
     return result;
 }
 
+// ─── Local sleep-session estimation ────────────────────────────────────
+//
+// When no phone-imported sleep session is available, fall back to a
+// conservative on-device estimate built only from the reduced per-wake
+// "movement" classification (still=1 / active=2, see
+// HealthMonitor::recordMovementSample) that already piggybacks on the
+// periodic HR wake. There is no screen-on/off signal in health_samples
+// (owned by a different subsystem), so a broad "night window" based on
+// local time of day stands in for it. This never fabricates sleep stages
+// (deep/light/rem are left at 0): it only reports a single still/restless
+// session with a simple quality score, and refuses to report anything
+// (available=false) when there isn't enough data.
+constexpr int kSleepNightStartHour = 21; // 9pm local time
+constexpr int kSleepNightEndHour = 11;   // 11am local time (wraps midnight)
+constexpr qint64 kSleepLookbackMs = 20LL * 60 * 60 * 1000; // 20h
+constexpr int kSleepMinRunMinutes = 60; // shortest span counted as sleep
+constexpr double kSleepMinStillRatio = 0.6;
+constexpr int kSleepMinSamples = 6; // >= ~1h of periodic-wake samples
+
+bool withinSleepNightWindow(qint64 tsMs)
+{
+    const int hour =
+        QDateTime::fromMSecsSinceEpoch(tsMs).time().hour();
+    if (kSleepNightStartHour <= kSleepNightEndHour)
+        return hour >= kSleepNightStartHour
+            && hour < kSleepNightEndHour;
+    return hour >= kSleepNightStartHour
+        || hour < kSleepNightEndHour;
+}
+
+struct SleepMovementSlot {
+    qint64 ts;
+    int state; // 1 = still, 2 = active
+};
+
 } // namespace
 
 HealthStore::HealthStore(const QString &dbPath, QObject *parent)
@@ -738,6 +773,153 @@ QJsonArray HealthStore::queryAggregated(const QString &metric, qint64 fromTs, qi
     return result;
 }
 
+QJsonObject HealthStore::locallyEstimatedSleepSession(
+    qint64 generatedAtMs) const
+{
+    QJsonObject sleep;
+    sleep[QStringLiteral("available")] = false;
+    sleep[QStringLiteral("duration_minutes")] = 0;
+    sleep[QStringLiteral("deep_minutes")] = 0;
+    sleep[QStringLiteral("light_minutes")] = 0;
+    sleep[QStringLiteral("rem_minutes")] = 0;
+    sleep[QStringLiteral("awake_minutes")] = 0;
+    sleep[QStringLiteral("still_minutes")] = 0;
+    sleep[QStringLiteral("quality_score")] = 0;
+    sleep[QStringLiteral("source")] = QStringLiteral("none");
+    if (!m_db || generatedAtMs <= 0)
+        return sleep;
+
+    const qint64 lookbackFrom = generatedAtMs - kSleepLookbackMs;
+    QVector<SleepMovementSlot> movementSlots;
+    sqlite3_stmt *stmt = nullptr;
+    int rc = sqlite3_prepare_v2(
+        m_db,
+        "SELECT ts,value FROM health_samples "
+        "WHERE metric='movement' AND quality=0 AND ts>=? AND ts<=? "
+        "ORDER BY ts ASC",
+        -1, &stmt, nullptr);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, lookbackFrom);
+        sqlite3_bind_int64(stmt, 2, generatedAtMs);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const qint64 ts = sqlite3_column_int64(stmt, 0);
+            const int state =
+                qRound(sqlite3_column_double(stmt, 1));
+            if ((state != 1 && state != 2)
+                    || !withinSleepNightWindow(ts))
+                continue;
+            movementSlots.append(SleepMovementSlot{ts, state});
+        }
+    }
+    sqlite3_finalize(stmt);
+
+    if (movementSlots.size() < kSleepMinSamples)
+        return sleep; // not enough movement data to estimate anything
+
+    // Scan for contiguous runs of mostly-still movementSlots. A single isolated
+    // "active" slot inside a run is treated as brief restlessness and does
+    // not end it; two or more consecutive active movementSlots close the run.
+    auto scoreRun = [&](int start, int end, int *stillMinutesOut,
+                         int *restlessMinutesOut) -> double {
+        if (end <= start)
+            return -1.0;
+        qint64 stillMs = 0;
+        qint64 restlessMs = 0;
+        int stillCount = 0;
+        for (int i = start; i < end; ++i) {
+            const qint64 gapMs = qMin<qint64>(
+                movementSlots[i + 1].ts - movementSlots[i].ts, 20 * 60 * 1000);
+            if (movementSlots[i].state == 1) {
+                stillMs += gapMs;
+                ++stillCount;
+            } else {
+                restlessMs += gapMs;
+            }
+        }
+        const int total = end - start;
+        const double ratio =
+            total > 0 ? double(stillCount) / total : 0.0;
+        const qint64 spanMinutes =
+            (movementSlots[end].ts - movementSlots[start].ts) / 60000;
+        if (ratio < kSleepMinStillRatio
+                || spanMinutes < kSleepMinRunMinutes)
+            return -1.0;
+        *stillMinutesOut = int(stillMs / 60000);
+        *restlessMinutesOut = int(restlessMs / 60000);
+        return ratio * double(spanMinutes);
+    };
+
+    int bestStart = -1;
+    int bestEnd = -1;
+    double bestScore = -1.0;
+    int bestStillMinutes = 0;
+    int bestRestlessMinutes = 0;
+    int runStart = 0;
+    int consecutiveActive = 0;
+    for (int i = 0; i < movementSlots.size(); ++i) {
+        if (movementSlots[i].state != 2) {
+            consecutiveActive = 0;
+            continue;
+        }
+        ++consecutiveActive;
+        if (consecutiveActive < 2)
+            continue;
+        const int runEnd = i - consecutiveActive;
+        int stillMinutes = 0;
+        int restlessMinutes = 0;
+        const double score =
+            scoreRun(runStart, runEnd, &stillMinutes, &restlessMinutes);
+        if (score > bestScore) {
+            bestScore = score;
+            bestStart = runStart;
+            bestEnd = runEnd;
+            bestStillMinutes = stillMinutes;
+            bestRestlessMinutes = restlessMinutes;
+        }
+        runStart = i + 1;
+        consecutiveActive = 0;
+    }
+    {
+        const int runEnd = movementSlots.size() - 1 - consecutiveActive;
+        int stillMinutes = 0;
+        int restlessMinutes = 0;
+        const double score =
+            scoreRun(runStart, runEnd, &stillMinutes, &restlessMinutes);
+        if (score > bestScore) {
+            bestScore = score;
+            bestStart = runStart;
+            bestEnd = runEnd;
+            bestStillMinutes = stillMinutes;
+            bestRestlessMinutes = restlessMinutes;
+        }
+    }
+
+    if (bestStart < 0 || bestEnd <= bestStart)
+        return sleep;
+
+    const qint64 startTs = movementSlots[bestStart].ts;
+    const qint64 endTs = movementSlots[bestEnd].ts;
+    const int durationMinutes = int((endTs - startTs) / 60000);
+    const double qualityScore = durationMinutes > 0
+        ? qBound(0.0,
+              100.0 * double(bestStillMinutes) / double(durationMinutes),
+              100.0)
+        : 0.0;
+
+    sleep[QStringLiteral("available")] = true;
+    sleep[QStringLiteral("duration_minutes")] = durationMinutes;
+    sleep[QStringLiteral("still_minutes")] = bestStillMinutes;
+    sleep[QStringLiteral("awake_minutes")] = bestRestlessMinutes;
+    sleep[QStringLiteral("quality_score")] = qRound(qualityScore);
+    sleep[QStringLiteral("start_ts_ms")] = static_cast<double>(startTs);
+    sleep[QStringLiteral("end_ts_ms")] = static_cast<double>(endTs);
+    sleep[QStringLiteral("recorded_at_ms")] =
+        static_cast<double>(generatedAtMs);
+    sleep[QStringLiteral("source")] = QStringLiteral("local_estimate");
+    sleep[QStringLiteral("method")] = QStringLiteral("movement_proxy");
+    return sleep;
+}
+
 QJsonObject HealthStore::dailyHealthSummary(
     qint64 fromTs, qint64 toTs, qint64 generatedAtMs) const
 {
@@ -785,6 +967,28 @@ QJsonObject HealthStore::dailyHealthSummary(
         }
     }
     sqlite3_finalize(stepsStmt);
+
+    // Seconds the AP was off in BAND without an MCU step total: the steps for
+    // that time are unknown, not zero.
+    steps[QStringLiteral("gap_seconds")] = 0;
+    steps[QStringLiteral("gap_windows")] = 0;
+    sqlite3_stmt *gapStmt = nullptr;
+    if (sqlite3_prepare_v2(
+            m_db,
+            "SELECT COUNT(*),COALESCE(SUM(value),0) "
+            "FROM health_samples "
+            "WHERE metric='steps_gap' AND ts>=? AND ts<?",
+            -1, &gapStmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(gapStmt, 1, fromTs);
+        sqlite3_bind_int64(gapStmt, 2, toTs);
+        if (sqlite3_step(gapStmt) == SQLITE_ROW) {
+            steps[QStringLiteral("gap_windows")] =
+                sqlite3_column_int(gapStmt, 0);
+            steps[QStringLiteral("gap_seconds")] =
+                qMax(0.0, sqlite3_column_double(gapStmt, 1));
+        }
+    }
+    sqlite3_finalize(gapStmt);
     result[QStringLiteral("steps")] = steps;
 
     QJsonObject heartRate;
@@ -874,7 +1078,9 @@ QJsonObject HealthStore::dailyHealthSummary(
     sleep[QStringLiteral("light_minutes")] = 0;
     sleep[QStringLiteral("rem_minutes")] = 0;
     sleep[QStringLiteral("awake_minutes")] = 0;
+    sleep[QStringLiteral("still_minutes")] = 0;
     sleep[QStringLiteral("quality_score")] = 0;
+    sleep[QStringLiteral("source")] = QStringLiteral("none");
     qint64 latestSleepEndMs = -1;
     sqlite3_stmt *sleepStmt = nullptr;
     rc = sqlite3_prepare_v2(
@@ -944,9 +1150,17 @@ QJsonObject HealthStore::dailyHealthSummary(
                     endSeconds * 1000);
             sleep[QStringLiteral("recorded_at_ms")] =
                 static_cast<double>(recordEndMs);
+            sleep[QStringLiteral("source")] =
+                QStringLiteral("legacy_import");
         }
     }
     sqlite3_finalize(sleepStmt);
+    if (!sleep.value(QStringLiteral("available")).toBool()) {
+        const QJsonObject estimated =
+            locallyEstimatedSleepSession(generatedAtMs);
+        if (estimated.value(QStringLiteral("available")).toBool())
+            sleep = estimated;
+    }
     result[QStringLiteral("sleep")] = sleep;
     result[QStringLiteral("available")] =
         steps.value(QStringLiteral("available")).toBool()

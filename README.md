@@ -265,12 +265,29 @@ accelerometry
 The candidate supports only coarse future trends or prompts and does not claim
 sleep stages.
 
+`GetHealthSummary`'s `sleep` block reflects that honesty constraint. When an
+imported `sleep_session` record exists for the day it is used verbatim
+(`source: "legacy_import"`). Otherwise powerd looks at the last ~20 hours of
+its own `movement` samples (the same still/active classification from the
+HR-wake movement burst above) inside a generous 21:00-11:00 local "night
+window", and reports the best-scoring run of mostly-still slots
+(`source: "local_estimate"`): `start`/`end`/`duration_minutes`,
+`still_minutes`, `awake_minutes` (restless slots inside the run) and a
+`quality_score` (0-100, percent of the run spent still). It never invents
+`deep_minutes`/`light_minutes`/`rem_minutes` — those stay `0` since no signal
+backs them — and never gates on HR trend or screen-off (no screen-state
+metric is available to this estimator). With fewer than 6 movement samples in
+the lookback, or no run reaching 60 minutes at a 60%+ still ratio, it reports
+`available: false, source: "none"` rather than a fabricated session.
+
 ```json
 {
   "enabled": true,
   "heart_rate": {
     "enabled": true,
-    "sampling_mode": "ten_minute_burst"
+    "sampling_mode": "ten_minute_burst",
+    "cadence_seconds": 600,
+    "skip_when_charging": false
   },
   "steps": {
     "enabled": true
@@ -289,10 +306,38 @@ sleep stages.
     "renewal_window_minutes": 3,
     "renewal_minutes_required": 2,
     "low_steps_per_minute": 20,
-    "max_probes_per_hour": 4
+    "max_probes_per_hour": 4,
+    "sleep_movement_enabled": true,
+    "movement_burst_duration_ms": 3000
   }
 }
 ```
+
+In `ten_minute_burst` mode, `heart_rate.cadence_seconds` must be one of
+`300, 600, 900, 1800, 3600` (5/10/15/30/60 minutes); any other value is
+rejected and the default stays `600`. `heart_rate.skip_when_charging`
+(default `false`) skips that wake's HR capture entirely while charging — no
+sensor lease is taken and an `hr_burst_skipped_charging` audit event is
+recorded — since HR while plugged in and stationary is rarely useful and the
+UI can surface the unchanged "off wrist"/"still" skip reasons the same way.
+
+`activity.sleep_movement_enabled` (default `true`) piggybacks a short
+accelerometer burst (`activity.movement_burst_duration_ms`, default 3000 ms,
+clamped 1000..10000) onto every existing periodic HR wake — it adds no new
+wakeup, timer or lease outside that window. The accelerometer is held only
+for the burst duration, classified with the same `ActivityClassifier` used
+for adaptive-HR motion detection, and reduced on-device to one `movement`
+sample (`still`/`active`, never raw accelerometer data) written through the
+normal flush path. `GetHealthData("movement", from, to)` and
+`GetHealthLatest("movement", count)` read these samples back; a
+`GetHealthData("consumption", from, to)` series records `charge_counter_uah`
+deltas and wake counts/sources at the same wake windows (also with no new
+wakeups) for after-the-fact per-feature consumption analysis. Each
+`consumption` sample also carries `hr_outcome` (`attempted`,
+`still_backoff`, `off_wrist_backoff` or `charging_skip`) plus running
+`hr_still_skips`/`hr_off_wrist_skips` counters, so a 10-minute HR tick that
+the still/off-wrist back-off silently skips — which otherwise leaves no
+`hr`/`hr_miss` row at all — stays diagnosable from `health.db` alone.
 
 For an already supported sensor, changing its logging policy does not need a
 service restart. Settings writes are applied through `SetHealthSettings`;
@@ -1271,7 +1316,7 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `RenewSensorLease` | `leaseId, ttlMs` | `bool` | Extend an owned lease |
 | `ReleaseSensorLease` | `leaseId` | `bool` | Release an owned lease and restore profile state |
 | `GetSensorDiagnostics` | none | JSON string | Backend readiness, leases, applied intervals and bounded audit events |
-| `GetHealthSummary` | none | JSON string | Read-only, bounded glance snapshot: today's persisted step deltas, latest genuine HR, recent step movement and latest accepted sleep phases |
+| `GetHealthSummary` | none | JSON string | Read-only, bounded glance snapshot: today's persisted step deltas, latest genuine HR, recent step movement and a `sleep` block (imported sleep phases, or else a local still/active-movement estimate; honestly `available:false` when neither has enough data) |
 | `GetHealthLatest` | `metric, count` | JSON string | Bounded latest health sample read, at most 100 rows |
 | `GetHealthData` | `metric, fromTs, toTs` | JSON string | Read-only persisted health range |
 | `GetDisplayState` | none | JSON string | Truthful MCE, policy, touch, lease and battery state |

@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QDateTime>
 #include <QDebug>
+#include <QTimer>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -31,6 +32,7 @@
 #include "automationengine.h"
 #include "healthstore.h"
 #include "healthmonitor.h"
+#include "bandstepsimport.h"
 #include "workoutcontroller.h"
 #include "userlifecyclecontroller.h"
 #include "microcoresync.h"
@@ -600,6 +602,27 @@ int main(int argc, char *argv[])
         batteryMonitor.level(), batteryMonitor.charging());
     healthMonitor.start();
 
+    // Accounts for the steps of any Power Saver (BAND) window that ended at
+    // this boot. Deferred so the wake path is untouched; idempotent. The
+    // exit hook records its window 30-50 s after boot, so a second pass
+    // catches a window written after the first one ran.
+    auto importBandWindows = [&healthStore]() {
+        const QString windowLog = qEnvironmentVariable(
+            "BOLIDE_BAND_WINDOWS_LOG",
+            QStringLiteral("/var/lib/bolide-power-saver/band-windows.log"));
+        const auto r = BandStepsImport::importFile(
+            healthStore, windowLog, QDateTime::currentSecsSinceEpoch());
+        if (r.windows > 0 || r.rejected > 0) {
+            qInfo() << "BandStepsImport: windows" << r.windows
+                    << "applied" << r.applied
+                    << "already" << r.alreadyApplied
+                    << "deferred" << r.deferred
+                    << "rejected" << r.rejected
+                    << "failed" << r.failed;
+        }
+    };
+    QTimer::singleShot(45000, &app, importBandWindows);
+    QTimer::singleShot(180000, &app, importBandWindows);
     // ── Microcore phone-companion GATT server ──────────────────────────────
     // Constructed lazily so a Week profile never probes the Bluetooth adapter.
     MicrocoreSync microcoreSync(&healthStore, &batteryMonitor, configDir);

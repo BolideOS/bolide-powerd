@@ -21,6 +21,7 @@ set(POWERD_CORE_SOURCES
     automationengine.cpp
     activityclassifier.cpp
     healthstore.cpp
+    bandstepsimport.cpp
     healthmonitor.cpp
     microcoresync.cpp
     mcedisplayadapter.cpp
@@ -61,6 +62,7 @@ set(POWERD_CORE_HEADERS
     automationengine.h
     activityclassifier.h
     healthstore.h
+    bandstepsimport.h
     healthmonitor.h
     microcoresync.h
     mcedisplayadapter.h
