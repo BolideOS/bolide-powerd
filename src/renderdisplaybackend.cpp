@@ -52,15 +52,42 @@ bool knownPanelState(const QString &state)
 
 constexpr int kAwakeHoldMs = 15000;
 constexpr int kAwakeRefreshMs = 5000;
+// An unblank whose acknowledgement is lost is re-sent: the update is
+// idempotent. 3 x 2.5 s plus the back-offs stays under the controller's
+// 12 s display-operation timeout.
+constexpr int kUpdateAttempts = 3;
+constexpr int kUpdateRetryBaseMs = 250;
+// A renderer that answers again after the retries are spent is picked up
+// without needing a shell restart.
+constexpr int kUpdateRecoveryDelaysMs[] = {1000, 2000, 4000, 8000, 15000, 30000};
+// A blank whose renderer acknowledgement takes longer than this is logged.
+constexpr qint64 kSlowOffAckMs = 500;
 
 } // namespace
 
 std::unique_ptr<RendererDisplayBackend> RendererDisplayBackend::prepareBeluga(
     const QDBusConnection &bus)
 {
-    return std::make_unique<RendererDisplayBackend>(
+    auto backend = std::make_unique<RendererDisplayBackend>(
         BelugaPanelState::discover(), BelugaPanelState::discoverControl(), bus,
         qEnvironmentVariableIntValue("BOLIDE_NATIVE_WAKE_TRACE") == 1);
+    // Blanking the panel before the compositor is acknowledged is faster but
+    // the compositor's own display-off then unblanks the panel for ~0.3 s
+    // (visible flash), so it is opt-in: BOLIDE_POWERD_OFF_ORDER=panel-first.
+    backend->setPanelFirstOff(
+        qEnvironmentVariable("BOLIDE_POWERD_OFF_ORDER") ==
+        QLatin1String("panel-first"));
+    return backend;
+}
+
+void RendererDisplayBackend::noteOffLatency(
+    const char *event, const QString &detail)
+{
+    const qint64 ms = m_offTimer.isValid() ? m_offTimer.elapsed() : -1;
+    if (ms < kSlowOffAckMs && detail.isEmpty())
+        return;
+    qWarning().noquote()
+        << event << "ms=" << ms << detail;
 }
 
 RendererDisplayBackend::RendererDisplayBackend(
@@ -73,11 +100,15 @@ RendererDisplayBackend::RendererDisplayBackend(
     , m_traceWake(traceWake)
     , m_wakeLockDirectory(wakeLockDirectory)
     , m_awakeRefreshTimer(this)
+    , m_updateRecoveryTimer(this)
 {
     m_awakeRefreshTimer.setInterval(kAwakeRefreshMs);
     connect(&m_awakeRefreshTimer, &QTimer::timeout, this, [this]() {
         acquireAwakeHold(kAwakeHoldMs);
     });
+    m_updateRecoveryTimer.setSingleShot(true);
+    connect(&m_updateRecoveryTimer, &QTimer::timeout,
+            this, &RendererDisplayBackend::probeUpdateRecovery);
 }
 
 RendererDisplayBackend::~RendererDisplayBackend()
@@ -314,6 +345,9 @@ void RendererDisplayBackend::ownerChanged(const QString &name, const QString &ol
 void RendererDisplayBackend::recoverRendererOwner(const QString &reason)
 {
     releaseAwakeHold();
+    m_updateRecoveryTimer.stop();
+    m_updateRecoverable = false;
+    m_offRendererPending = false;
     const bool wasAvailable = available();
     if (m_frameSignalConnected) {
         m_bus.disconnect(
@@ -353,11 +387,15 @@ quint64 RendererDisplayBackend::queryDisplayState()
             m_awakeRefreshTimer.start();
         } else if (valid) {
             m_offReadbackVerified = true;
-            m_awakeRefreshTimer.stop();
-            if (!m_powerdownVerificationPending && !releaseAwakeHold()) {
-                fail(Phase::Fault, QStringLiteral("renderer-suspend-release-failed"));
-                emit operationFinished(id, false, QVariant(), m_reason);
-                return;
+            // The hold stays until a panel-first blank has been acknowledged.
+            if (!m_offRendererPending) {
+                m_awakeRefreshTimer.stop();
+                if (!m_powerdownVerificationPending && !releaseAwakeHold()) {
+                    fail(Phase::Fault,
+                         QStringLiteral("renderer-suspend-release-failed"));
+                    emit operationFinished(id, false, QVariant(), m_reason);
+                    return;
+                }
             }
         }
         if (granted && traceId != 0 && traceId == m_pendingWakeReadback) {
@@ -384,22 +422,30 @@ quint64 RendererDisplayBackend::requestDisplayState(
     if (!available() || m_requestInFlight || !fullPanelState(state))
         return 0;
     const bool on = state == QLatin1String("on");
+    const bool panelFirst = !on && m_panelFirstOff;
     m_powerdownVerificationPending = false;
     m_offReadbackVerified = false;
+    m_offRendererPending = false;
     if (!acquireAwakeHold(kAwakeHoldMs))
         return 0;
     if (on && !m_controlPanel(true)) {
         fail(Phase::Fault, QStringLiteral("renderer-panel-unblank-failed"));
         return 0;
     }
-    if (on)
+    // Like the unblank, the blank can act on the panel first: it must not
+    // wait for the compositor, whose acknowledgement can take seconds.
+    if (panelFirst && !m_controlPanel(false)) {
+        fail(Phase::Fault, QStringLiteral("renderer-panel-powerdown-failed"));
+        return 0;
+    }
+    if (on || panelFirst)
         m_awakeRefreshTimer.start();
+    if (!on)
+        m_offTimer.start();
     const quint64 id = ++m_nextRequest;
     ++m_displayGeneration;
     const quint64 displayGeneration = m_displayGeneration;
     m_requestInFlight = true;
-    QDBusMessage request = QDBusMessage::createMethodCall(
-        m_rendererOwner, QStringLiteral("/"), kRenderer, QStringLiteral("setUpdatesEnabled"));
     if (m_traceWake) {
         m_pendingWakeReadback = 0;
         if (on) {
@@ -418,8 +464,30 @@ quint64 RendererDisplayBackend::requestDisplayState(
             m_wakeTiming.dispatchNs = monotonicNanoseconds();
         }
     }
+    sendUpdate(id, on, displayGeneration, 0, panelFirst);
+    if (panelFirst) {
+        // The panel is already dark: finish now and let the controller read
+        // it back. The suspend hold stays until the renderer has answered.
+        m_offRendererPending = true;
+        QTimer::singleShot(0, this, [this, id, displayGeneration]() {
+            if (displayGeneration != m_displayGeneration || !available())
+                return;
+            m_requestInFlight = false;
+            emit operationFinished(id, true, QVariant(), QString());
+        });
+    }
+    return id;
+}
+
+void RendererDisplayBackend::sendUpdate(
+    quint64 id, bool on, quint64 displayGeneration, int attempt,
+    bool panelDone)
+{
+    QDBusMessage request = QDBusMessage::createMethodCall(
+        m_rendererOwner, QStringLiteral("/"), kRenderer, QStringLiteral("setUpdatesEnabled"));
     call(request << on,
-         [this, id, on, displayGeneration](const QDBusMessage &reply) {
+         [this, id, on, displayGeneration, attempt, panelDone](
+             const QDBusMessage &reply) {
         if (displayGeneration != m_displayGeneration)
             return;
         if (!available())
@@ -427,15 +495,65 @@ quint64 RendererDisplayBackend::requestDisplayState(
         if (reply.type() != QDBusMessage::ReplyMessage ||
             !reply.arguments().isEmpty()) {
             if (!on) {
+                noteOffLatency(
+                    "renderer-off-ack-failed",
+                    reply.errorName().isEmpty()
+                        ? QStringLiteral("no-error-name")
+                        : reply.errorName());
+            }
+            if (!on && !panelDone) {
                 recoverPowerdown(id, 0);
                 return;
             }
+            if (attempt + 1 < kUpdateAttempts) {
+                qWarning().noquote()
+                    << "renderer-update-retry attempt" << attempt + 2;
+                QTimer::singleShot(
+                    kUpdateRetryBaseMs << attempt, this,
+                    [this, id, on, displayGeneration, attempt, panelDone]() {
+                    if (displayGeneration != m_displayGeneration ||
+                        !available()) {
+                        return;
+                    }
+                    sendUpdate(id, on, displayGeneration, attempt + 1,
+                               panelDone);
+                });
+                return;
+            }
             m_requestInFlight = false;
+            m_offRendererPending = false;
+            // An unanswered blank may still have been applied and left the
+            // panel in a low-power state.
+            if (!on && panelDone && m_readPanel() != QLatin1String("off"))
+                m_controlPanel(false);
             fail(
                 Phase::Fault,
                 QStringLiteral("renderer-update-unverified"));
+            m_updateRecoverable = true;
+            m_updateRecoveryAttempt = 0;
+            scheduleUpdateRecovery();
             return;
         }
+        if (panelDone) {
+            noteOffLatency("renderer-off-slow-ack");
+            m_offRendererPending = false;
+            m_awakeRefreshTimer.stop();
+            // The compositor's blank can leave the panel in a low-power state
+            // after it was already powered down.
+            if (m_readPanel() != QLatin1String("off") && !m_controlPanel(false)) {
+                fail(Phase::Fault,
+                     QStringLiteral("renderer-panel-powerdown-failed"));
+                return;
+            }
+            if (m_offReadbackVerified && !m_powerdownVerificationPending &&
+                !releaseAwakeHold()) {
+                fail(Phase::Fault,
+                     QStringLiteral("renderer-suspend-release-failed"));
+            }
+            return;
+        }
+        if (!on)
+            noteOffLatency("renderer-off-slow-ack");
         if (!on && !m_controlPanel(false)) {
             m_requestInFlight = false;
             fail(Phase::Fault, QStringLiteral("renderer-panel-powerdown-failed"));
@@ -450,7 +568,62 @@ quint64 RendererDisplayBackend::requestDisplayState(
         m_requestInFlight = false;
         emit operationFinished(id, true, QVariant(), QString());
     }, kUpdateReplyDeadlineMs);
-    return id;
+}
+
+void RendererDisplayBackend::scheduleUpdateRecovery()
+{
+    if (!m_updateRecoverable)
+        return;
+    constexpr int last = sizeof(kUpdateRecoveryDelaysMs) /
+        sizeof(kUpdateRecoveryDelaysMs[0]) - 1;
+    m_updateRecoveryTimer.start(
+        kUpdateRecoveryDelaysMs[qMin(m_updateRecoveryAttempt, last)]);
+    ++m_updateRecoveryAttempt;
+}
+
+// The ON update was sent and the panel unblanked, but no acknowledgement
+// arrived. The compositor is usually just slow (busy or thawing), so keep
+// asking until it answers instead of leaving the display unusable.
+void RendererDisplayBackend::probeUpdateRecovery()
+{
+    if (m_phase != Phase::Fault || !m_updateRecoverable ||
+        !m_bus.isConnected() || m_rendererOwner.isEmpty()) {
+        return;
+    }
+    const bool on = m_readPanel() != QLatin1String("off");
+    const quint64 displayGeneration = m_displayGeneration;
+    QDBusMessage request = QDBusMessage::createMethodCall(
+        m_rendererOwner, QStringLiteral("/"), kRenderer, QStringLiteral("setUpdatesEnabled"));
+    call(request << on,
+         [this, on, displayGeneration](const QDBusMessage &reply) {
+        if (displayGeneration != m_displayGeneration ||
+            m_phase != Phase::Fault || !m_updateRecoverable) {
+            return;
+        }
+        if (reply.type() == QDBusMessage::ReplyMessage &&
+            reply.arguments().isEmpty()) {
+            if (!on && m_readPanel() != QLatin1String("off") &&
+                !m_controlPanel(false)) {
+                fail(Phase::Fault,
+                     QStringLiteral("renderer-panel-powerdown-failed"));
+                return;
+            }
+            m_updateRecoverable = false;
+            m_phase = Phase::Granted;
+            m_reason.clear();
+            qWarning().noquote() << "renderer-update-recovered";
+            emit availabilityChanged(true);
+        } else if (reply.errorName() ==
+                       QLatin1String("org.freedesktop.DBus.Error.NoReply") ||
+                   reply.errorName() ==
+                       QLatin1String("org.freedesktop.DBus.Error.TimedOut")) {
+            scheduleUpdateRecovery();
+        } else {
+            // The renderer answered with an error: the grant itself may be
+            // gone, so run the normal handshake again.
+            recoverRendererOwner(QStringLiteral("renderer-update-recover"));
+        }
+    }, kUpdateReplyDeadlineMs);
 }
 
 void RendererDisplayBackend::recoverPowerdown(
@@ -528,6 +701,9 @@ void RendererDisplayBackend::onFramePresented(qlonglong monotonicNs)
 void RendererDisplayBackend::fail(Phase phase, const QString &reason)
 {
     releaseAwakeHold();
+    m_updateRecoveryTimer.stop();
+    m_updateRecoverable = false;
+    m_offRendererPending = false;
     m_phase = phase;
     m_reason = reason;
     m_pendingWakeReadback = 0;

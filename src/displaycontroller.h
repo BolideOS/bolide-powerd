@@ -8,6 +8,8 @@
 #include <QSet>
 #include <QTimer>
 
+#include <functional>
+
 #include "profilemodel.h"
 
 class BatteryMonitor;
@@ -138,6 +140,19 @@ private:
         PolicyPatch policy;
         bool displayOn = false;
         bool physicalOff = false;
+        // Set by the grace timer so a millisecond-rounding early fire does
+        // not push the blank to the next one-second retry.
+        bool physicalGraceExpired = false;
+        // A physical-off op clears the touch controller's easy-wake flag
+        // in-process once, before the blank (the IC ignores the write after
+        // it sleeps with the panel). touchStopRequested marks that the
+        // subsystem stop job was queued; the op ends only after it applies.
+        bool touchQuiesceTried = false;
+        bool touchQuiesced = false;
+        bool touchStopRequested = false;
+        bool blankIssued = false;
+        bool panelDarkLogged = false;
+        bool preemptedByWake = false;
         // Blank decided by the inactivity timer; touch input may cancel it
         // until the panel request is issued.
         bool inactivityBlank = false;
@@ -147,6 +162,7 @@ private:
         int ttlMs = 0;
         bool internal = false;
         qint64 startedAtMs = 0;
+        qint64 enqueuedAtMs = 0;
         QString pendingDisplayTarget;
         qint64 physicalInputMonotonicNs = 0;
         qint64 lifecycleRequestMonotonicNs = 0;
@@ -183,6 +199,9 @@ private:
     void beginNextOperation();
     void continueWork();
     void continueOperation(const Operation &operation);
+    void continuePhysicalOff(const Operation &operation);
+    bool wakeWaitingBehindPhysicalOff() const;
+    bool physicalOffCurrent() const;
     void completeCurrentOperation(
         const QJsonObject &extra = QJsonObject());
     void failCurrentOperation(
@@ -304,6 +323,8 @@ private:
     bool m_recoveryQueued;
     bool m_touchContactDown = false;
     qint64 m_touchContactSinceNs = 0;
+    // Clears easy-wake in-process before a physical blank. Replaced by tests.
+    std::function<bool(QString *reason)> m_touchQuiesce;
     friend class TestDisplayController;
 };
 

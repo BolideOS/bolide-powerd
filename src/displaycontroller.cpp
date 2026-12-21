@@ -4,6 +4,7 @@
 #include "displaybackend.h"
 #include "monotonic.h"
 #include "subsystemcontroller.h"
+#include "touchquiesce.h"
 
 #include <QDateTime>
 #include <QDebug>
@@ -25,6 +26,10 @@ constexpr int kMinLeaseTtlMs = 1000;
 constexpr int kMaxLeaseTtlMs = 300000;
 constexpr int kOperationTimeoutMs = 4000;
 constexpr int kDisplayOperationTimeoutMs = 12000;
+// The in-process touch quiesce lets the key blank the panel at once. Without
+// it (IC asleep, node missing) the touch stop runs first, as it always did,
+// and the blank waits this long for it, because the controller ignores the
+// easy-wake write once it sleeps with the panel.
 constexpr int kPhysicalOffGraceMs = 1200;
 constexpr int kTouchLeaseTimeoutMs = 12000;
 constexpr int kInternalOperationTimeoutMs = 120000;
@@ -101,8 +106,10 @@ DisplayController::DisplayController(
     , m_blankReissues(0)
     , m_blankFailures(0)
     , m_recoveryQueued(false)
+    , m_touchQuiesce([](QString *reason) {
+          return TouchQuiesce::disableEasyWake(reason);
+      })
 {
-    m_operationTimer.setSingleShot(true);
     connect(&m_operationTimer, &QTimer::timeout,
             this, &DisplayController::onOperationTimeout);
     m_leaseExpiryTimer.setSingleShot(true);
@@ -301,8 +308,11 @@ bool DisplayController::handlePhysicalButtonInput(
         QTimer::singleShot(
             kPhysicalOffGraceMs, this,
             [this, operationId]() {
-                if (m_operations.contains(operationId))
-                    continueWork();
+                auto it = m_operations.find(operationId);
+                if (it == m_operations.end())
+                    return;
+                it->physicalGraceExpired = true;
+                continueWork();
             });
         return false;
     }
@@ -598,6 +608,7 @@ quint64 DisplayController::enqueueOperation(
     Operation operation = source;
     operation.id = ++m_nextOperationId;
     operation.startedAtMs = QDateTime::currentMSecsSinceEpoch();
+    operation.enqueuedAtMs = operation.startedAtMs;
     m_operations.insert(operation.id, operation);
     m_operationQueue.append(operation.id);
     if (!operation.internal) {
@@ -613,6 +624,9 @@ quint64 DisplayController::enqueueOperation(
         QTimer::singleShot(
             0, this, &DisplayController::beginNextOperation);
         publishState();
+        // A wake must not sit behind a blank that only waits for touch.
+        if (wakeWaitingBehindPhysicalOff())
+            continueWork();
     }
     return operation.id;
 }
@@ -703,6 +717,116 @@ void DisplayController::continueWork()
         return;
     }
     reconcileBackground();
+}
+
+bool DisplayController::physicalOffCurrent() const
+{
+    const auto current = m_operations.constFind(m_currentOperationId);
+    return current != m_operations.constEnd() && current->physicalOff;
+}
+
+bool DisplayController::wakeWaitingBehindPhysicalOff() const
+{
+    if (!physicalOffCurrent())
+        return false;
+    for (const quint64 id : m_operationQueue) {
+        const auto queued = m_operations.constFind(id);
+        if (queued == m_operations.constEnd())
+            continue;
+        if (queued->type == OperationType::AcquireLease ||
+            (queued->type == OperationType::Display &&
+             queued->displayOn && !queued->physicalOff))
+            return true;
+    }
+    return false;
+}
+
+// The touch controller ignores an easy-wake write once it sleeps with the
+// panel, and the Reconcile path turns the panel back on while touch is not in
+// its target state. So the blank may come early only after easy-wake is
+// cleared in-process, and the operation ends only once the touch stop job is
+// verified.
+void DisplayController::continuePhysicalOff(const Operation &operation)
+{
+    auto found = m_operations.find(operation.id);
+    if (found == m_operations.end())
+        return;
+    Operation &op = found.value();
+
+    if (displayStateMatches(false)) {
+        if (!op.blankIssued) {
+            // The panel went dark without this operation; nothing to order.
+            completeCurrentOperation();
+            return;
+        }
+        if (!op.panelDarkLogged) {
+            op.panelDarkLogged = true;
+            qInfo().noquote()
+                << "DisplayController: display off physical panel dark in"
+                << QDateTime::currentMSecsSinceEpoch() - op.enqueuedAtMs
+                << "ms (touch quiesce"
+                << (op.touchQuiesced ? "yes)" : "no)");
+        }
+        if (touchStateApplied(false)) {
+            completeCurrentOperation();
+            return;
+        }
+        // A wake may take over only while the stop job is running: its new
+        // touch requirement is re-applied after that job. Before the job
+        // starts the requirement would match the stale "active" state and
+        // leave touch with easy-wake cleared.
+        if (op.touchStopRequested && wakeWaitingBehindPhysicalOff() &&
+            m_subsystems->isStopping(QStringLiteral("touch"))) {
+            op.preemptedByWake = true;
+            completeCurrentOperation();
+            beginNextOperation();
+            return;
+        }
+        // Wait for the stop job's events rather than starting more status
+        // reads, which compete with it on the one-core Week profile.
+        if (!op.touchStopRequested || !m_subsystems->isTransitioning()) {
+            op.touchStopRequested = true;
+            ensureTouchState(false, op);
+        }
+        return;
+    }
+
+    if (touchStateApplied(false)) {
+        op.blankIssued = true;
+        ensureDisplayState(false, op);
+        return;
+    }
+
+    if (!op.touchQuiesceTried) {
+        op.touchQuiesceTried = true;
+        // A running touch job may still write easy-wake after this, so the
+        // quick path is only for a settled touch subsystem.
+        QString reason;
+        op.touchQuiesced =
+            displayOn() && !m_subsystems->isTransitioning() &&
+            m_touchQuiesce && m_touchQuiesce(&reason);
+        if (!op.touchQuiesced && !reason.isEmpty()) {
+            qInfo().noquote()
+                << "DisplayController: touch quiesce skipped:" << reason;
+        }
+    }
+    if (op.touchQuiesced) {
+        op.blankIssued = true;
+        ensureDisplayState(false, op);
+        return;
+    }
+
+    const qint64 elapsed =
+        QDateTime::currentMSecsSinceEpoch() - op.startedAtMs;
+    if (!op.physicalGraceExpired && elapsed < kPhysicalOffGraceMs) {
+        if (displayOn()) {
+            op.touchStopRequested = true;
+            ensureTouchState(false, op);
+        }
+        return;
+    }
+    op.blankIssued = true;
+    ensureDisplayState(false, op);
 }
 
 void DisplayController::continueOperation(const Operation &operation)
@@ -841,21 +965,7 @@ void DisplayController::continueOperation(const Operation &operation)
             return;
         }
         if (operation.physicalOff) {
-            if (displayStateMatches(false)) {
-                completeCurrentOperation();
-                return;
-            }
-            const qint64 elapsed =
-                QDateTime::currentMSecsSinceEpoch() -
-                operation.startedAtMs;
-            if (elapsed < kPhysicalOffGraceMs &&
-                !touchStateApplied(false)) {
-                if (displayOn())
-                    ensureTouchState(false, operation);
-                return;
-            }
-            if (!ensureDisplayState(false, operation))
-                return;
+            continuePhysicalOff(operation);
             return;
         }
         if (displayStateMatches(operation.displayOn)) {
@@ -993,6 +1103,15 @@ void DisplayController::completeCurrentOperation(
     m_fault.clear();
     m_unknownReason.clear();
     m_faultRetryable = false;
+    if (operation.type == OperationType::Display && !operation.displayOn) {
+        qInfo().noquote()
+            << "DisplayController: display off"
+            << (operation.physicalOff ? "physical" : "requested")
+            << (operation.preemptedByWake ? "preempted by wake after"
+                                          : "applied in")
+            << QDateTime::currentMSecsSinceEpoch() - operation.enqueuedAtMs
+            << "ms";
+    }
     if (!operation.internal) {
         QJsonObject result =
             resultBase(QStringLiteral("applied"));
@@ -1373,7 +1492,8 @@ void DisplayController::onBackendDisplayStateChanged(const QString &state)
     }
     if (!displayOn() &&
         !touchRequired(Operation()) &&
-        !touchStateApplied(false)) {
+        !touchStateApplied(false) &&
+        !physicalOffCurrent()) {
         markStateFault(
             QStringLiteral(
                 "display-blanked-before-touch-stop-verified"),

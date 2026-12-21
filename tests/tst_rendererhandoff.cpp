@@ -67,10 +67,18 @@ public:
         const bool on = message.arguments().first().toBool();
         events.append(on ? QStringLiteral("renderer-on")
                          : QStringLiteral("renderer-off"));
-        if (updatePanel &&
-            !writeAttribute(panelPath, on ? "panel_power_on = 1\n"
-                                          : "panel_power_on = 2\n"))
+        const QByteArray panelValue = on ? "panel_power_on = 1\n"
+                                         : "panel_power_on = 2\n";
+        // Real compositors blank the panel while handling the call, so the
+        // acknowledgement follows the state change; panelWriteAtReply models
+        // a slow call whose blank only lands when the reply is sent.
+        if (updatePanel && !panelWriteAtReply &&
+            !writeAttribute(panelPath, panelValue))
             return bus.send(message.createErrorReply(QDBusError::Failed, "readback unavailable"));
+        if (dropUpdates > 0) {
+            --dropUpdates;
+            return true;
+        }
         if (holdReply) {
             heldRequest = message;
             return true;
@@ -78,11 +86,15 @@ public:
         if (replyDelayMs > 0) {
             const QDBusConnection replyBus = bus;
             QTimer::singleShot(
-                replyDelayMs, [replyBus, message]() {
+                replyDelayMs, [this, replyBus, message, panelValue]() {
+                    if (updatePanel && panelWriteAtReply)
+                        writeAttribute(panelPath, panelValue);
                     replyBus.send(message.createReply());
                 });
             return true;
         }
+        if (updatePanel && panelWriteAtReply)
+            writeAttribute(panelPath, panelValue);
         return bus.send(message.createReply());
     }
 
@@ -90,7 +102,9 @@ public:
     QString panelPath;
     bool offersGrant = true;
     bool updatePanel = true;
+    bool panelWriteAtReply = false;
     bool holdReply = false;
+    int dropUpdates = 0;
     int replyDelayMs = 0;
     bool traceWake = false;
     int grantRequests = 0;
@@ -118,6 +132,9 @@ private slots:
     void nativeWakeTimingTracksAcknowledgementAndFirstReadback();
     void ownerLossReacquiresNewCompositor();
     void ambiguousUpdateFailsClosed();
+    void lostUnblankAcknowledgementIsRetried();
+    void unresponsiveCompositorRecoversWithoutRestart();
+    void blankFaultIsNotAutoRecovered();
     void slowCompositorBlankAcknowledgementCompletes();
     void timedOutCompositorBlankUsesFramebufferRecovery();
     void legacyOwnerAppearanceRevokesNativeSelection();
@@ -126,10 +143,15 @@ private slots:
     void nativePhysicalWakeProtectsRenderingAndReleasesOnBlank();
     void missingSuspendHoldRejectsWake();
     void failedSuspendReleaseFaultsAfterPowerdown();
+    void panelFirstBlankDoesNotWaitForCompositor();
+    void panelFirstBlankRetriesLostAcknowledgement();
+    void panelFirstBlankWithDeadCompositorRecovers();
+    void panelFirstBlankPanelFailureIsAFault();
+    void unblankSupersedesPendingPanelFirstBlank();
 
 private:
     std::unique_ptr<RendererDisplayBackend> native(
-        bool traceWake = false, bool start = true);
+        bool traceWake = false, bool start = true, bool panelFirst = false);
     RendererDisplayBackend::PanelControl panelControl();
     QTemporaryDir m_dir;
     QDBusConnection m_server{QStringLiteral("renderer-handoff-fixture")};
@@ -171,7 +193,9 @@ void TestRendererHandoff::cleanup()
     m_fixture.holder.clear();
     m_fixture.offersGrant = true;
     m_fixture.updatePanel = true;
+    m_fixture.panelWriteAtReply = false;
     m_fixture.holdReply = false;
+    m_fixture.dropUpdates = 0;
     m_fixture.replyDelayMs = 0;
     m_fixture.traceWake = false;
     m_fixture.grantRequests = 0;
@@ -183,12 +207,13 @@ void TestRendererHandoff::cleanup()
 }
 
 std::unique_ptr<RendererDisplayBackend> TestRendererHandoff::native(
-    bool traceWake, bool start)
+    bool traceWake, bool start, bool panelFirst)
 {
     auto backend = std::make_unique<RendererDisplayBackend>(
         BelugaPanelState::discover(m_dir.path()),
         panelControl(), QDBusConnection::sessionBus(), traceWake,
         m_dir.filePath(QStringLiteral("wake")));
+    backend->setPanelFirstOff(panelFirst);
     if (start)
         backend->start();
     return backend;
@@ -502,10 +527,109 @@ void TestRendererHandoff::ambiguousUpdateFailsClosed()
     QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
     m_fixture.holdReply = true; // State changed, but HWC acknowledgement was lost.
     controller.requestDisplayState(true);
-    QTRY_COMPARE(operations.size(), 1);
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 1, 11000);
     QCOMPARE(controller.displayState(), QStringLiteral("unknown"));
     QCOMPARE(backend->unavailableReason(), QStringLiteral("renderer-update-unverified"));
+    QCOMPARE(m_fixture.updateRequests, 3);
+}
+
+void TestRendererHandoff::lostUnblankAcknowledgementIsRetried()
+{
+    auto backend = native();
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    QSignalSpy operations(&controller, &DisplayController::operationFinished);
+    QSignalSpy availability(backend.get(), &DisplayBackend::availabilityChanged);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    availability.clear();
+
+    controller.requestDisplayState(true);
+    QTRY_COMPARE(operations.size(), 1);
+    QCOMPARE(operations.takeFirst().at(1).toJsonObject()
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
     QCOMPARE(m_fixture.updateRequests, 1);
+    QCOMPARE(m_fixture.events,
+             QStringList({QStringLiteral("framebuffer-unblank"),
+                          QStringLiteral("renderer-on")}));
+
+    controller.requestDisplayState(false);
+    QTRY_COMPARE(operations.size(), 1);
+    operations.clear();
+    m_fixture.updateRequests = 0;
+    m_fixture.dropUpdates = 1;
+    controller.requestDisplayState(true);
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 1, 8000);
+    QCOMPARE(operations.first().at(1).toJsonObject()
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
+    QCOMPARE(m_fixture.updateRequests, 2);
+    QCOMPARE(controller.displayState(), QStringLiteral("on"));
+    QVERIFY(backend->available());
+    QVERIFY(availability.isEmpty());
+}
+
+void TestRendererHandoff::unresponsiveCompositorRecoversWithoutRestart()
+{
+    auto backend = native();
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    QSignalSpy operations(&controller, &DisplayController::operationFinished);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+
+    m_fixture.holdReply = true;
+    controller.requestDisplayState(true);
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 1, 11000);
+    QCOMPARE(controller.displayState(), QStringLiteral("unknown"));
+    QCOMPARE(backend->unavailableReason(),
+             QStringLiteral("renderer-update-unverified"));
+    operations.clear();
+
+    // The compositor answers again: no shell restart is needed.
+    m_fixture.holdReply = false;
+    QTRY_VERIFY_WITH_TIMEOUT(backend->available(), 5000);
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("on"));
+    QCOMPARE(m_fixture.grantRequests, 1);
+    QTRY_COMPARE(readAttribute(m_dir.filePath(QStringLiteral("wake/wake_lock"))),
+                 QStringLiteral("bolide_native_display 15000000000"));
+
+    controller.requestDisplayState(false);
+    QTRY_COMPARE(operations.size(), 1);
+    QCOMPARE(operations.first().at(1).toJsonObject()
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
+    QCOMPARE(controller.displayState(), QStringLiteral("off"));
+    QCOMPARE(readAttribute(m_fixture.panelPath),
+             QStringLiteral("panel_power_on = 0"));
+}
+
+void TestRendererHandoff::blankFaultIsNotAutoRecovered()
+{
+    auto backend = native();
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    QSignalSpy operations(&controller, &DisplayController::operationFinished);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    controller.requestDisplayState(true);
+    QTRY_COMPARE(operations.size(), 1);
+    operations.clear();
+
+    // The panel cannot be powered down: that is a hardware fault, not a slow
+    // compositor, so nothing may quietly clear it.
+    m_fixture.updatePanel = false;
+    m_fixture.holdReply = true;
+    controller.requestDisplayState(false);
+    QTRY_COMPARE_WITH_TIMEOUT(
+        backend->unavailableReason(),
+        QStringLiteral("renderer-update-unverified"), 8000);
+    const int requests = m_fixture.updateRequests;
+    m_fixture.holdReply = false;
+    QTest::qWait(2500);
+    QVERIFY(!backend->available());
+    QCOMPARE(m_fixture.updateRequests, requests);
 }
 
 void TestRendererHandoff::slowCompositorBlankAcknowledgementCompletes()
@@ -700,6 +824,165 @@ void TestRendererHandoff::failedSuspendReleaseFaultsAfterPowerdown()
     QCOMPARE(backend->unavailableReason(),
              QStringLiteral("renderer-suspend-release-failed"));
     QCOMPARE(readAttribute(m_fixture.panelPath), QStringLiteral("panel_power_on = 0"));
+}
+
+void TestRendererHandoff::panelFirstBlankDoesNotWaitForCompositor()
+{
+    auto backend = native(false, true, true);
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    QSignalSpy operations(&controller, &DisplayController::operationFinished);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    controller.requestDisplayState(true);
+    QTRY_COMPARE(operations.size(), 1);
+    operations.clear();
+
+    m_fixture.panelWriteAtReply = true;
+    m_fixture.replyDelayMs = 1500;
+    m_fixture.events.clear();
+    controller.requestDisplayState(false);
+    // The panel is dark and the operation done long before the compositor
+    // answers, and the suspend hold is kept for the pending blank.
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 1, 600);
+    QCOMPARE(operations.first().at(1).toJsonObject()
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    QCOMPARE(readAttribute(m_fixture.panelPath),
+             QStringLiteral("panel_power_on = 0"));
+    QVERIFY(readAttribute(m_dir.filePath(QStringLiteral("wake/wake_unlock")))
+                .isEmpty());
+
+    // The late blank leaves the panel in a low-power state: it is powered
+    // down again before the hold is released.
+    QTRY_COMPARE_WITH_TIMEOUT(
+        readAttribute(m_dir.filePath(QStringLiteral("wake/wake_unlock"))),
+        QStringLiteral("bolide_native_display"), 3000);
+    QCOMPARE(readAttribute(m_fixture.panelPath),
+             QStringLiteral("panel_power_on = 0"));
+    QCOMPARE(m_fixture.events,
+             QStringList({QStringLiteral("framebuffer-powerdown"),
+                          QStringLiteral("renderer-off"),
+                          QStringLiteral("framebuffer-powerdown")}));
+    QVERIFY(backend->available());
+}
+
+void TestRendererHandoff::panelFirstBlankRetriesLostAcknowledgement()
+{
+    auto backend = native(false, true, true);
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    QSignalSpy operations(&controller, &DisplayController::operationFinished);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    controller.requestDisplayState(true);
+    QTRY_COMPARE(operations.size(), 1);
+    operations.clear();
+
+    m_fixture.updateRequests = 0;
+    m_fixture.dropUpdates = 1;
+    controller.requestDisplayState(false);
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 1, 600);
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    QTRY_COMPARE_WITH_TIMEOUT(
+        readAttribute(m_dir.filePath(QStringLiteral("wake/wake_unlock"))),
+        QStringLiteral("bolide_native_display"), 8000);
+    QCOMPARE(m_fixture.updateRequests, 2);
+    QVERIFY(backend->available());
+    QCOMPARE(controller.displayState(), QStringLiteral("off"));
+}
+
+void TestRendererHandoff::panelFirstBlankWithDeadCompositorRecovers()
+{
+    auto backend = native(false, true, true);
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    QSignalSpy operations(&controller, &DisplayController::operationFinished);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    controller.requestDisplayState(true);
+    QTRY_COMPARE(operations.size(), 1);
+    operations.clear();
+
+    m_fixture.holdReply = true;
+    controller.requestDisplayState(false);
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 1, 600);
+    // The panel stays dark while the unanswered blank is retried, then the
+    // fault is raised and released without touching the panel again.
+    QTRY_COMPARE_WITH_TIMEOUT(
+        backend->unavailableReason(),
+        QStringLiteral("renderer-update-unverified"), 11000);
+    QCOMPARE(readAttribute(m_fixture.panelPath),
+             QStringLiteral("panel_power_on = 0"));
+    QTRY_COMPARE(
+        readAttribute(m_dir.filePath(QStringLiteral("wake/wake_unlock"))),
+        QStringLiteral("bolide_native_display"));
+
+    m_fixture.holdReply = false;
+    QTRY_VERIFY_WITH_TIMEOUT(backend->available(), 5000);
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    QCOMPARE(readAttribute(m_fixture.panelPath),
+             QStringLiteral("panel_power_on = 0"));
+    QCOMPARE(m_fixture.grantRequests, 1);
+}
+
+void TestRendererHandoff::panelFirstBlankPanelFailureIsAFault()
+{
+    auto control = panelControl();
+    auto backend = std::make_unique<RendererDisplayBackend>(
+        BelugaPanelState::discover(m_dir.path()),
+        [control](bool on) { return on && control(true); },
+        QDBusConnection::sessionBus(), false,
+        m_dir.filePath(QStringLiteral("wake")));
+    backend->setPanelFirstOff(true);
+    backend->start();
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    QSignalSpy operations(&controller, &DisplayController::operationFinished);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    controller.requestDisplayState(true);
+    QTRY_COMPARE(operations.size(), 1);
+    operations.clear();
+
+    m_fixture.updateRequests = 0;
+    controller.requestDisplayState(false);
+    QTRY_VERIFY(!backend->available());
+    QCOMPARE(backend->unavailableReason(),
+             QStringLiteral("renderer-panel-powerdown-failed"));
+    QCOMPARE(m_fixture.updateRequests, 0);
+}
+
+void TestRendererHandoff::unblankSupersedesPendingPanelFirstBlank()
+{
+    auto backend = native(false, true, true);
+    QTRY_VERIFY(backend->available());
+    DisplayController controller(backend.get(), nullptr);
+    QSignalSpy operations(&controller, &DisplayController::operationFinished);
+    controller.start();
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("off"));
+    controller.requestDisplayState(true);
+    QTRY_COMPARE(operations.size(), 1);
+    operations.clear();
+
+    m_fixture.panelWriteAtReply = true;
+    m_fixture.replyDelayMs = 1000;
+    controller.requestDisplayState(false);
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 1, 600);
+    controller.requestDisplayState(true);
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 2, 4000);
+    QTRY_COMPARE(controller.displayState(), QStringLiteral("on"));
+
+    // The stale blank acknowledgement must neither fault the wake nor release
+    // the hold or power the panel down again.
+    QTest::qWait(1500);
+    QVERIFY(backend->available());
+    QCOMPARE(controller.displayState(), QStringLiteral("on"));
+    QCOMPARE(readAttribute(m_fixture.panelPath),
+             QStringLiteral("panel_power_on = 1"));
+    QVERIFY(readAttribute(m_dir.filePath(QStringLiteral("wake/wake_unlock")))
+                .isEmpty());
 }
 
 QTEST_GUILESS_MAIN(TestRendererHandoff)

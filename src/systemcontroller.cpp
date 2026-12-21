@@ -27,12 +27,35 @@ SystemController::SystemController(QObject *parent)
     connect(&m_boostTimer, &QTimer::timeout, this, [this]() {
         if (m_boosting) {
             m_boosting = false;
+            // Restore the profile's intent, which may have changed (or a
+            // hotplug write may have failed) while boosted.
+            if (m_cpuRequested) {
+                m_preBoostGovernor = m_requestedCpuConfig.governor;
+                m_preBoostCores = m_requestedCpuConfig.max_cores;
+            }
             qDebug() << "SystemController: Screen boost ended, restoring governor"
                      << cpuGovernorToString(m_preBoostGovernor);
-            setCpuGovernor(m_preBoostGovernor);
-            setCpuMaxCores(m_preBoostCores);
+            const bool governorRestored = setCpuGovernor(m_preBoostGovernor);
+            const bool coresRestored = setCpuMaxCores(m_preBoostCores);
             restoreBoostBandwidth();
+            if (!governorRestored || !coresRestored)
+                scheduleCpuRetry();
         }
+    });
+    m_cpuRetryTimer.setSingleShot(true);
+    m_cpuRetryTimer.setTimerType(Qt::CoarseTimer);
+    connect(&m_cpuRetryTimer, &QTimer::timeout, this, [this]() {
+        if (!m_cpuRequested)
+            return;
+        if (m_boosting) {
+            // The boost restore re-applies the policy when it ends.
+            m_cpuRetryTimer.start(SCREEN_BOOST_DURATION_MS);
+            return;
+        }
+        qInfo() << "SystemController: retrying CPU policy, attempt"
+                << m_cpuRetryAttempt;
+        if (applyCpuPolicy(m_requestedCpuConfig))
+            qInfo() << "SystemController: CPU policy recovered";
     });
     // Initialize system systemd D-Bus interface
     m_systemd = new QDBusInterface(
@@ -116,6 +139,13 @@ void SystemController::onDisplayStateChanged(const QString &state)
 {
     if (state == QLatin1String("on")) {
         triggerScreenBoost();
+        // Retries are bounded; a wake re-arms them if the policy is still
+        // unverified. Deferred, so the wake path pays nothing.
+        if (m_cpuRequested && !m_boosting && !m_cpuRetryTimer.isActive()
+            && m_currentCpuConfig.max_cores == kCpuCoresUnknown) {
+            m_cpuRetryAttempt = 0;
+            scheduleCpuRetry();
+        }
     }
 }
 
@@ -313,6 +343,28 @@ bool SystemController::setCpuMaxCores(int maxCores)
 
 bool SystemController::applyCpuConfig(const CpuConfig &config)
 {
+    m_requestedCpuConfig = config;
+    m_cpuRequested = true;
+    m_cpuRetryAttempt = 0;
+    m_cpuRetryTimer.stop();
+    return applyCpuPolicy(config);
+}
+
+void SystemController::scheduleCpuRetry()
+{
+    static constexpr int kDelaysMs[] = {250, 500, 1000, 2000, 5000, 10000, 30000};
+    static constexpr int kAttempts = int(sizeof(kDelaysMs) / sizeof(kDelaysMs[0]));
+    if (!m_cpuRequested)
+        return;
+    if (m_cpuRetryAttempt >= kAttempts) {
+        qWarning() << "SystemController: CPU policy still unverified, giving up until the next wake";
+        return;
+    }
+    m_cpuRetryTimer.start(kDelaysMs[m_cpuRetryAttempt++]);
+}
+
+bool SystemController::applyCpuPolicy(const CpuConfig &config)
+{
     qDebug() << "SystemController: Applying CPU config: governor="
              << cpuGovernorToString(config.governor)
              << "max_cores=" << config.max_cores
@@ -335,7 +387,11 @@ bool SystemController::applyCpuConfig(const CpuConfig &config)
     m_currentCpuConfig.screen_boost = config.screen_boost;
 
     if (success) {
+        m_cpuRetryAttempt = 0;
+        m_cpuRetryTimer.stop();
         emit cpuConfigApplied(config);
+    } else {
+        scheduleCpuRetry();
     }
     return success;
 }
@@ -350,7 +406,11 @@ bool SystemController::requestInteractionBoost(int durationMs)
 {
     const int boundedDuration = qBound(500, durationMs, 10000);
     qDebug() << "SystemController: Screen boost triggered";
-    if (!m_boosting && m_currentCpuConfig.max_cores == kCpuCoresUnknown) {
+    const bool unverified = m_currentCpuConfig.max_cores == kCpuCoresUnknown;
+    // A failed hotplug write must not disable the boost for the rest of the
+    // boot: the boost brings every core online, and the restore below goes
+    // back to what the profile asked for.
+    if (!m_boosting && unverified && !m_cpuRequested) {
         emit systemError(QStringLiteral("cpu"),
                          QStringLiteral("Cannot boost an unverified CPU policy"));
         return false;
@@ -358,8 +418,11 @@ bool SystemController::requestInteractionBoost(int durationMs)
     const bool firstBoost = !m_boosting;
     if (firstBoost) {
         m_boosting = true;
-        m_preBoostGovernor = m_currentCpuConfig.governor;
-        m_preBoostCores = m_currentCpuConfig.max_cores;
+        m_preBoostGovernor = m_cpuRequested ? m_requestedCpuConfig.governor
+                                            : m_currentCpuConfig.governor;
+        m_preBoostCores = m_cpuRequested ? m_requestedCpuConfig.max_cores
+                                         : m_currentCpuConfig.max_cores;
+        m_cpuRetryTimer.stop();
     }
 
     const bool governorApplied =

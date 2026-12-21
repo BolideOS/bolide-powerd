@@ -31,6 +31,7 @@ set(POWERD_CORE_SOURCES
     belugapanelstate.cpp
     displaybrightness.cpp
     displaycontroller.cpp
+    touchquiesce.cpp
     unixsignalnotifier.cpp
     physicalinputreader.cpp
 )
@@ -71,6 +72,7 @@ set(POWERD_CORE_HEADERS
     belugapanelstate.h
     displaybrightness.h
     displaycontroller.h
+    touchquiesce.h
     unixsignalnotifier.h
     physicalinputreader.h
 )

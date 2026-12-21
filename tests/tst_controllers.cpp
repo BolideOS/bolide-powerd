@@ -65,6 +65,10 @@ private slots:
     void testSystemConfigApplication();
     void testScreenBoostDurationPreservesWakeBudget();
     void testBoostRaisesAndRestoresMemoryBandwidth();
+    void testCpuPolicyRetriesTransientHotplugFailure();
+    void testBoostSurvivesUnverifiedCpuPolicy();
+    void testWakeRearmsExhaustedCpuRetry();
+    void testBoostRefusedWithoutRequestedPolicy();
 
     // Integration tests
     void testControllerErrorHandling();
@@ -1104,6 +1108,151 @@ void TestControllers::testBoostRaisesAndRestoresMemoryBandwidth()
     QVERIFY(c.requestInteractionBoost(500));
     QVERIFY(QTest::qWaitFor([&] { return read(bw + QStringLiteral("/governor")) == QLatin1String("powersave"); }, 3000));
     QCOMPARE(read(gpu + QStringLiteral("/governor")), QStringLiteral("powersave"));
+}
+
+namespace {
+struct FakeCpuTree {
+    QTemporaryDir root;
+    QString cpu = root.path() + QStringLiteral("/devices/system/cpu");
+
+    static void put(const QString &path, const QString &v)
+    {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly))
+            f.write(v.toUtf8());
+    }
+    QString read(const QString &rel) const
+    {
+        QFile f(cpu + rel);
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).trimmed() : QString();
+    }
+    FakeCpuTree()
+    {
+        for (int i = 1; i < 4; ++i)
+            put(cpu + QStringLiteral("/cpu%1/online").arg(i), QStringLiteral("1"));
+        put(cpu + QStringLiteral("/cpu0/cpufreq/scaling_available_governors"),
+            QStringLiteral("schedutil performance"));
+        put(cpu + QStringLiteral("/cpu0/cpufreq/scaling_governor"), QStringLiteral("schedutil"));
+    }
+    // A directory in place of the file makes the write fail like EBUSY does
+    void breakOnline(int i)
+    {
+        const QString p = cpu + QStringLiteral("/cpu%1/online").arg(i);
+        QFile::remove(p);
+        QDir().mkdir(p);
+    }
+    void fixOnline(int i, const QString &v)
+    {
+        const QString p = cpu + QStringLiteral("/cpu%1/online").arg(i);
+        QDir().rmdir(p);
+        put(p, v);
+    }
+};
+
+CpuConfig weekCpu(bool boost)
+{
+    CpuConfig cfg;
+    cfg.governor = CpuGovernor::Schedutil;
+    cfg.max_cores = 1;
+    cfg.screen_boost = boost;
+    return cfg;
+}
+}
+
+void TestControllers::testCpuPolicyRetriesTransientHotplugFailure()
+{
+    FakeCpuTree t;
+    QVERIFY(t.root.isValid());
+    SystemController c;
+    c.m_sysRoot = t.root.path();
+
+    // Resume window: the offline write fails with EBUSY
+    t.breakOnline(3);
+    QVERIFY(!c.applyCpuConfig(weekCpu(true)));
+    QCOMPARE(c.m_currentCpuConfig.max_cores, SystemController::kCpuCoresUnknown);
+    QVERIFY(c.m_cpuRetryTimer.isActive());
+
+    // Resume finished: the retry must converge without another profile apply
+    t.fixOnline(3, QStringLiteral("1"));
+    QTRY_COMPARE_WITH_TIMEOUT(c.m_currentCpuConfig.max_cores, 1, 2000);
+    QCOMPARE(t.read(QStringLiteral("/cpu1/online")), QStringLiteral("0"));
+    QCOMPARE(t.read(QStringLiteral("/cpu2/online")), QStringLiteral("0"));
+    QCOMPARE(t.read(QStringLiteral("/cpu3/online")), QStringLiteral("0"));
+    QVERIFY(!c.m_cpuRetryTimer.isActive());
+}
+
+void TestControllers::testBoostSurvivesUnverifiedCpuPolicy()
+{
+    FakeCpuTree t;
+    QVERIFY(t.root.isValid());
+    SystemController c;
+    c.m_sysRoot = t.root.path();
+
+    t.breakOnline(3);
+    QVERIFY(!c.applyCpuConfig(weekCpu(true)));
+    QCOMPARE(c.m_currentCpuConfig.max_cores, SystemController::kCpuCoresUnknown);
+    t.fixOnline(3, QStringLiteral("0"));
+
+    // The wake boost must still run while the policy is unverified
+    QVERIFY(c.requestInteractionBoost(500));
+    QCOMPARE(t.read(QStringLiteral("/cpu0/cpufreq/scaling_governor")), QStringLiteral("performance"));
+    QCOMPARE(t.read(QStringLiteral("/cpu2/online")), QStringLiteral("1"));
+    QCOMPARE(t.read(QStringLiteral("/cpu3/online")), QStringLiteral("1"));
+
+    // It restores what the profile asked for, never the unknown value
+    QTRY_COMPARE_WITH_TIMEOUT(t.read(QStringLiteral("/cpu0/cpufreq/scaling_governor")),
+                              QStringLiteral("schedutil"), 3000);
+    QCOMPARE(c.m_currentCpuConfig.max_cores, 1);
+    QCOMPARE(t.read(QStringLiteral("/cpu1/online")), QStringLiteral("0"));
+    QCOMPARE(t.read(QStringLiteral("/cpu3/online")), QStringLiteral("0"));
+
+    // A restore that fails again keeps retrying instead of staying half-applied
+    QVERIFY(c.requestInteractionBoost(500));
+    t.breakOnline(3);
+    QTRY_VERIFY_WITH_TIMEOUT(c.m_currentCpuConfig.max_cores == SystemController::kCpuCoresUnknown
+                             && c.m_cpuRetryTimer.isActive(), 3000);
+    t.fixOnline(3, QStringLiteral("1"));
+    QTRY_COMPARE_WITH_TIMEOUT(c.m_currentCpuConfig.max_cores, 1, 3000);
+    QCOMPARE(t.read(QStringLiteral("/cpu3/online")), QStringLiteral("0"));
+}
+
+void TestControllers::testWakeRearmsExhaustedCpuRetry()
+{
+    FakeCpuTree t;
+    QVERIFY(t.root.isValid());
+    SystemController c;
+    c.m_sysRoot = t.root.path();
+
+    t.breakOnline(3);
+    QVERIFY(!c.applyCpuConfig(weekCpu(false)));
+    c.m_cpuRetryTimer.stop();
+    c.m_cpuRetryAttempt = 99;
+    t.fixOnline(3, QStringLiteral("1"));
+
+    // No boost in this profile, so the wake itself must re-arm the retry
+    c.onDisplayStateChanged(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(c.m_currentCpuConfig.max_cores, 1, 2000);
+    QCOMPARE(t.read(QStringLiteral("/cpu3/online")), QStringLiteral("0"));
+}
+
+void TestControllers::testBoostRefusedWithoutRequestedPolicy()
+{
+    FakeCpuTree t;
+    QVERIFY(t.root.isValid());
+    SystemController c;
+    c.m_sysRoot = t.root.path();
+    QSignalSpy errors(&c, &SystemController::systemError);
+
+    t.breakOnline(3);
+    QVERIFY(!c.setCpuMaxCores(1));
+    QCOMPARE(c.m_currentCpuConfig.max_cores, SystemController::kCpuCoresUnknown);
+    errors.clear();
+
+    // No profile was ever requested, so there is nothing to restore to
+    QVERIFY(!c.requestInteractionBoost(500));
+    QVERIFY(!errors.isEmpty());
+    QVERIFY(!c.m_cpuRetryTimer.isActive());
 }
 
 // ============================================================================

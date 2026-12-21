@@ -80,6 +80,16 @@ private:
     bool m_boosting;
     static constexpr int SCREEN_BOOST_DURATION_MS = 1000;
 
+    // A CPU hotplug write can fail transiently (EBUSY). Remember what the
+    // profile asked for so a failed write is retried and a boost can still
+    // restore the intended policy.
+    void scheduleCpuRetry();
+    bool applyCpuPolicy(const CpuConfig &config);
+    CpuConfig m_requestedCpuConfig;
+    bool m_cpuRequested = false;
+    QTimer m_cpuRetryTimer;
+    int m_cpuRetryAttempt = 0;
+
     friend class TestControllers;
 };
 

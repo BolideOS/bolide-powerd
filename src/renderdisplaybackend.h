@@ -4,6 +4,7 @@
 #include "displaybackend.h"
 
 #include <QDBusConnection>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QTimer>
 #include <functional>
@@ -44,6 +45,10 @@ public:
     quint64 getConfig(const QString &) override { return 0; }
     quint64 setConfig(const QString &, const QVariant &) override { return 0; }
     void start();
+    // true: blank the panel first and let the renderer acknowledge later
+    // (faster, but the compositor's display-off then flashes the panel);
+    // false (default): wait for the renderer before touching the panel.
+    void setPanelFirstOff(bool enabled) { m_panelFirstOff = enabled; }
 
 private:
     enum class Phase { Pending, Checking, RequestingGrant, Granted, Fault };
@@ -71,6 +76,12 @@ private:
                       const QString &newOwner);
     void recoverRendererOwner(const QString &reason);
     void recoverPowerdown(quint64 id, int attempt);
+    void sendUpdate(
+        quint64 id, bool on, quint64 displayGeneration, int attempt,
+        bool panelDone = false);
+    void noteOffLatency(const char *event, const QString &detail = QString());
+    void scheduleUpdateRecovery();
+    void probeUpdateRecovery();
     bool acquireAwakeHold(int timeoutMs);
     bool releaseAwakeHold();
     void fail(Phase phase, const QString &reason);
@@ -85,9 +96,15 @@ private:
     const bool m_traceWake;
     const QString m_wakeLockDirectory;
     QTimer m_awakeRefreshTimer;
+    QTimer m_updateRecoveryTimer;
+    bool m_updateRecoverable = false;
+    int m_updateRecoveryAttempt = 0;
     bool m_awakeHoldIssued = false;
     bool m_powerdownVerificationPending = false;
     bool m_offReadbackVerified = false;
+    bool m_panelFirstOff = false;
+    bool m_offRendererPending = false;
+    QElapsedTimer m_offTimer;
     QDBusServiceWatcher *m_ownerWatcher = nullptr;
     QString m_rendererOwner;
     Phase m_phase = Phase::Pending;

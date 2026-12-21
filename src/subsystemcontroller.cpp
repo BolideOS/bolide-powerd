@@ -1294,6 +1294,18 @@ bool SubsystemController::hasPendingRequirements(
          m_asyncSnapshot.value(owner) != m_appliedRequirements.value(owner));
 }
 
+bool SubsystemController::isStopping(const QString &subsystem) const
+{
+    if (!m_transitioning || !appliedUnion().contains(subsystem))
+        return false;
+    for (auto it = m_asyncSnapshot.constBegin();
+         it != m_asyncSnapshot.constEnd(); ++it) {
+        if (it.value().contains(subsystem))
+            return false;
+    }
+    return true;
+}
+
 QSet<QString> SubsystemController::appliedUnion() const
 {
     QSet<QString> result;
