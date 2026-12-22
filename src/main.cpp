@@ -28,6 +28,7 @@
 #include "subsystempolicy.h"
 #include "radiocontroller.h"
 #include "radiosyncscheduler.h"
+#include "bandcontroller.h"
 #include "systemcontroller.h"
 #include "automationengine.h"
 #include "healthstore.h"
@@ -527,12 +528,53 @@ int main(int argc, char *argv[])
     });
     radioOffSchedule.start();
 
+    // Bedtime Power Saver: inside the user's bedtime window, once the watch
+    // has been idle, the root helper powers the AP off until an RTC alarm.
+    // It only listens to events the daemon already has (queued, so display
+    // wake and off do no extra work) and arms nothing while it is disabled.
+    TimedAlarmWatcher bandAlarms(QDBusConnection::systemBus(), &app);
+    BandController band(
+        BandController::Paths{configDir + QLatin1String("/band-schedule.json")},
+        &app);
+    BandController::Probes bandProbes;
+    bandProbes.displayOn = [&displayController] {
+        return displayController.displayState() != QLatin1String("off");
+    };
+    bandProbes.leaseActive = [&userLifecycle] {
+        return userLifecycle.nonAlarmLeaseActive();
+    };
+    bandProbes.chargerPresent = [&batteryMonitor] {
+        return batteryMonitor.chargerConnected();
+    };
+    bandProbes.batteryPercent = [&batteryMonitor] {
+        return batteryMonitor.level();
+    };
+    bandProbes.alarm = [&bandAlarms](qint64 nowEpoch) {
+        return bandAlarms.info(nowEpoch);
+    };
+    band.setProbes(bandProbes);
+    const auto bandChanged = [&band] { band.onEnvironmentChanged(); };
+    QObject::connect(&displayController, &DisplayController::displayStateChanged,
+                     &band, bandChanged, Qt::QueuedConnection);
+    QObject::connect(&displayController, &DisplayController::displayKnownChanged,
+                     &band, bandChanged, Qt::QueuedConnection);
+    QObject::connect(&userLifecycle, &UserLifecycleController::demandsChanged,
+                     &band, bandChanged, Qt::QueuedConnection);
+    QObject::connect(&batteryMonitor, &BatteryMonitor::levelChanged,
+                     &band, bandChanged, Qt::QueuedConnection);
+    QObject::connect(&batteryMonitor, &BatteryMonitor::chargerConnectedChanged,
+                     &band, bandChanged, Qt::QueuedConnection);
+    QObject::connect(&bandAlarms, &TimedAlarmWatcher::changed,
+                     &band, bandChanged, Qt::QueuedConnection);
+    bandAlarms.start();
+    band.start();
+
     DBusInterface dbusIface(&profileManager, &batteryMonitor, &healthMonitor,
                             &healthStore, &sensorLeases, &subsystems,
                             &workoutController, &userLifecycle,
                             &displayController, &systemController,
                             &audioLeases, &wakeLeases, &radioSync,
-                            &radioOffSchedule);
+                            &radioOffSchedule, &band);
 
     // Relay battery changes to D-Bus signal (must be after dbusIface construction)
     QObject::connect(&batteryMonitor, &BatteryMonitor::significantChange,

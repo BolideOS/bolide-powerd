@@ -17,6 +17,7 @@ set(POWERD_CORE_SOURCES
     radiocontroller.cpp
     radioidlewatch.cpp
     radiosyncscheduler.cpp
+    bandcontroller.cpp
     systemcontroller.cpp
     automationengine.cpp
     activityclassifier.cpp
@@ -58,6 +59,7 @@ set(POWERD_CORE_HEADERS
     radiocontroller.h
     radioidlewatch.h
     radiosyncscheduler.h
+    bandcontroller.h
     systemcontroller.h
     automationengine.h
     activityclassifier.h
@@ -86,6 +88,11 @@ find_package(Qt5Bluetooth REQUIRED)
 find_package(Threads REQUIRED)
 
 add_library(powerd-core STATIC ${POWERD_CORE_SOURCES} ${POWERD_CORE_HEADERS})
+# BAND treats a clock before the build day as not yet set. TIMESTAMP honours
+# SOURCE_DATE_EPOCH, so reproducible builds stay reproducible.
+string(TIMESTAMP POWERD_BUILD_EPOCH "%s" UTC)
+target_compile_definitions(powerd-core PRIVATE
+    POWERD_BUILD_EPOCH=${POWERD_BUILD_EPOCH})
 target_link_libraries(powerd-core PUBLIC
     Qt5::Core Qt5::DBus Qt5::Network Qt5::Bluetooth Threads::Threads
     ${SQLITE3_LIBRARIES})

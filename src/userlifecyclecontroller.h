@@ -33,9 +33,18 @@ public:
     bool reassertDisplayOffForWeekStop() const;
     QJsonObject diagnostics() const;
     void evaluateNow();
+    // True while a lease other than the user-alarm one is held: powerd's own
+    // demands and the lease files other owners write. The alarm kind is left
+    // out because the bedtime Power Saver plans around the next alarm time
+    // instead of refusing to run while an alarm exists. An unreadable lease
+    // counts as held.
+    bool nonAlarmLeaseActive() const;
 
 signals:
     void policyStateChanged();
+    // A demand turned on or off, including a timed demand running out, or
+    // another process wrote or removed a lease file.
+    void demandsChanged();
 
 public slots:
     void setDisplayState(const QString &state);

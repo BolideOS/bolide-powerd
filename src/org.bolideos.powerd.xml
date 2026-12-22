@@ -283,6 +283,21 @@
       <arg name="durationMs" type="i" direction="in"/>
       <arg name="accepted" type="b" direction="out"/>
     </method>
+    <!-- Bedtime Power Saver (BAND). JSON schemas are in the README. -->
+    <method name="GetBandSchedule">
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="SetBandSchedule">
+      <arg name="json" type="s" direction="in"/>
+      <arg name="accepted" type="b" direction="out"/>
+    </method>
+    <method name="EnterBand">
+      <arg name="reason" type="s" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="CancelBand">
+      <arg name="cancelled" type="b" direction="out"/>
+    </method>
 
     <!-- Signals -->
     <signal name="ActiveProfileChanged">
@@ -293,6 +308,8 @@
     <signal name="ProfilesChanged"/>
 
     <signal name="RadioSyncScheduleChanged"/>
+
+    <signal name="BandScheduleChanged"/>
 
     <signal name="WorkoutStarted">
       <arg name="workoutType" type="s"/>

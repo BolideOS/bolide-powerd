@@ -26,6 +26,7 @@ private slots:
     void testPhysicalWakeCompletesStartupWithoutMce();
     void testWarmupDisplayReboundDoesNotCreateUiDemand();
     void testUnchangedDemandDoesNotRequeueWork();
+    void testNonAlarmLeaseActiveAndDemandsChanged();
     void testMissingPreStopTimedLossCancelsAlarm();
     void testCompatTimedUnregisterRemainsActiveVeto();
     void testStopLockCancelsActiveDemandExactGeneration();
@@ -279,6 +280,66 @@ void TestUserLifecycle::testStateWatcherHandlesExternalLeaseChanges()
         readFile(dir.filePath(QStringLiteral("transaction.request")))
             .contains(QStringLiteral("operation=week-idle")));
     QVERIFY(!controller.m_leaseTimer.isActive());
+}
+
+void TestUserLifecycle::testNonAlarmLeaseActiveAndDemandsChanged()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    UserLifecycleController controller(dir.path());
+    controller.setActiveProfile(QStringLiteral("week"));
+    controller.setDisplayState(QStringLiteral("off"));
+    controller.setAlarmPresent(false);
+    startWithMce(controller);
+    QSignalSpy changed(&controller, &UserLifecycleController::demandsChanged);
+    QVERIFY(!controller.nonAlarmLeaseActive());
+
+    // A user alarm is planned around, not a reason to stay awake.
+    controller.setDemand(QStringLiteral("alarm"), true);
+    QCOMPARE(changed.count(), 1);
+    QVERIFY(!controller.nonAlarmLeaseActive());
+
+    controller.setDemand(QStringLiteral("sync"), true);
+    QCOMPARE(changed.count(), 2);
+    QVERIFY(controller.nonAlarmLeaseActive());
+    controller.setDemand(QStringLiteral("sync"), true);
+    QCOMPARE(changed.count(), 2);
+    controller.setDemand(QStringLiteral("sync"), false);
+    QCOMPARE(changed.count(), 3);
+    QVERIFY(!controller.nonAlarmLeaseActive());
+
+    // Leases that other processes write.
+    const QString leaseDir = dir.path() + QStringLiteral("/leases");
+    const QString path = leaseDir + QStringLiteral("/external.lease");
+    const QString body = QStringLiteral(
+        "version=1\nowner=external\nkind=%1\nactive=%2\n"
+        "expires_unix=%3\n");
+    writeText(path, body.arg(QStringLiteral("workout"), QStringLiteral("1"),
+                             QStringLiteral("4102444800")));
+    QVERIFY(controller.nonAlarmLeaseActive());
+    writeText(path, body.arg(QStringLiteral("workout"), QStringLiteral("0"),
+                             QStringLiteral("4102444800")));
+    QVERIFY(!controller.nonAlarmLeaseActive());
+    writeText(path, body.arg(QStringLiteral("workout"), QStringLiteral("1"),
+                             QStringLiteral("1000")));
+    QVERIFY(!controller.nonAlarmLeaseActive());
+    writeText(path, body.arg(QStringLiteral("alarm"), QStringLiteral("1"),
+                             QStringLiteral("4102444800")));
+    QVERIFY(!controller.nonAlarmLeaseActive());
+    // Unreadable or unknown counts as held.
+    writeText(path, QStringLiteral("garbage\n"));
+    QVERIFY(controller.nonAlarmLeaseActive());
+    writeText(path, body.arg(QStringLiteral("unknown"), QStringLiteral("1"),
+                             QStringLiteral("4102444800")));
+    QVERIFY(controller.nonAlarmLeaseActive());
+    QVERIFY(QFile::remove(path));
+    QVERIFY(!controller.nonAlarmLeaseActive());
+
+    // Another process touching the lease directory is announced.
+    changed.clear();
+    writeText(path, body.arg(QStringLiteral("sync"), QStringLiteral("1"),
+                             QStringLiteral("4102444800")));
+    QTRY_VERIFY_WITH_TIMEOUT(changed.count() >= 1, 3000);
 }
 
 void TestUserLifecycle::testUnchangedDemandDoesNotRequeueWork()

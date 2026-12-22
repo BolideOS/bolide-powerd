@@ -2,6 +2,7 @@
 #include "audioleasemanager.h"
 #include "wakeleasemanager.h"
 #include "radiosyncscheduler.h"
+#include "bandcontroller.h"
 #include "profilemodel.h"
 #include "subsystemcontroller.h"
 #include "subsystempolicy.h"
@@ -29,7 +30,8 @@ DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
                              AudioLeaseManager *audioLeases,
                              WakeLeaseManager *wakeLeases,
                              RadioSyncScheduler *radioSync,
-                             RadioSyncScheduler *radioOffSchedule)
+                             RadioSyncScheduler *radioOffSchedule,
+                             BandController *band)
     : QDBusAbstractAdaptor(pm)
     , m_profileManager(pm)
     , m_batteryMonitor(bm)
@@ -45,6 +47,7 @@ DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
     , m_wakeLeases(wakeLeases)
     , m_radioSync(radioSync)
     , m_radioOffSchedule(radioOffSchedule)
+    , m_band(band)
 {
     // Connect ProfileManager signals to D-Bus signals
     connect(m_profileManager, &ProfileManager::activeProfileChanged,
@@ -72,6 +75,11 @@ DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
     if (m_radioOffSchedule) {
         connect(m_radioOffSchedule, &RadioSyncScheduler::scheduleChanged,
                 this, &DBusInterface::RadioOffScheduleChanged);
+    }
+
+    if (m_band) {
+        connect(m_band, &BandController::changed,
+                this, &DBusInterface::BandScheduleChanged);
     }
 
     // Forward health monitor signals
@@ -1121,6 +1129,37 @@ bool DBusInterface::SetRadioOffSchedule(
             QStringLiteral("settings"), true, 30);
     return m_radioOffSchedule->setSchedule(
         radio, intervalMinutes, startMinute);
+}
+
+QString DBusInterface::GetBandSchedule()
+{
+    if (!m_band)
+        return QStringLiteral("{\"available\":false}");
+    return compactJson(m_band->toJson());
+}
+
+bool DBusInterface::SetBandSchedule(const QString &json)
+{
+    if (!m_band)
+        return false;
+    if (m_lifecycleController)
+        m_lifecycleController->setDemand(
+            QStringLiteral("settings"), true, 30);
+    return m_band->setSchedule(json);
+}
+
+QString DBusInterface::EnterBand(const QString &reason)
+{
+    if (!m_band)
+        return compactJson(QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("detail"), QStringLiteral("unavailable")}});
+    return compactJson(m_band->enterBand(reason));
+}
+
+bool DBusInterface::CancelBand()
+{
+    return m_band && m_band->cancel();
 }
 
 int DBusInterface::GetDisplayTimeoutMs()

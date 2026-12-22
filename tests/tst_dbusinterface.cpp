@@ -22,6 +22,7 @@
 #include "workoutcontroller.h"
 #include "audioleasemanager.h"
 #include "wakeleasemanager.h"
+#include "bandcontroller.h"
 #include "subsystemcontroller.h"
 
 namespace {
@@ -141,6 +142,7 @@ private slots:
     void testExplicitSensorLeaseApi();
     void testAudioLeaseApi();
     void testWakeLeaseApi();
+    void testBandApi();
     void testGetHealthSummary();
     void testHealthSettingsDbusAndFileShareValidationAndSignal();
     void testWorkoutProfileKeepsHighRateHeartRate();
@@ -1046,7 +1048,15 @@ void TestDBusInterface::testDisplayDbusContract()
         {QStringLiteral("GetHealthSummary"),
          QStringLiteral("->s")},
         {QStringLiteral("GetWorkoutSamples"),
-         QStringLiteral("sii->s")}};
+         QStringLiteral("sii->s")},
+        {QStringLiteral("GetBandSchedule"),
+         QStringLiteral("->s")},
+        {QStringLiteral("SetBandSchedule"),
+         QStringLiteral("s->b")},
+        {QStringLiteral("EnterBand"),
+         QStringLiteral("s->s")},
+        {QStringLiteral("CancelBand"),
+         QStringLiteral("->b")}};
     for (auto it = expected.constBegin();
          it != expected.constEnd(); ++it) {
         QVERIFY(methods.contains(it.key()));
@@ -1058,6 +1068,11 @@ void TestDBusInterface::testDisplayDbusContract()
     QCOMPARE(signalSignatures.value(
         QStringLiteral("DisplayStateChanged")),
         QStringLiteral("s"));
+    QVERIFY(signalSignatures.contains(
+        QStringLiteral("BandScheduleChanged")));
+    QCOMPARE(signalSignatures.value(
+        QStringLiteral("BandScheduleChanged")),
+        QString());
 }
 
 void TestDBusInterface::testGetHealthSummary()
@@ -2594,6 +2609,76 @@ void TestDBusInterface::testAudioLeaseApi()
     QTRY_VERIFY_WITH_TIMEOUT(!subsystems.isTransitioning() &&
                              !subsystems.isActive(QStringLiteral("audio")),
                              5000);
+    delete interface;
+}
+
+void TestDBusInterface::testBandApi()
+{
+    const auto parse = [](const QString &json) {
+        return QJsonDocument::fromJson(json.toUtf8()).object();
+    };
+
+    // Without a controller every call degrades to a clear refusal.
+    QCOMPARE(m_interface->GetBandSchedule(),
+             QStringLiteral("{\"available\":false}"));
+    QVERIFY(!m_interface->SetBandSchedule(QStringLiteral("{}")));
+    QVERIFY(!m_interface->CancelBand());
+    const QJsonObject unavailable =
+        parse(m_interface->EnterBand(QStringLiteral("manual")));
+    QVERIFY(!unavailable.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(unavailable.value(QStringLiteral("detail")).toString(),
+             QStringLiteral("unavailable"));
+
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    BandController band(BandController::Paths::underRoot(
+        root.path(), root.path() + QStringLiteral("/band-schedule.json")));
+    bool launched = false;
+    band.setLauncher([&launched] {
+        launched = true;
+        return true;
+    });
+    band.start();
+    auto *interface = new DBusInterface(
+        m_profileManager, m_batteryMonitor, m_healthMonitor, m_healthStore,
+        m_sensorLeases, nullptr, m_workoutController, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, &band);
+    QSignalSpy changed(&band, &BandController::changed);
+
+    // Nothing is installed below the temporary root.
+    QJsonObject schedule = parse(interface->GetBandSchedule());
+    QVERIFY(!schedule.value(QStringLiteral("available")).toBool());
+    QVERIFY(!schedule.value(QStringLiteral("enabled")).toBool());
+    QCOMPARE(schedule.value(QStringLiteral("bedtime_minute")).toInt(), 1380);
+    QCOMPARE(schedule.value(QStringLiteral("wake_minute")).toInt(), 420);
+    QCOMPARE(schedule.value(QStringLiteral("state")).toString(),
+             QStringLiteral("disabled"));
+
+    QVERIFY(interface->SetBandSchedule(QStringLiteral(
+        "{\"bedtime_minute\":1320,\"min_battery_percent\":20}")));
+    QCOMPARE(changed.count(), 1);
+    schedule = parse(interface->GetBandSchedule());
+    QCOMPARE(schedule.value(QStringLiteral("bedtime_minute")).toInt(), 1320);
+    QCOMPARE(schedule.value(QStringLiteral("wake_minute")).toInt(), 420);
+    QCOMPARE(schedule.value(QStringLiteral("min_battery_percent")).toInt(),
+             20);
+
+    // Invalid input changes nothing.
+    QVERIFY(!interface->SetBandSchedule(
+        QStringLiteral("{\"bedtime_minute\":1440}")));
+    QVERIFY(!interface->SetBandSchedule(QStringLiteral("{\"nope\":1}")));
+    QVERIFY(!interface->SetBandSchedule(QStringLiteral("not json")));
+    QCOMPARE(changed.count(), 1);
+    QCOMPARE(parse(interface->GetBandSchedule())
+                 .value(QStringLiteral("bedtime_minute")).toInt(), 1320);
+
+    // A manual entry is refused here: the helper is not installed, and
+    // nothing was started.
+    const QJsonObject refused =
+        parse(interface->EnterBand(QStringLiteral("manual:900")));
+    QVERIFY(!refused.value(QStringLiteral("ok")).toBool());
+    QVERIFY(!launched);
+    QVERIFY(!interface->CancelBand());
     delete interface;
 }
 

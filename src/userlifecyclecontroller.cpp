@@ -299,6 +299,7 @@ void UserLifecycleController::setDemand(
         !m_demandExpiryMs.contains(kind)) {
         return;
     }
+    const bool demandChanged = m_demands.value(kind) != active;
     m_demands[kind] = active;
     if (active && ttlSeconds > 0) {
         m_demandExpiryMs[kind] =
@@ -313,6 +314,8 @@ void UserLifecycleController::setDemand(
         reconcileStopLock();
     }
     QTimer::singleShot(0, this, &UserLifecycleController::evaluateNow);
+    if (demandChanged)
+        emit demandsChanged();
 }
 
 void UserLifecycleController::setAlarmPresent(bool present)
@@ -615,9 +618,11 @@ void UserLifecycleController::renewLeases()
 {
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     QStringList expired;
+    bool demandReleased = false;
     for (auto it = m_demandExpiryMs.begin();
          it != m_demandExpiryMs.end();) {
         if (it.value() <= nowMs) {
+            demandReleased |= m_demands.value(it.key());
             m_demands[it.key()] = false;
             expired.append(it.key());
             it = m_demandExpiryMs.erase(it);
@@ -625,6 +630,8 @@ void UserLifecycleController::renewLeases()
             ++it;
         }
     }
+    if (demandReleased)
+        emit demandsChanged();
     const bool wasReady = m_leaseStorageReady;
     if (!wasReady) {
         m_leaseStorageReady = writeLeaseFiles();
@@ -734,6 +741,36 @@ bool UserLifecycleController::leasesClear(QString *vetoReason) const
         }
     }
     return true;
+}
+
+bool UserLifecycleController::nonAlarmLeaseActive() const
+{
+    const QString alarm = QStringLiteral("alarm");
+    for (auto it = m_demands.constBegin(); it != m_demands.constEnd(); ++it) {
+        if (it.key() != alarm && it.value())
+            return true;
+    }
+    QDir dir(m_leaseDir);
+    if (!dir.exists())
+        return true;
+    for (const QFileInfo &entry :
+         dir.entryInfoList({QStringLiteral("*.lease")},
+                           QDir::Files | QDir::NoDotAndDotDot)) {
+        const QMap<QString, QString> values =
+            parseLines(entry.absoluteFilePath());
+        const QString kind = values.value(QStringLiteral("kind"));
+        // powerd's own leases mirror m_demands, which was checked above.
+        if (values.value(QStringLiteral("owner")) ==
+                QLatin1String("bolide-powerd") && kKinds.contains(kind)) {
+            continue;
+        }
+        QString reason;
+        if (validLeaseFile(entry.absoluteFilePath(), &reason))
+            continue;
+        if (kind != alarm || reason.startsWith(QLatin1String("invalid:")))
+            return true;
+    }
+    return false;
 }
 
 bool UserLifecycleController::validGeneration(
@@ -1136,6 +1173,8 @@ void UserLifecycleController::onStateDirectoryChanged(const QString &)
     ensureStateWatchers();
     QTimer::singleShot(
         0, this, &UserLifecycleController::evaluateNow);
+    // Another process wrote or removed a lease.
+    emit demandsChanged();
 }
 
 bool UserLifecycleController::ensureStateWatchers()

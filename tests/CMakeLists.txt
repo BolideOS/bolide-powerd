@@ -72,6 +72,16 @@ add_executable(tst_radiosyncscheduler tst_radiosyncscheduler.cpp)
 target_link_libraries(tst_radiosyncscheduler Qt5::Test powerd-core)
 add_test(NAME tst_radiosyncscheduler COMMAND tst_radiosyncscheduler)
 
+add_executable(tst_bandcontroller tst_bandcontroller.cpp)
+target_link_libraries(tst_bandcontroller Qt5::Test Qt5::DBus powerd-core)
+if(DBUS_RUN_SESSION)
+    add_test(NAME tst_bandcontroller
+        COMMAND ${DBUS_RUN_SESSION} -- ${CMAKE_CROSSCOMPILING_EMULATOR}
+            $<TARGET_FILE:tst_bandcontroller>)
+else()
+    add_test(NAME tst_bandcontroller COMMAND tst_bandcontroller)
+endif()
+
 add_executable(tst_wakelease tst_wakelease.cpp)
 target_link_libraries(tst_wakelease Qt5::Test Qt5::DBus powerd-core)
 if(DBUS_RUN_SESSION)

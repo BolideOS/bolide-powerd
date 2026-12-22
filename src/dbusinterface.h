@@ -23,6 +23,7 @@ class UserLifecycleController;
 class DisplayController;
 class SystemController;
 class RadioSyncScheduler;
+class BandController;
 
 class DBusInterface : public QDBusAbstractAdaptor
 {
@@ -41,7 +42,8 @@ public:
                            AudioLeaseManager *audioLeases = nullptr,
                            WakeLeaseManager *wakeLeases = nullptr,
                            RadioSyncScheduler *radioSync = nullptr,
-                           RadioSyncScheduler *radioOffSchedule = nullptr);
+                           RadioSyncScheduler *radioOffSchedule = nullptr,
+                           BandController *band = nullptr);
 
 public Q_SLOTS:
     // Profile management
@@ -145,6 +147,21 @@ public Q_SLOTS:
     bool SetRadioOffSchedule(const QString &radio, int intervalMinutes,
                              int startMinute);
 
+    // Bedtime Power Saver (BAND): inside the bedtime window and once the
+    // watch has been idle, the application processor is powered off and an
+    // RTC alarm wakes the watch at the wake time. See the README for the
+    // JSON schema, the request-file contract and the vetoes.
+    QString GetBandSchedule();
+    // Partial update of enabled, bedtime_minute, wake_minute and
+    // min_battery_percent. False, with nothing changed, for anything else.
+    bool SetBandSchedule(const QString &json);
+    // Manual entry for the bench: "manual" or "manual:<seconds>". Same
+    // vetoes as the schedule, except the window length and the idle wait.
+    // Returns {"ok": bool, "detail": string}.
+    QString EnterBand(const QString &reason);
+    // Withdraws a pending request or an entry that has not been committed.
+    bool CancelBand();
+
     // Screen inactivity timeout, in milliseconds, before the panel blanks
     // with no interaction leases held. See
     // DisplayController::inactivityTimeoutChoicesMs() for the allowed values.
@@ -168,6 +185,7 @@ Q_SIGNALS:
     void DisplayStateChanged(const QString &stateJson);
     void RadioSyncScheduleChanged();
     void RadioOffScheduleChanged();
+    void BandScheduleChanged();
     void DisplayTimeoutChanged(int ms);
 
 private Q_SLOTS:
@@ -209,6 +227,7 @@ private:
     WakeLeaseManager *m_wakeLeases;
     RadioSyncScheduler *m_radioSync;
     RadioSyncScheduler *m_radioOffSchedule;
+    BandController *m_band;
     QHash<quint64, PendingDisplayReply> m_pendingDisplayReplies;
     QString m_cachedProfilesJson;  // Invalidated on ProfilesChanged
 

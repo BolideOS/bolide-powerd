@@ -969,6 +969,128 @@ logic when it is on. The setting persists in the powerd settings file.
 `charge_limit_percent` and `charging_paused`, and `ChargeLimitChanged` fires
 on changes.
 
+## Bedtime Power Saver (BAND) schedule
+
+Inside a bedtime window the watch can power the application processor off
+(BAND) and let the RTC wake it. powerd owns the schedule, the decision and the
+request; a separate root helper (`/usr/libexec/bolide-band-enter`, started as
+`bolide-band-enter.service`) does the power-off, and
+`/usr/libexec/bolide-band-exit` runs on the way back up. This is rung D0 of
+the plan in `POWER_SAVER_MCU_PLAN.md` §2.13.23.D plus the window entry.
+
+**Policy** (persisted in `band-schedule.json` next to the other powerd
+settings; an unreadable file means the defaults): `enabled` (default false),
+`bedtime_minute` (default 1380 = 23:00) and `wake_minute` (default 420 =
+07:00), local minutes since midnight 0..1439, and `min_battery_percent`
+(default 10, accepted range 5..90). A window whose wake time is before its
+bedtime runs past midnight; the two may not be equal. `idle_before_enter_s`
+(default 600) lives only in the state file. Boundaries follow the local wall
+clock, so a window is 7 h long on a spring-forward night and 9 h on a
+fall-back night, and a clock change recomputes them.
+
+**Timers.** With `enabled=false` powerd arms nothing for BAND. Enabled, there
+is one one-shot `CLOCK_REALTIME_ALARM` timerfd (`TFD_TIMER_ABSTIME |
+TFD_TIMER_CANCEL_ON_SET`, no fd while disarmed) at the next bedtime, re-armed
+after a clock change, and inside the window one more at the end of the idle
+wait. Nothing polls. The controller only listens to signals powerd already
+has (display state, leases, charger, battery level, alarm list), queued so the
+display wake and off paths do no extra work.
+
+**Entry.** Inside the window, the idle wait starts once the display is off,
+no lease is held and no charger is present, and runs `idle_before_enter_s`
+(measured on the boot clock, so a clock change cannot stretch it). Display
+on, a lease or the charger cancels it; it starts again when the watch is quiet
+again. If powerd starts, or the policy changes, inside the window, the window
+is treated as having just started. At the end of the wait every veto is
+checked again; a veto that is present then waits for the next event instead of
+retrying. An entry is not started when less than 45 minutes of the window
+would remain at the end of the wait.
+
+Vetoes, reported as ids in `GetBandSchedule().vetoes`: `charger` (online *or*
+present on any charger supply, so a docked watch held by the 95 % charge limit
+counts), `display_on`, `lease` (any ui, workout, sync, audio, settings,
+communication or pairing lease, or an unreadable lease file), `alarm_soon` (a
+user alarm within 360 s, or an alarm whose time cannot be read), `rtc_invalid`
+(clock earlier than the build date), `battery_low` (below
+`min_battery_percent`, or unknown), `helper_missing` (the helper, or its unit
+file, is absent or not executable), `window_too_short` (under 45 min to the
+wake epoch; window entries only), `exit_hook_missing` and `suppressed` (window
+entries only). The `alarm` lease kind is not a veto: the next alarm is
+handled by the wake epoch instead.
+
+**Wake epoch** `E = min(window end, next user alarm − 120 s, now + 25200 s)`,
+never nearer than `now + 240 s`. The next alarm time comes from
+`com.nokia.time` `get_alarm_triggers` on the system bus, refreshed on
+`alarm_triggers_changed` and `alarm_present_changed`; when an alarm exists but
+its time cannot be read, the entry is vetoed as `alarm_soon` rather than
+guessed.
+
+**Request file.** To commit, powerd writes `/run/bolide/band/request`
+atomically (temp file and rename), exactly:
+
+```
+issued_unix=<epoch>
+expires_unix=<issued + 60>
+wake_epoch=<E>
+reason=<window|manual>
+```
+
+then runs the equivalent of `systemctl start --no-block
+bolide-band-enter.service`. The last entry (entry epoch, `E`, reason) is saved
+before the helper starts, so it survives the power-off. The helper writes a
+single reason line to `/run/bolide/band/abort` when it refuses; the file is
+absent when it succeeded or never ran. powerd removes a stale `abort` before
+launching. A line there, a failed unit, or a unit that finished without
+powering the watch off (checked once, 90 s after the launch) sets
+`state=failed`, puts the line in `last.detail`, removes the request and backs
+off at least 30 minutes inside the same window (an automatic entry only; a
+manual one is not retried). A unit that is still running is `entering`: the
+helper powers the AP off, so powerd never sees a success.
+
+**Suppression.** On start powerd reads the tail of
+`/var/lib/bolide-power-saver/exit.log` (`<epoch> PASS ...` / `FAIL ...`
+lines from the exit hook). The hook does not log why the watch woke, so the
+cause is inferred: a boot at or after `wake_epoch − 180 s` is `rtc`; an
+earlier one is `charger` if a charger was present, else `key` (an explicit
+`cause=rtc|key|charger` token in the line is honoured). A `key` or `charger`
+exit suppresses re-entry for the rest of that window (`state=suppressed`); an
+`rtc` exit does not. `CancelBand` on an automatic entry also suppresses the
+rest of that window. A manual `EnterBand` ignores suppression.
+
+**D-Bus.** `GetBandSchedule()` returns:
+
+```json
+{"available":true,"enabled":true,"bedtime_minute":1380,"wake_minute":420,
+ "min_battery_percent":10,
+ "state":"disabled|armed|waiting_idle|entering|failed|suppressed",
+ "next_entry_epoch":0,"next_wake_epoch":0,"vetoes":["lease"],
+ "last":{"entry_epoch":0,"wake_epoch":0,"reason":"window|manual|unknown",
+         "exit_cause":"rtc|key|charger|unknown","hook":"pass|fail|unknown",
+         "detail":""},
+ "estimated_percent_per_hour_min":0.06,
+ "estimated_percent_per_hour_max":0.31}
+```
+
+`available` means the helper, its unit and the exit hook are all installed;
+without the BAND controller the answer is `{"available":false}`.
+`next_entry_epoch` and `next_wake_epoch` are 0 when not applicable.
+`SetBandSchedule` takes a JSON object with any of the four policy keys
+(`{}` is a no-op that returns true). `EnterBand("manual")` uses `E = now +
+600 s`, `"manual:900"` sets the seconds (clamped to 240..25200); it skips the
+idle wait and `window_too_short` but no other veto. The estimates are the
+plan's measured range, not a prediction.
+
+`BandScheduleChanged` fires when the policy, the state (waiting for idle and
+armed count as one), or the last entry changes. It does not fire for vetoes or
+the idle-wait time, which move with every screen wake; call
+`GetBandSchedule` when showing them.
+
+**Not done:** syncing inside BAND, the idle trigger (BAND on idleness rather
+than on a bedtime window), a worn-state gate, and a veto on a failed previous
+exit hook (it is reported in `last.hook` only). An external lease that expires
+without an event, or an alarm time that passes, does not wake the controller;
+a veto that clears that way is noticed at the next event.
+
 ## Daemon-owned workout contract
 
 `bolide-powerd` owns workout timers, leases and authoritative persistence. The
@@ -1338,6 +1460,10 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `SetRadioSyncSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Turn the radio on at the start time and every 30 min, 1, 2, 4, 8, 12 or 24 h after it, until the 2 minute idle shutdown turns it off again; 0 switches the schedule off |
 | `GetRadioOffSchedule` | none | JSON string | Scheduled radio *off* nudge per radio (`bluetooth`, `wifi`): same `interval_minutes`/`start_minute`/`next_fire` shape as the sync schedule, reusing the identical `RadioSyncScheduler` mechanism (one-shot `CLOCK_REALTIME_ALARM` timers, no polling) for the opposite direction |
 | `SetRadioOffSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Switch the radio off at the start time and every interval after it (e.g. "Bluetooth off from 23:00, every 8 h"); this is a nudge, not a lock — the user, a profile, or the sync schedule can still switch the radio back on inside the window; 0 switches the schedule off |
+| `GetBandSchedule` | none | JSON string | Bedtime Power Saver (BAND) policy, state, vetoes and the last entry; see [Bedtime Power Saver](#bedtime-power-saver-band-schedule) |
+| `SetBandSchedule` | `json: string` | bool | Partial update of `enabled`, `bedtime_minute`, `wake_minute`, `min_battery_percent`; anything unknown or out of range returns false and changes nothing |
+| `EnterBand` | `reason: string` | JSON string | Manual entry for the bench ladder (`"manual"` or `"manual:<seconds>"`); runs the same vetoes, works while the schedule is disabled, never bypasses a veto. Returns `{"ok":bool,"detail":"..."}` |
+| `CancelBand` | none | bool | Remove a pending request file and stop an entry that is not committed yet; false when there was nothing to cancel |
 | `GetDisplayTimeoutMs` | none | int | Current persisted screen-inactivity timeout in milliseconds (default 7000, i.e. today's behaviour) |
 | `SetDisplayTimeoutMs` | `ms: int` | bool | Persist a new inactivity timeout; must be one of `GetDisplayTimeoutChoicesMs()`. Read by both the inactivity timer and the lifecycle arm, so it takes effect immediately with no restart |
 | `GetDisplayTimeoutChoicesMs` | none | JSON string | Allowed timeout values in ms: `[5000, 7000, 15000, 30000, 60000, 120000, 300000]` (5 s, 7 s, 15 s, 30 s, 1 min, 2 min, 5 min) |
@@ -1594,6 +1720,7 @@ capacity remains unavailable.
 | `WorkoutStopped` | none | Workout ends |
 | `WorkoutStateChanged` | `stateJson: string` | Confirmed transition or five-second metric update |
 | `BatteryLevelChanged` | `level, charging` | Battery level changes |
+| `BandScheduleChanged` | none | The BAND policy, or the state it publishes, changed (see below) |
 
 ## Building
 
