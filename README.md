@@ -979,9 +979,11 @@ request; a separate root helper (`/usr/libexec/bolide-band-enter`, started as
 the plan in `POWER_SAVER_MCU_PLAN.md` §2.13.23.D plus the window entry.
 
 **Policy** (persisted in `band-schedule.json` next to the other powerd
-settings; an unreadable file means the defaults): `enabled` (default false),
-`bedtime_minute` (default 1380 = 23:00) and `wake_minute` (default 420 =
-07:00), local minutes since midnight 0..1439, and `min_battery_percent`
+settings; a missing or unreadable file means the defaults, which make this a
+default night mode: switched on, 22:00 to 08:00, and the user can turn it off
+in Settings): `enabled` (default true),
+`bedtime_minute` (default 1320 = 22:00) and `wake_minute` (default 480 =
+08:00), local minutes since midnight 0..1439, and `min_battery_percent`
 (default 10, accepted range 5..90). A window whose wake time is before its
 bedtime runs past midnight; the two may not be equal. `idle_before_enter_s`
 (default 600) lives only in the state file. Boundaries follow the local wall
@@ -1060,7 +1062,7 @@ rest of that window. A manual `EnterBand` ignores suppression.
 **D-Bus.** `GetBandSchedule()` returns:
 
 ```json
-{"available":true,"enabled":true,"bedtime_minute":1380,"wake_minute":420,
+{"available":true,"enabled":true,"bedtime_minute":1320,"wake_minute":480,
  "min_battery_percent":10,
  "state":"disabled|armed|waiting_idle|entering|failed|suppressed",
  "next_entry_epoch":0,"next_wake_epoch":0,"vetoes":["lease"],

@@ -145,9 +145,9 @@ public:
 
     struct Policy
     {
-        bool enabled = false;
-        int bedtimeMinute = 23 * 60;
-        int wakeMinute = 7 * 60;
+        bool enabled = true;
+        int bedtimeMinute = 22 * 60;
+        int wakeMinute = 8 * 60;
         int minBatteryPercent = 10;
         int idleBeforeEnterS = 600;
     };
@@ -187,6 +187,8 @@ public:
         std::function<void(std::function<void(const QString &)>)> probe);
     // A clock before this is taken as not yet set.
     void setMinValidEpoch(qint64 epoch) { m_minValidEpoch = epoch; }
+    // The policy used when there is no usable state file.
+    void setDefaultPolicy(const Policy &policy) { m_defaultPolicy = policy; }
 
     // Loads the policy and works out what the last BAND did.
     void start();
@@ -294,6 +296,7 @@ private:
     std::function<bool()> m_launcher;
     std::function<void(std::function<void(const QString &)>)> m_unitProbe;
     qint64 m_minValidEpoch = 0;
+    Policy m_defaultPolicy;
     int m_unitCheckDelayMs = 90000;
 
     BandTimer *m_windowTimer = nullptr;

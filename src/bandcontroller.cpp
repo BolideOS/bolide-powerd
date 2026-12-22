@@ -598,7 +598,7 @@ qint64 BandController::nextStartMs(int bedtimeMinute, int wakeMinute,
 
 bool BandController::loadState()
 {
-    m_policy = Policy();
+    m_policy = m_defaultPolicy;
     m_last = Last();
     m_cancelledWindowStartMs = 0;
 
@@ -625,8 +625,8 @@ bool BandController::loadState()
         m_policy.wakeMinute = value;
     }
     if (m_policy.bedtimeMinute == m_policy.wakeMinute) {
-        m_policy.bedtimeMinute = Policy().bedtimeMinute;
-        m_policy.wakeMinute = Policy().wakeMinute;
+        m_policy.bedtimeMinute = m_defaultPolicy.bedtimeMinute;
+        m_policy.wakeMinute = m_defaultPolicy.wakeMinute;
     }
     if (intValue(object.value(QStringLiteral("min_battery_percent")),
                  &value) && inBatteryRange(value)) {

@@ -252,6 +252,9 @@ struct Rig
     bool abortAtLaunch = false;
     QByteArray stateAtLaunch;
     QJsonObject extraState;
+    // The shipped defaults are a night mode (on, 22:00-08:00); most cases
+    // start from a plain disabled 23:00-07:00 policy instead.
+    bool shippedDefaults = false;
     FakeTimer *windowTimer = nullptr;
     FakeTimer *entryTimer = nullptr;
     int timersMade = 0;
@@ -322,6 +325,13 @@ struct Rig
             done(unitState);
         });
         controller->setMinValidEpoch(minValid);
+        if (!shippedDefaults) {
+            BandController::Policy plain;
+            plain.enabled = false;
+            plain.bedtimeMinute = 23 * 60;
+            plain.wakeMinute = 7 * 60;
+            controller->setDefaultPolicy(plain);
+        }
         return controller;
     }
 
@@ -1503,21 +1513,31 @@ void TestBandController::testPolicyPersistence()
     QCOMPARE(night.band->policy().idleBeforeEnterS, 120);
     QCOMPARE(night.entryTimer->atMs, night.wallMs + 120000);
 
-    // Unreadable or out-of-range files fall back to the defaults.
+    // Unreadable or out-of-range files fall back to the shipped defaults: a
+    // night mode that is on from 22:00 to 08:00.
     Rig garbage;
+    garbage.shippedDefaults = true;
     spit(garbage.statePath, "{not json");
     garbage.beginNoState();
-    QCOMPARE(garbage.band->policy().enabled, false);
-    QCOMPARE(garbage.band->policy().bedtimeMinute, 1380);
-    QCOMPARE(garbage.band->policy().wakeMinute, 420);
+    QCOMPARE(garbage.band->policy().enabled, true);
+    QCOMPARE(garbage.band->policy().bedtimeMinute, 1320);
+    QCOMPARE(garbage.band->policy().wakeMinute, 480);
     QCOMPARE(garbage.band->policy().minBatteryPercent, 10);
 
+    Rig fresh;
+    fresh.shippedDefaults = true;
+    fresh.beginNoState();
+    QCOMPARE(fresh.band->policy().enabled, true);
+    QCOMPARE(fresh.band->policy().bedtimeMinute, 1320);
+    QCOMPARE(fresh.band->policy().wakeMinute, 480);
+
     Rig range;
+    range.shippedDefaults = true;
     range.extraState.insert(QStringLiteral("bedtime_minute"), 5000);
     range.extraState.insert(QStringLiteral("min_battery_percent"), 2);
     range.extraState.insert(QStringLiteral("idle_before_enter_s"), -5);
     range.begin(true);
-    QCOMPARE(range.band->policy().bedtimeMinute, 1380);
+    QCOMPARE(range.band->policy().bedtimeMinute, 1320);
     QCOMPARE(range.band->policy().minBatteryPercent, 10);
     QCOMPARE(range.band->policy().idleBeforeEnterS, 600);
 }
