@@ -318,8 +318,16 @@ void RadioSyncScheduler::arm()
     timer.it_value.tv_nsec = (earliest % 1000) * 1000000;
     // Cancel-on-set tells us when the clock is set, as the phone does after
     // a connection, so the fire times can be worked out again.
-    if (::timerfd_settime(m_timerFd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET,
-                          &timer, nullptr) != 0) {
+    // A clock set that this descriptor has not reported yet makes the call
+    // fail once with ECANCELED, so ask again.
+    int result;
+    int attempts = 0;
+    do {
+        result = ::timerfd_settime(
+            m_timerFd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &timer,
+            nullptr);
+    } while (result != 0 && errno == ECANCELED && ++attempts < 3);
+    if (result != 0) {
         m_fault = systemError("timerfd_settime", errno);
         qWarning() << "Radio sync: cannot arm the alarm," << m_fault;
         closeTimer();

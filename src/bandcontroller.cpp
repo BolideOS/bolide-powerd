@@ -222,9 +222,17 @@ void TimerFdAlarm::arm(qint64 wallMs)
     timer.it_value.tv_nsec = (wallMs % 1000) * 1000000;
     // Cancel-on-set tells us when the clock is set, as the phone does after
     // a connection, so the due time can be worked out again.
-    if (::timerfd_settime(m_timerFd,
-                          TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET,
-                          &timer, nullptr) != 0) {
+    // A clock set that this descriptor has not reported yet makes the call
+    // fail once with ECANCELED. The due time was just worked out from the
+    // current clock, so ask again.
+    int result;
+    int attempts = 0;
+    do {
+        result = ::timerfd_settime(
+            m_timerFd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &timer,
+            nullptr);
+    } while (result != 0 && errno == ECANCELED && ++attempts < 3);
+    if (result != 0) {
         qWarning() << "BAND: cannot arm the alarm,"
                    << systemError("timerfd_settime", errno);
         close();
