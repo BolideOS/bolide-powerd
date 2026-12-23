@@ -427,59 +427,10 @@ bool HealthStore::writeSamplesInternal(
 
     bool insertedAll = true;
     if (!samples.isEmpty()) {
-        sqlite3_stmt *stmt = nullptr;
-        int rc = sqlite3_prepare_v2(m_db,
-            "INSERT INTO health_samples "
-            "(ts, metric, value, quality, source, source_ts, metadata, "
-            "workout_session_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            -1, &stmt, nullptr);
-
-        if (rc != SQLITE_OK) {
-            qWarning() << "HealthStore: prepare failed:"
-                       << sqlite3_errmsg(m_db);
+        if (!insertSampleRows(samples)) {
             exec("ROLLBACK");
             return false;
         }
-
-        for (const Sample &s : samples) {
-            sqlite3_bind_int64(stmt, 1, s.ts);
-            sqlite3_bind_text(stmt, 2, s.metric.toUtf8().constData(),
-                              -1, SQLITE_TRANSIENT);
-            sqlite3_bind_double(stmt, 3, s.value);
-            sqlite3_bind_int(stmt, 4, s.quality);
-            const QString source = s.source.isEmpty()
-                ? QStringLiteral("unknown") : s.source;
-            sqlite3_bind_text(stmt, 5, source.toUtf8().constData(),
-                              -1, SQLITE_TRANSIENT);
-            sqlite3_bind_int64(stmt, 6, s.sourceTs);
-            if (s.metadata.isEmpty()) {
-                sqlite3_bind_null(stmt, 7);
-            } else {
-                const QByteArray metadata =
-                    QJsonDocument(s.metadata).toJson(QJsonDocument::Compact);
-                sqlite3_bind_text(stmt, 7, metadata.constData(),
-                                  -1, SQLITE_TRANSIENT);
-            }
-            if (s.workoutSessionId.isEmpty()) {
-                sqlite3_bind_null(stmt, 8);
-            } else {
-                const QByteArray sessionId = s.workoutSessionId.toUtf8();
-                sqlite3_bind_text(stmt, 8, sessionId.constData(),
-                                  -1, SQLITE_TRANSIENT);
-            }
-
-            rc = sqlite3_step(stmt);
-            if (rc != SQLITE_DONE) {
-                qWarning() << "HealthStore: insert failed:"
-                           << sqlite3_errmsg(m_db);
-                insertedAll = false;
-                break;
-            }
-            sqlite3_clear_bindings(stmt);
-            sqlite3_reset(stmt);
-        }
-        sqlite3_finalize(stmt);
     }
 
     if (insertedAll && state) {
@@ -549,6 +500,136 @@ bool HealthStore::writeSamplesInternal(
     qDebug() << "HealthStore: Wrote" << samples.size()
              << "samples" << (state ? "and step state" : "");
     return true;
+}
+
+bool HealthStore::insertSampleRows(const QVector<Sample> &samples)
+{
+    sqlite3_stmt *stmt = nullptr;
+    int rc = sqlite3_prepare_v2(m_db,
+        "INSERT INTO health_samples "
+        "(ts, metric, value, quality, source, source_ts, metadata, "
+        "workout_session_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        -1, &stmt, nullptr);
+    if (rc != SQLITE_OK) {
+        qWarning() << "HealthStore: prepare failed:"
+                   << sqlite3_errmsg(m_db);
+        return false;
+    }
+
+    bool ok = true;
+    for (const Sample &s : samples) {
+        sqlite3_bind_int64(stmt, 1, s.ts);
+        sqlite3_bind_text(stmt, 2, s.metric.toUtf8().constData(),
+                          -1, SQLITE_TRANSIENT);
+        sqlite3_bind_double(stmt, 3, s.value);
+        sqlite3_bind_int(stmt, 4, s.quality);
+        const QString source = s.source.isEmpty()
+            ? QStringLiteral("unknown") : s.source;
+        sqlite3_bind_text(stmt, 5, source.toUtf8().constData(),
+                          -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 6, s.sourceTs);
+        if (s.metadata.isEmpty()) {
+            sqlite3_bind_null(stmt, 7);
+        } else {
+            const QByteArray metadata =
+                QJsonDocument(s.metadata).toJson(QJsonDocument::Compact);
+            sqlite3_bind_text(stmt, 7, metadata.constData(),
+                              -1, SQLITE_TRANSIENT);
+        }
+        if (s.workoutSessionId.isEmpty()) {
+            sqlite3_bind_null(stmt, 8);
+        } else {
+            const QByteArray sessionId = s.workoutSessionId.toUtf8();
+            sqlite3_bind_text(stmt, 8, sessionId.constData(),
+                              -1, SQLITE_TRANSIENT);
+        }
+
+        rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE) {
+            qWarning() << "HealthStore: insert failed:"
+                       << sqlite3_errmsg(m_db);
+            ok = false;
+            break;
+        }
+        sqlite3_clear_bindings(stmt);
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+HealthStore::McuRangeResult HealthStore::importMcuRange(
+    const QString &kind, qint64 fromMs, qint64 toMs,
+    const QVector<Sample> &samples)
+{
+    McuRangeResult result;
+    if (!m_db || toMs <= fromMs || samples.isEmpty())
+        return result;
+
+    QString metric;
+    if (kind == QLatin1String("act"))
+        metric = QStringLiteral("steps");
+    else if (kind == QLatin1String("hr"))
+        metric = QStringLiteral("hr");
+    else if (kind == QLatin1String("sleep"))
+        metric = QStringLiteral("mcu_sleep");
+    else
+        return result;
+
+    const QByteArray metricUtf8 = metric.toUtf8();
+    // Runs one statement over [fromMs, toMs) and reports the rows it changed.
+    const auto runRange = [&](const char *sql, bool bindMetric,
+                              int *changed) {
+        sqlite3_stmt *stmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+            return false;
+        int index = 1;
+        if (bindMetric)
+            sqlite3_bind_text(stmt, index++, metricUtf8.constData(), -1,
+                              SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, index++, fromMs);
+        sqlite3_bind_int64(stmt, index, toMs);
+        const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+        if (ok && changed)
+            *changed = sqlite3_changes(m_db);
+        sqlite3_finalize(stmt);
+        return ok;
+    };
+
+    if (!exec("BEGIN TRANSACTION"))
+        return result;
+
+    // The pull replaces what an earlier pull of the same minutes imported.
+    bool ok = runRange(
+        "DELETE FROM health_samples "
+        "WHERE source='mcu_hist' AND metric=? AND ts>=? AND ts<?",
+        true, nullptr);
+    ok = ok && insertSampleRows(samples);
+    if (ok && kind == QLatin1String("act")) {
+        // The MCU history and the SensorFW counter are one stream: SensorFW
+        // only sees the steps taken while the AP was up. Where the MCU has
+        // answered, its rows are the truth, so the overlapping Linux rows stop
+        // counting. They are relabelled, never deleted.
+        ok = runRange(
+            "UPDATE health_samples SET metric='steps_superseded' "
+            "WHERE metric='steps' AND source<>'mcu_hist' "
+            "AND ts>=? AND ts<?", false, &result.superseded);
+        // A BAND window whose steps were unknown is no longer unknown.
+        ok = ok && runRange(
+            "UPDATE health_samples SET metric='steps_gap_resolved' "
+            "WHERE metric='steps_gap' AND ts>=? "
+            "AND ts+CAST(value*1000 AS INTEGER)<=?", false,
+            &result.gapsResolved);
+    }
+
+    if (!ok || !exec("COMMIT")) {
+        exec("ROLLBACK");
+        return McuRangeResult();
+    }
+    result.ok = true;
+    result.inserted = samples.size();
+    return result;
 }
 
 bool HealthStore::replayReceiptExists(const QString &journalId,

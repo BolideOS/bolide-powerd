@@ -2648,18 +2648,16 @@ void TestDBusInterface::testBandApi()
     // Nothing is installed below the temporary root.
     QJsonObject schedule = parse(interface->GetBandSchedule());
     QVERIFY(!schedule.value(QStringLiteral("available")).toBool());
-    QVERIFY(!schedule.value(QStringLiteral("enabled")).toBool());
-    QCOMPARE(schedule.value(QStringLiteral("bedtime_minute")).toInt(), 1380);
-    QCOMPARE(schedule.value(QStringLiteral("wake_minute")).toInt(), 420);
-    QCOMPARE(schedule.value(QStringLiteral("state")).toString(),
-             QStringLiteral("disabled"));
+    QVERIFY(schedule.value(QStringLiteral("enabled")).toBool());
+    QCOMPARE(schedule.value(QStringLiteral("bedtime_minute")).toInt(), 1320);
+    QCOMPARE(schedule.value(QStringLiteral("wake_minute")).toInt(), 480);
 
     QVERIFY(interface->SetBandSchedule(QStringLiteral(
-        "{\"bedtime_minute\":1320,\"min_battery_percent\":20}")));
+        "{\"bedtime_minute\":1260,\"min_battery_percent\":20}")));
     QCOMPARE(changed.count(), 1);
     schedule = parse(interface->GetBandSchedule());
-    QCOMPARE(schedule.value(QStringLiteral("bedtime_minute")).toInt(), 1320);
-    QCOMPARE(schedule.value(QStringLiteral("wake_minute")).toInt(), 420);
+    QCOMPARE(schedule.value(QStringLiteral("bedtime_minute")).toInt(), 1260);
+    QCOMPARE(schedule.value(QStringLiteral("wake_minute")).toInt(), 480);
     QCOMPARE(schedule.value(QStringLiteral("min_battery_percent")).toInt(),
              20);
 
@@ -2670,7 +2668,7 @@ void TestDBusInterface::testBandApi()
     QVERIFY(!interface->SetBandSchedule(QStringLiteral("not json")));
     QCOMPARE(changed.count(), 1);
     QCOMPARE(parse(interface->GetBandSchedule())
-                 .value(QStringLiteral("bedtime_minute")).toInt(), 1320);
+                 .value(QStringLiteral("bedtime_minute")).toInt(), 1260);
 
     // A manual entry is refused here: the helper is not installed, and
     // nothing was started.

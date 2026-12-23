@@ -24,6 +24,7 @@ class DisplayController;
 class SystemController;
 class RadioSyncScheduler;
 class BandController;
+class McuHistorySync;
 
 class DBusInterface : public QDBusAbstractAdaptor
 {
@@ -44,6 +45,10 @@ public:
                            RadioSyncScheduler *radioSync = nullptr,
                            RadioSyncScheduler *radioOffSchedule = nullptr,
                            BandController *band = nullptr);
+
+    // Lets a health summary request start a rate-limited pull of the MCU
+    // history, and relays its imports as HealthDataUpdated.
+    void setMcuHistorySync(McuHistorySync *sync);
 
 public Q_SLOTS:
     // Profile management
@@ -228,6 +233,7 @@ private:
     RadioSyncScheduler *m_radioSync;
     RadioSyncScheduler *m_radioOffSchedule;
     BandController *m_band;
+    McuHistorySync *m_mcuSync = nullptr;
     QHash<quint64, PendingDisplayReply> m_pendingDisplayReplies;
     QString m_cachedProfilesJson;  // Invalidated on ProfilesChanged
 

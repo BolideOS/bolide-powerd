@@ -105,6 +105,24 @@ public:
     qint64 syncWatermark(const QString &category) const;
     bool setSyncWatermark(const QString &category, qint64 ackedTs);
 
+    // ─── MCU history ─────────────────────────────────────────────────────
+
+    // Applies one successful pull of the sensor-hub MCU history (kind "act",
+    // "hr" or "sleep") for [fromMs, toMs) in one transaction. The samples
+    // (source "mcu_hist") replace what an earlier pull imported for the range.
+    // An "act" pull also relabels the steps rows other sources wrote for the
+    // same range ("steps_superseded") and the BAND windows it fully covers
+    // ("steps_gap_resolved"), so the daily total counts each step once. An
+    // empty pull changes nothing: it cannot tell silence from a lost history.
+    struct McuRangeResult {
+        bool ok = false;
+        int inserted = 0;
+        int superseded = 0;
+        int gapsResolved = 0;
+    };
+    McuRangeResult importMcuRange(const QString &kind, qint64 fromMs,
+                                  qint64 toMs, const QVector<Sample> &samples);
+
     // ─── Maintenance ────────────────────────────────────────────────────
 
     bool pruneOlderThan(int days);
@@ -117,6 +135,7 @@ private:
                               const StepCounterState *state,
                               const QString *receiptId = nullptr);
     bool replayReceiptExists(const QString &journalId, bool *failed) const;
+    bool insertSampleRows(const QVector<Sample> &samples);
     bool exec(const char *sql);
     QJsonObject locallyEstimatedSleepSession(qint64 generatedAtMs) const;
     QJsonObject importWorkoutEnvelopeInternal(

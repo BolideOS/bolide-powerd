@@ -34,6 +34,7 @@
 #include "healthstore.h"
 #include "healthmonitor.h"
 #include "bandstepsimport.h"
+#include "mcuhistorysync.h"
 #include "workoutcontroller.h"
 #include "userlifecyclecontroller.h"
 #include "microcoresync.h"
@@ -665,6 +666,27 @@ int main(int argc, char *argv[])
     };
     QTimer::singleShot(45000, &app, importBandWindows);
     QTimer::singleShot(180000, &app, importBandWindows);
+
+    // Pulls the MCU's own step, heart-rate and sleep history, which covers the
+    // time the AP was suspended or off. Held back until the BAND exit hook
+    // (which talks to the MCU for 30-50 s after boot) is done, then driven by
+    // the display turning on and by health summary requests, rate limited so
+    // an idle watch does no extra work.
+    McuHistorySync mcuHistory(&healthStore);
+    mcuHistory.setEnabled(false);
+    mcuHistory.setGate([&band] {
+        return band.state() != BandController::State::Entering;
+    });
+    dbusIface.setMcuHistorySync(&mcuHistory);
+    QObject::connect(&displayController, &DisplayController::displayStateChanged,
+                     &mcuHistory, [&mcuHistory](const QString &state) {
+        if (state != QLatin1String("off"))
+            mcuHistory.requestSync(QStringLiteral("display"));
+    });
+    QTimer::singleShot(150000, &app, [&mcuHistory] {
+        mcuHistory.setEnabled(true);
+        mcuHistory.requestSync(QStringLiteral("boot"));
+    });
     // ── Microcore phone-companion GATT server ──────────────────────────────
     // Constructed lazily so a Week profile never probes the Bluetooth adapter.
     MicrocoreSync microcoreSync(&healthStore, &batteryMonitor, configDir);

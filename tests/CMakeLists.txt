@@ -50,6 +50,10 @@ add_executable(tst_bandstepsimport tst_bandstepsimport.cpp)
 target_link_libraries(tst_bandstepsimport Qt5::Test powerd-core)
 add_test(NAME tst_bandstepsimport COMMAND tst_bandstepsimport)
 
+add_executable(tst_mcuhistorysync tst_mcuhistorysync.cpp)
+target_link_libraries(tst_mcuhistorysync Qt5::Test powerd-core)
+add_test(NAME tst_mcuhistorysync COMMAND tst_mcuhistorysync)
+
 add_executable(tst_workoutcontroller tst_workoutcontroller.cpp)
 target_link_libraries(tst_workoutcontroller Qt5::Test powerd-core)
 add_test(NAME tst_workoutcontroller COMMAND tst_workoutcontroller)

@@ -10,6 +10,7 @@
 #include "userlifecyclecontroller.h"
 #include "displaycontroller.h"
 #include "systemcontroller.h"
+#include "mcuhistorysync.h"
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -624,6 +625,17 @@ QString DBusInterface::GetCurrentState()
 
     QJsonDocument doc(state);
     return QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
+}
+
+void DBusInterface::setMcuHistorySync(McuHistorySync *sync)
+{
+    m_mcuSync = sync;
+    if (m_mcuSync)
+        connect(m_mcuSync, &McuHistorySync::dataImported,
+                this, [this](const QString &metric) {
+            emit HealthDataUpdated(metric == QLatin1String("mcu_sleep")
+                                       ? QStringLiteral("sleep") : metric);
+        });
 }
 
 void DBusInterface::onProfileManagerActiveProfileChanged(const QString &id, const QString &name)
@@ -1408,6 +1420,11 @@ QString DBusInterface::GetHealthLatest(const QString &metric, int count)
 
 QString DBusInterface::GetHealthSummary()
 {
+    // The MCU history is pulled asynchronously (rate limited); the summary
+    // below is what is stored now and HealthDataUpdated follows the import.
+    if (m_mcuSync)
+        m_mcuSync->requestSync(QStringLiteral("summary"));
+
     if (!m_healthStore) {
         return compactJson(QJsonObject{
             {QStringLiteral("version"), 1},

@@ -23,6 +23,7 @@ set(POWERD_CORE_SOURCES
     activityclassifier.cpp
     healthstore.cpp
     bandstepsimport.cpp
+    mcuhistorysync.cpp
     healthmonitor.cpp
     microcoresync.cpp
     mcedisplayadapter.cpp
@@ -65,6 +66,7 @@ set(POWERD_CORE_HEADERS
     activityclassifier.h
     healthstore.h
     bandstepsimport.h
+    mcuhistorysync.h
     healthmonitor.h
     microcoresync.h
     mcedisplayadapter.h
@@ -106,6 +108,13 @@ add_executable(bolide-powerd
 )
 target_link_libraries(bolide-powerd PRIVATE powerd-core Qt5::Core Qt5::DBus)
 install(TARGETS bolide-powerd DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# Binder client that reads the sensor-hub MCU history (steps, heart rate, sleep)
+# for McuHistorySync. Plain C; it needs only the kernel binder uapi header.
+add_executable(bolide-mcu-listen ${CMAKE_SOURCE_DIR}/tools/mcu/bolide_mcu_listen.c)
+set_target_properties(bolide-mcu-listen PROPERTIES C_STANDARD 99)
+target_compile_options(bolide-mcu-listen PRIVATE -Wall -Wextra)
+install(TARGETS bolide-mcu-listen DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # D-Bus config
 install(FILES ${CMAKE_SOURCE_DIR}/data/org.bolideos.powerd.conf
