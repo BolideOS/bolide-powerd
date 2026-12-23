@@ -1,5 +1,7 @@
 #include "bandcontroller.h"
 
+#include "kernelwakelock.h"
+
 #include <QDBusArgument>
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
@@ -46,6 +48,9 @@ const qint64 kDefaultManualS = 600;
 // The watch boots from the RTC alarm this long before E at the latest.
 const qint64 kRtcSlackS = 180;
 const qint64 kRequestTtlS = 60;
+// Held (timed, so it needs no release) from the launch until the helper runs.
+const QByteArray kLaunchWakeLockName = QByteArrayLiteral("bolide-band-enter-launch");
+const int kLaunchWakeLockMs = 90 * 1000;
 const qint64 kExitLogTailBytes = 64 * 1024;
 
 const QString kUnitName = QStringLiteral("bolide-band-enter.service");
@@ -435,6 +440,15 @@ BandController::BandController(const Paths &paths, QObject *parent)
     m_probes.batteryPercent = [] { return -1; };
     m_probes.alarm = [](qint64) { return BandAlarmInfo(); };
     m_launcher = [] {
+        // An idle AP can suspend before systemd has run the unit (seen on the
+        // watch: the helper then ran 10 minutes late and found the request
+        // expired). The helper takes its own lock once it runs.
+        QString lockError;
+        if (!KernelWakeLock::acquire(QStringLiteral("/sys/power"),
+                                     kLaunchWakeLockName, kLaunchWakeLockMs,
+                                     &lockError)) {
+            qWarning() << "BAND: launch wake lock failed:" << lockError;
+        }
         return QProcess::startDetached(
             QStringLiteral("/bin/systemctl"),
             {QStringLiteral("start"), QStringLiteral("--no-block"),
