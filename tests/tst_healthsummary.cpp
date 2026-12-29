@@ -197,6 +197,57 @@ private slots:
             QStringLiteral("rem_minutes")).toInt(), 0);
     }
 
+    void doesNotBridgeHoursWithoutDataOrShowAnOldImport()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        HealthStore store(
+            dir.filePath(QStringLiteral("health.db")));
+        QVERIFY(store.open());
+
+        // Still 22:00-23:00, nothing for four hours, still 03:00-05:00.
+        const qint64 nightStartMs =
+            QDateTime(QDate(2024, 3, 1), QTime(22, 0))
+                .toMSecsSinceEpoch();
+        QVector<HealthStore::Sample> samples;
+        for (int minute = 0; minute <= 420; minute += 10) {
+            if (minute > 60 && minute < 300)
+                continue;
+            HealthStore::Sample sample;
+            sample.ts = nightStartMs + minute * 60000LL;
+            sample.metric = QStringLiteral("movement");
+            sample.value = 1;
+            sample.quality = 0;
+            sample.source = QStringLiteral("accelerometer");
+            sample.sourceTs = sample.ts;
+            samples.append(sample);
+        }
+        QVERIFY(store.writeSamples(samples));
+        const qint64 generatedAtMs = nightStartMs + 430 * 60000LL;
+
+        // A night imported from the phone three days earlier.
+        const qint64 oldEndMs = generatedAtMs - 72 * 3600000LL;
+        const QJsonObject old{
+            {QStringLiteral("duration_minutes"), 458},
+            {QStringLiteral("start_time"),
+             static_cast<double>((oldEndMs - 8 * 3600000LL) / 1000)},
+            {QStringLiteral("end_time"),
+             static_cast<double>(oldEndMs / 1000)}};
+        QVERIFY(store.importLegacyHealthBatch(legacyBatch(old))
+                    .value(QStringLiteral("accepted")).toBool());
+
+        const qint64 dayStart =
+            QDateTime(QDate(2024, 3, 2), QTime(0, 0))
+                .toMSecsSinceEpoch();
+        const QJsonObject sleep = store.dailyHealthSummary(
+            dayStart, dayStart + 24 * 3600000LL, generatedAtMs)
+            .value(QStringLiteral("sleep")).toObject();
+        QCOMPARE(sleep.value(QStringLiteral("source")).toString(),
+            QStringLiteral("local_estimate"));
+        QCOMPARE(sleep.value(
+            QStringLiteral("duration_minutes")).toInt(), 120);
+    }
+
     void sleepUnavailableWithInsufficientMovementData()
     {
         QTemporaryDir dir;

@@ -148,6 +148,7 @@ private slots:
     void initTestCase();
     void testExactHikeProfileMapping();
     void testStartAndStopRestoreProfile();
+    void testHighHeartRateWorkoutRecordsContinuously();
     void testRejectedStartRollsBackAllLeases();
     void testPendingRequiredLeaseRejectsStart();
     void testPauseReleasesHighPowerAndResumeReacquires();
@@ -191,6 +192,41 @@ void TestWorkoutController::testExactHikeProfileMapping()
     QCOMPARE(hike.sensors.heart_rate, SensorMode::Off);
     QCOMPARE(hike.sensors.gps, GpsMode::Off);
     QCOMPARE(hike.sensors.barometer, BaroMode::Off);
+}
+
+void TestWorkoutController::testHighHeartRateWorkoutRecordsContinuously()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    WorkoutFixture fixture(dir.path());
+
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("outdoor_run")));
+    QCOMPARE(fixture.profiles.activeProfile().sensors.heart_rate,
+             SensorMode::High);
+    QCOMPARE(fixture.leases.effectiveInterval(
+        QStringLiteral("heart_rate")), 1000);
+
+    // Every reading is kept, not only the one a heartbeat happens to see.
+    QTRY_VERIFY(fixture.workout.state().value(
+        QStringLiteral("active")).toBool());
+    SensorController::SensorReading hr;
+    hr.valid = true;
+    hr.fresh = true;
+    hr.quality = 0;
+    hr.source = QStringLiteral("sensorfw");
+    hr.backendGeneration = 1;
+    hr.sessionMarker = 1;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    for (int i = 1; i <= 3; ++i) {
+        hr.sequence = i;
+        hr.value = 100 + i;
+        hr.sourceTimestampMs = nowMs + i;
+        fixture.sensors.heartRateReadingAvailable(hr);
+    }
+    QVERIFY(fixture.workout.flushSamples());
+    QVERIFY(fixture.store.open());
+    QCOMPARE(fixture.store.querySamples(
+        QStringLiteral("hr"), 0, nowMs + 60000).size(), 3);
 }
 
 void TestWorkoutController::testStartAndStopRestoreProfile()

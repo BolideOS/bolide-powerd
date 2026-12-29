@@ -405,7 +405,9 @@ HRV/SpO2) is not sampled; with step counter `off`, steps are not logged.
 to a profile that allows the sensor restores it with no re-configuration.
 `GetCurrentState().health` reports `profile_heart_rate_allowed` and
 `profile_steps_allowed`. A workout derives its own sampling from the mapped
-profile's sensors and is unaffected by this overlay.
+profile's sensors and is unaffected by this overlay. A workout whose profile
+records heart rate as `high` samples every second; `medium` and `low` keep
+their intervals, and hikes use 15 s moving / 60 s stationary.
 
 Profiles may carry an optional display-only `description` string, returned by
 `GetProfiles` for the power-mode pickers. Built-in profiles saved without one
@@ -984,8 +986,11 @@ default night mode: switched on, 22:00 to 08:00, and the user can turn it off
 in Settings): `enabled` (default true),
 `bedtime_minute` (default 1320 = 22:00) and `wake_minute` (default 480 =
 08:00), local minutes since midnight 0..1439, and `min_battery_percent`
-(default 10, accepted range 5..90). A window whose wake time is before its
-bedtime runs past midnight; the two may not be equal. `idle_before_enter_s`
+(default 10, accepted range 5..90). `heart_rate` (default false) keeps
+recording heart rate while the AP is off; it only matters on a watch whose MCU
+has the BAND heart rate patch (`heart_rate_supported`, below). A window whose
+wake time is before its bedtime runs past midnight; the two may not be equal.
+`idle_before_enter_s`
 (default 600) lives only in the state file. Boundaries follow the local wall
 clock, so a window is 7 h long on a spring-forward night and 9 h on a
 fall-back night, and a clock change recomputes them.
@@ -1035,9 +1040,15 @@ issued_unix=<epoch>
 expires_unix=<issued + 60>
 wake_epoch=<E>
 reason=<window|manual>
+hr=<0|1>
 ```
 
-then runs the equivalent of `systemctl start --no-block
+`hr` is written only when `heart_rate_supported` is true (see below): the helper
+then sends the MCU's heart rate switch (frame 372 `SET_SWITCH_CMD`) between the
+battery 372 and the BAND 375, and the exit hook turns it back on after a window
+entered with `hr=0`, because the MCU has one persisted switch for NORMAL and
+BAND (`POWER_SAVER_MCU_PLAN.md` §2.13.33). Without `hr` the MCU's switch is
+left alone. Then powerd runs the equivalent of `systemctl start --no-block
 bolide-band-enter.service`. The last entry (entry epoch, `E`, reason) is saved
 before the helper starts, so it survives the power-off. The helper writes a
 single reason line to `/run/bolide/band/abort` when it refuses; the file is
@@ -1063,7 +1074,7 @@ rest of that window. A manual `EnterBand` ignores suppression.
 
 ```json
 {"available":true,"enabled":true,"bedtime_minute":1320,"wake_minute":480,
- "min_battery_percent":10,
+ "min_battery_percent":10,"heart_rate":false,"heart_rate_supported":true,
  "state":"disabled|armed|waiting_idle|entering|failed|suppressed",
  "next_entry_epoch":0,"next_wake_epoch":0,"vetoes":["lease"],
  "last":{"entry_epoch":0,"wake_epoch":0,"reason":"window|manual|unknown",
@@ -1075,9 +1086,14 @@ rest of that window. A manual `EnterBand` ignores suppression.
 
 `available` means the helper, its unit and the exit hook are all installed;
 without the BAND controller the answer is `{"available":false}`.
+`heart_rate_supported` is true when `/var/lib/bolide-power-saver/band-hr-ok`
+exists: the marker for a watch whose MCU firmware was patched and proven to
+record heart rate in BAND (`POWER_SAVER_MCU_PLAN.md` §2.13.31, §2.13.32); it
+is not part of the image, so it is recreated by hand after a reflash.
 `next_entry_epoch` and `next_wake_epoch` are 0 when not applicable.
-`SetBandSchedule` takes a JSON object with any of the four policy keys
-(`{}` is a no-op that returns true). `EnterBand("manual")` uses `E = now +
+`SetBandSchedule` takes a JSON object with any of the five policy keys
+(`{}` is a no-op that returns true; a change of `heart_rate` alone takes effect
+at the next entry and does not reset a cancelled window or the idle wait). `EnterBand("manual")` uses `E = now +
 600 s`, `"manual:900"` sets the seconds (clamped to 240..25200); it skips the
 idle wait and `window_too_short` but no other veto. The estimates are the
 plan's measured range, not a prediction.
@@ -1463,8 +1479,8 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `GetRadioOffSchedule` | none | JSON string | Scheduled radio *off* nudge per radio (`bluetooth`, `wifi`): same `interval_minutes`/`start_minute`/`next_fire` shape as the sync schedule, reusing the identical `RadioSyncScheduler` mechanism (one-shot `CLOCK_REALTIME_ALARM` timers, no polling) for the opposite direction |
 | `SetRadioOffSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Switch the radio off at the start time and every interval after it (e.g. "Bluetooth off from 23:00, every 8 h"); this is a nudge, not a lock — the user, a profile, or the sync schedule can still switch the radio back on inside the window; 0 switches the schedule off |
 | `GetBandSchedule` | none | JSON string | Bedtime Power Saver (BAND) policy, state, vetoes and the last entry; see [Bedtime Power Saver](#bedtime-power-saver-band-schedule) |
-| `SetBandSchedule` | `json: string` | bool | Partial update of `enabled`, `bedtime_minute`, `wake_minute`, `min_battery_percent`; anything unknown or out of range returns false and changes nothing |
-| `EnterBand` | `reason: string` | JSON string | Manual entry for the bench ladder (`"manual"` or `"manual:<seconds>"`); runs the same vetoes, works while the schedule is disabled, never bypasses a veto. Returns `{"ok":bool,"detail":"..."}` |
+| `SetBandSchedule` | `json: string` | bool | Partial update of `enabled`, `bedtime_minute`, `wake_minute`, `min_battery_percent`, `heart_rate`; anything unknown or out of range returns false and changes nothing |
+| `EnterBand` | `reason: string` | JSON string | Manual entry (`"manual"` or `"manual:<seconds>"`); runs the same vetoes, works while the schedule is disabled, never bypasses a veto. `"idle[:<seconds>]"` is for a button on a lit screen (Settings' **Start now**): when `display_on` is the only veto, it turns the panel off and enters once it reports off, dropping the request after 10 s; the reply detail is then `waiting_display_off`. Returns `{"ok":bool,"detail":"..."}` |
 | `CancelBand` | none | bool | Remove a pending request file and stop an entry that is not committed yet; false when there was nothing to cancel |
 | `GetDisplayTimeoutMs` | none | int | Current persisted screen-inactivity timeout in milliseconds (default 7000, i.e. today's behaviour) |
 | `SetDisplayTimeoutMs` | `ms: int` | bool | Persist a new inactivity timeout; must be one of `GetDisplayTimeoutChoicesMs()`. Read by both the inactivity timer and the lifecycle arm, so it takes effect immediately with no restart |

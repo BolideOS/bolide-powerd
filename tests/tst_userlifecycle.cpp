@@ -308,6 +308,14 @@ void TestUserLifecycle::testNonAlarmLeaseActiveAndDemandsChanged()
     QCOMPARE(changed.count(), 3);
     QVERIFY(!controller.nonAlarmLeaseActive());
 
+    // BAND ignores the demands its own settings screen raises.
+    controller.setDemand(QStringLiteral("settings"), true, 30);
+    QVERIFY(controller.nonAlarmLeaseActive());
+    QVERIFY(!controller.nonAlarmLeaseActive(
+        {QStringLiteral("ui"), QStringLiteral("settings")}));
+    QVERIFY(controller.nonAlarmLeaseActive({QStringLiteral("ui")}));
+    controller.setDemand(QStringLiteral("settings"), false);
+
     // Leases that other processes write.
     const QString leaseDir = dir.path() + QStringLiteral("/leases");
     const QString path = leaseDir + QStringLiteral("/external.lease");

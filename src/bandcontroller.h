@@ -134,6 +134,11 @@ public:
             QStringLiteral("/var/lib/bolide-power-saver/exit.log");
         QString helper = QStringLiteral("/usr/libexec/bolide-band-enter");
         QString exitHook = QStringLiteral("/usr/libexec/bolide-band-exit");
+        // Present only on a watch whose MCU firmware has the BAND heart rate
+        // patch (POWER_SAVER_MCU_PLAN.md 2.13.31); without it the request
+        // does not mention heart rate and the toggle is not offered.
+        QString heartRateMarker =
+            QStringLiteral("/var/lib/bolide-power-saver/band-hr-ok");
         QStringList unitFiles = {
             QStringLiteral("/lib/systemd/system/bolide-band-enter.service"),
             QStringLiteral("/usr/lib/systemd/system/bolide-band-enter.service"),
@@ -149,6 +154,10 @@ public:
         int bedtimeMinute = 22 * 60;
         int wakeMinute = 8 * 60;
         int minBatteryPercent = 10;
+        // Keep recording heart rate while the AP is off. The MCU has one
+        // persisted switch for NORMAL and BAND, so a BAND entry with this
+        // off turns it off and the exit hook turns it back on.
+        bool heartRate = false;
         int idleBeforeEnterS = 600;
     };
 
@@ -182,6 +191,8 @@ public:
     void setProbes(const Probes &probes);
     // Starts bolide-band-enter.service without waiting for it.
     void setLauncher(std::function<bool()> launcher);
+    // Turns the panel off, for an "idle" manual entry.
+    void setBlanker(std::function<void()> blank) { m_blank = blank; }
     // Calls back with the unit's ActiveState once it is known.
     void setUnitStateProbe(
         std::function<void(std::function<void(const QString &)>)> probe);
@@ -199,16 +210,19 @@ public:
     void onEnvironmentChanged();
 
     QJsonObject toJson();
-    // Partial update of enabled, bedtime_minute, wake_minute and
-    // min_battery_percent. Anything else, or any out-of-range value,
-    // changes nothing.
+    // Partial update of enabled, bedtime_minute, wake_minute,
+    // min_battery_percent and heart_rate (bool; it only applies from the
+    // next entry and leaves the window state alone). Anything else, or any
+    // out-of-range value, changes nothing.
     bool setSchedule(const QString &json);
-    // {"ok": bool, "detail": string}
+    // {"ok": bool, "detail": string}. "manual[:s]" enters now; "idle[:s]"
+    // turns the panel off first and enters once it is off.
     QJsonObject enterBand(const QString &reason);
     bool cancel();
 
     State state() const { return m_state; }
     Policy policy() const { return m_policy; }
+    bool heartRateSupported() const;
 
     // The window that contains nowMs, if any. Local wall-clock based, so a
     // DST change moves the boundaries with the clock, and an overnight
@@ -278,6 +292,7 @@ private:
                         const BandAlarmInfo &alarm) const;
 
     void reevaluate();
+    void enterPending();
     void publish();
     bool commit(qint64 wakeEpoch, const QString &reason, QString *error);
     // automatic: a window entry, which waits before it is tried again.
@@ -313,6 +328,10 @@ private:
     qint64 m_retryBootMs = 0;
     qint64 m_entryDueWallMs = 0;
     qint64 m_cancelledWindowStartMs = 0;
+    std::function<void()> m_blank;
+    // A pending "idle" entry waits for the panel until this; 0 when none.
+    qint64 m_idleUntilBootMs = 0;
+    qint64 m_idleDeltaS = 0;
 
     Last m_last;
     QString m_abortDetail;

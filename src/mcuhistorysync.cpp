@@ -160,6 +160,62 @@ QString McuHistorySync::watermarkCategory(const QString &kind)
     return QStringLiteral("mcu_") + kind;
 }
 
+McuHistorySync::~McuHistorySync()
+{
+    disconnect(&m_process, nullptr, this, nullptr);
+    stopProcess();
+}
+
+void McuHistorySync::stopProcess()
+{
+    m_timeout.stop();
+    m_retry.stop();
+    m_running = false;
+    m_jobs.clear();
+    if (m_process.state() != QProcess::NotRunning) {
+        m_process.kill();
+        m_process.waitForFinished(2000);
+    }
+}
+
+void McuHistorySync::abort()
+{
+    if (!m_running)
+        return;
+    qInfo() << "McuHistorySync: pull stopped, the MCU is wanted elsewhere";
+    stopProcess();
+    m_lastAttemptMs = 0;
+    emit syncFinished(false);
+}
+
+bool McuHistorySync::skipPeriod(const QString &kind, qint64 toSec)
+{
+    const bool enabled = !m_kindFilter || m_kindFilter(kind);
+    if (!enabled)
+        m_offKinds.insert(kind);
+    else if (!m_offKinds.remove(kind))
+        return false;
+    // Past the slack, so the next pull starts exactly where this one skipped.
+    m_store->setSyncWatermark(watermarkCategory(kind),
+                              (toSec + kSlackSeconds) * 1000);
+    return true;
+}
+
+void McuHistorySync::applyKindFilter()
+{
+    const qint64 nowS = QDateTime::currentSecsSinceEpoch();
+    if (!m_store || nowS < kMinEpoch)
+        return;
+    const bool wasOpen = m_store->isOpen();
+    if (!wasOpen && !m_store->open())
+        return;
+    for (const QString &kind : {QStringLiteral("act"), QStringLiteral("hr"),
+                                QStringLiteral("sleep")})
+        skipPeriod(kind, nowS - nowS % 60);
+    if (!wasOpen)
+        m_store->close();
+}
+
 bool McuHistorySync::requestSync(const QString &reason)
 {
     if (m_running || !m_enabled || !m_store || (m_gate && !m_gate()))
@@ -185,6 +241,8 @@ bool McuHistorySync::requestSync(const QString &reason)
     m_jobs.clear();
     for (const QString &kind : {QStringLiteral("act"), QStringLiteral("hr"),
                                 QStringLiteral("sleep")}) {
+        if (skipPeriod(kind, toSec))
+            continue;
         const qint64 watermark =
             m_store->syncWatermark(watermarkCategory(kind)) / 1000;
         qint64 from = watermark > 0 ? watermark - kSlackSeconds
@@ -226,6 +284,10 @@ void McuHistorySync::startNextJob()
 
 void McuHistorySync::startProcess()
 {
+    if (m_gate && !m_gate()) {
+        abort();
+        return;
+    }
     const Job &job = m_jobs.first();
     m_timeout.start(m_processTimeoutMs);
     m_process.start(m_program,

@@ -114,6 +114,8 @@ constexpr qint64 kSleepLookbackMs = 20LL * 60 * 60 * 1000; // 20h
 constexpr int kSleepMinRunMinutes = 60; // shortest span counted as sleep
 constexpr double kSleepMinStillRatio = 0.6;
 constexpr int kSleepMinSamples = 6; // >= ~1h of periodic-wake samples
+// Longer than the slowest (hourly) health wake, so only real holes split.
+constexpr qint64 kSleepMaxGapMs = 75LL * 60 * 1000;
 
 bool withinSleepNightWindow(qint64 tsMs)
 {
@@ -372,6 +374,15 @@ bool HealthStore::createTables()
         "  acked_ts INTEGER NOT NULL DEFAULT 0"
         ")");
 
+    // Oldest data the phone still needs even though its own watermark is
+    // newer: rows stored late (MCU history) or cut off a full response.
+    ok &= exec(
+        "CREATE TABLE IF NOT EXISTS sync_backfill ("
+        "  category TEXT PRIMARY KEY,"
+        "  from_ms INTEGER NOT NULL,"
+        "  noted_ms INTEGER NOT NULL"
+        ")");
+
     ok &= exec(
         "CREATE TABLE IF NOT EXISTS step_counter_state ("
         "  source TEXT PRIMARY KEY,"
@@ -600,12 +611,38 @@ HealthStore::McuRangeResult HealthStore::importMcuRange(
     if (!exec("BEGIN TRANSACTION"))
         return result;
 
+    // Minutes an earlier pull already imported; any others are new.
+    QSet<qint64> known;
+    sqlite3_stmt *select = nullptr;
+    bool ok = sqlite3_prepare_v2(m_db,
+        "SELECT ts FROM health_samples "
+        "WHERE source='mcu_hist' AND metric=? AND ts>=? AND ts<?",
+        -1, &select, nullptr) == SQLITE_OK;
+    if (ok) {
+        sqlite3_bind_text(select, 1, metricUtf8.constData(), -1,
+                          SQLITE_STATIC);
+        sqlite3_bind_int64(select, 2, fromMs);
+        sqlite3_bind_int64(select, 3, toMs);
+        while (sqlite3_step(select) == SQLITE_ROW)
+            known.insert(sqlite3_column_int64(select, 0));
+    }
+    sqlite3_finalize(select);
+    qint64 oldestNew = 0;
+    for (const Sample &sample : samples) {
+        if (!known.contains(sample.ts) &&
+            (oldestNew == 0 || sample.ts < oldestNew)) {
+            oldestNew = sample.ts;
+        }
+    }
+
     // The pull replaces what an earlier pull of the same minutes imported.
-    bool ok = runRange(
+    ok = ok && runRange(
         "DELETE FROM health_samples "
         "WHERE source='mcu_hist' AND metric=? AND ts>=? AND ts<?",
         true, nullptr);
     ok = ok && insertSampleRows(samples);
+    if (ok && oldestNew > 0 && kind != QLatin1String("sleep"))
+        ok = noteSyncBackfill(metric, oldestNew);
     if (ok && kind == QLatin1String("act")) {
         // The MCU history and the SensorFW counter are one stream: SensorFW
         // only sees the steps taken while the AP was up. Where the MCU has
@@ -935,9 +972,30 @@ QJsonObject HealthStore::locallyEstimatedSleepSession(
     double bestScore = -1.0;
     int bestStillMinutes = 0;
     int bestRestlessMinutes = 0;
+    auto considerRun = [&](int start, int end) {
+        int stillMinutes = 0;
+        int restlessMinutes = 0;
+        const double score =
+            scoreRun(start, end, &stillMinutes, &restlessMinutes);
+        if (score > bestScore) {
+            bestScore = score;
+            bestStart = start;
+            bestEnd = end;
+            bestStillMinutes = stillMinutes;
+            bestRestlessMinutes = restlessMinutes;
+        }
+    };
     int runStart = 0;
     int consecutiveActive = 0;
     for (int i = 0; i < movementSlots.size(); ++i) {
+        // Hours without data are unknown, not sleep.
+        if (i > runStart
+                && movementSlots[i].ts - movementSlots[i - 1].ts
+                    > kSleepMaxGapMs) {
+            considerRun(runStart, i - 1 - consecutiveActive);
+            runStart = i;
+            consecutiveActive = 0;
+        }
         if (movementSlots[i].state != 2) {
             consecutiveActive = 0;
             continue;
@@ -945,35 +1003,11 @@ QJsonObject HealthStore::locallyEstimatedSleepSession(
         ++consecutiveActive;
         if (consecutiveActive < 2)
             continue;
-        const int runEnd = i - consecutiveActive;
-        int stillMinutes = 0;
-        int restlessMinutes = 0;
-        const double score =
-            scoreRun(runStart, runEnd, &stillMinutes, &restlessMinutes);
-        if (score > bestScore) {
-            bestScore = score;
-            bestStart = runStart;
-            bestEnd = runEnd;
-            bestStillMinutes = stillMinutes;
-            bestRestlessMinutes = restlessMinutes;
-        }
+        considerRun(runStart, i - consecutiveActive);
         runStart = i + 1;
         consecutiveActive = 0;
     }
-    {
-        const int runEnd = movementSlots.size() - 1 - consecutiveActive;
-        int stillMinutes = 0;
-        int restlessMinutes = 0;
-        const double score =
-            scoreRun(runStart, runEnd, &stillMinutes, &restlessMinutes);
-        if (score > bestScore) {
-            bestScore = score;
-            bestStart = runStart;
-            bestEnd = runEnd;
-            bestStillMinutes = stillMinutes;
-            bestRestlessMinutes = restlessMinutes;
-        }
-    }
+    considerRun(runStart, movementSlots.size() - 1 - consecutiveActive);
 
     if (bestStart < 0 || bestEnd <= bestStart)
         return sleep;
@@ -1194,14 +1228,19 @@ QJsonObject HealthStore::dailyHealthSummary(
                 value.value(
                     QStringLiteral("start_time")).toVariant()
                     .toLongLong();
+            const qint64 sessionEndMs =
+                endSeconds > 0
+                    ? endSeconds * 1000
+                    : startSeconds > 0
+                        ? startSeconds * 1000
+                        : sqlite3_column_int64(sleepStmt, 1);
             const qint64 recordEndMs =
                 qMax<qint64>(
                     sqlite3_column_int64(sleepStmt, 1),
-                    endSeconds > 0
-                        ? endSeconds * 1000
-                        : startSeconds > 0
-                            ? startSeconds * 1000 : 0);
-            if (duration <= 0 || recordEndMs < latestSleepEndMs)
+                    sessionEndMs);
+            // An old night must not hide the estimate for this one.
+            if (duration <= 0 || recordEndMs < latestSleepEndMs
+                    || sessionEndMs < generatedAtMs - kSleepLookbackMs)
                 continue;
             latestSleepEndMs = recordEndMs;
             sleep[QStringLiteral("available")] = true;
@@ -4363,6 +4402,70 @@ bool HealthStore::setSyncWatermark(const QString &category, qint64 ackedTs)
 
     sqlite3_bind_text(stmt, 1, category.toUtf8().constData(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 2, ackedTs);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
+}
+
+bool HealthStore::noteSyncBackfill(const QString &category, qint64 fromMs)
+{
+    if (!m_db) return false;
+
+    sqlite3_stmt *stmt = nullptr;
+    int rc = sqlite3_prepare_v2(m_db,
+        "INSERT INTO sync_backfill (category, from_ms, noted_ms) "
+        "VALUES (?, ?, ?) ON CONFLICT(category) DO UPDATE SET "
+        "from_ms = MIN(sync_backfill.from_ms, excluded.from_ms), "
+        "noted_ms = excluded.noted_ms",
+        -1, &stmt, nullptr);
+    if (rc != SQLITE_OK) return false;
+
+    sqlite3_bind_text(stmt, 1, category.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, fromMs);
+    sqlite3_bind_int64(stmt, 3, QDateTime::currentMSecsSinceEpoch());
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
+}
+
+qint64 HealthStore::syncBackfill(const QString &category) const
+{
+    if (!m_db) return 0;
+
+    sqlite3_stmt *stmt = nullptr;
+    int rc = sqlite3_prepare_v2(m_db,
+        "SELECT from_ms FROM sync_backfill WHERE category = ?",
+        -1, &stmt, nullptr);
+    if (rc != SQLITE_OK) return 0;
+
+    sqlite3_bind_text(stmt, 1, category.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+
+    qint64 fromMs = 0;
+    if (sqlite3_step(stmt) == SQLITE_ROW)
+        fromMs = sqlite3_column_int64(stmt, 0);
+
+    sqlite3_finalize(stmt);
+    return fromMs;
+}
+
+bool HealthStore::clearSyncBackfill(const QString &category,
+                                    qint64 sentFromMs, qint64 sentAtMs)
+{
+    if (!m_db) return false;
+
+    // Keep a mark that a response sent at sentAtMs could not have covered.
+    sqlite3_stmt *stmt = nullptr;
+    int rc = sqlite3_prepare_v2(m_db,
+        "DELETE FROM sync_backfill "
+        "WHERE category = ? AND from_ms >= ? AND noted_ms <= ?",
+        -1, &stmt, nullptr);
+    if (rc != SQLITE_OK) return false;
+
+    sqlite3_bind_text(stmt, 1, category.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, sentFromMs);
+    sqlite3_bind_int64(stmt, 3, sentAtMs);
 
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);

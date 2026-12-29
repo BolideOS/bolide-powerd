@@ -281,6 +281,59 @@ private slots:
         QVERIFY(!sync.requestSync(QStringLiteral("retry")));
     }
 
+    void aSwitchedOffKindIsSkippedForGood()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        HealthStore store(dir.filePath(QStringLiteral("health.db")));
+        QVERIFY(store.open());
+        bool hrOn = false;
+        McuHistorySync sync(&store);
+        sync.setProgram(writeFakeClient(dir, false));
+        sync.setMinIntervalSeconds(0);
+        sync.setKindFilter([&hrOn](const QString &kind) {
+            return kind != QLatin1String("hr") || hrOn;
+        });
+        QSignalSpy imported(&sync, &McuHistorySync::dataImported);
+        QSignalSpy finished(&sync, &McuHistorySync::syncFinished);
+        QVERIFY(sync.requestSync(QStringLiteral("test")));
+        QVERIFY(finished.wait(20000));
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        QVERIFY(store.syncWatermark(QStringLiteral("mcu_hr")) >= nowMs - 60000);
+
+        // Switched back on: the period it was off stays skipped.
+        hrOn = true;
+        imported.clear();
+        sync.applyKindFilter();
+        sync.requestSync(QStringLiteral("back on"));
+        if (sync.running())
+            QVERIFY(finished.wait(20000));
+        for (const auto &args : imported)
+            QVERIFY(args.first().toString() != QStringLiteral("hr"));
+        QCOMPARE(store.querySamples(QStringLiteral("hr"), 0, nowMs).size(), 0);
+    }
+
+    void aClosedGateStopsARunningPull()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        HealthStore store(dir.filePath(QStringLiteral("health.db")));
+        QVERIFY(store.open());
+        McuHistorySync sync(&store);
+        sync.setProgram(writeFakeClient(dir, false));
+        QSignalSpy finished(&sync, &McuHistorySync::syncFinished);
+        QVERIFY(sync.requestSync(QStringLiteral("test")));
+        sync.abort();
+        QVERIFY(!sync.running());
+        QCOMPARE(finished.size(), 1);
+        QCOMPARE(finished.first().first().toBool(), false);
+        QCOMPARE(store.syncWatermark(QStringLiteral("mcu_act")), qint64(0));
+        // Stopping is not a failure: the next trigger pulls at once.
+        QVERIFY(sync.requestSync(QStringLiteral("after")));
+        QVERIFY(finished.wait(20000));
+        QCOMPARE(finished.last().first().toBool(), true);
+    }
+
     void aMissingClientADisabledSyncOrAClosedGateDoesNothing()
     {
         QTemporaryDir dir;

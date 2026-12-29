@@ -432,9 +432,14 @@ void MicrocoreSync::handleRequestData(const QJsonObject &msg)
         if (!m_store->isOpen()) m_store->open();
         qint64 watermark = m_store->syncWatermark(category);
         if (watermark > sinceMs) sinceMs = watermark;
+        // Except rows stored late: the phone's mark is past them already.
+        const qint64 backfill = m_store->syncBackfill(category);
+        if (backfill > 0 && backfill < sinceMs) sinceMs = backfill;
     }
 
-    const qint64 toMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    // A full response ends at its last row rather than at now.
+    qint64 toMs = nowMs;
     QJsonObject resp;
     if      (category == QLatin1String("hr"))                resp = buildHrResponse(sinceMs, toMs);
     else if (category == QLatin1String("steps"))             resp = buildStepsResponse(sinceMs, toMs);
@@ -451,6 +456,7 @@ void MicrocoreSync::handleRequestData(const QJsonObject &msg)
 
     const QString rangeId =
         registerSyncRange(category, sinceMs, toMs, resp);
+    m_pendingSyncRanges[rangeId].truncated = toMs < nowMs;
     const SyncRange range = m_pendingSyncRanges.value(rangeId);
     resp[QStringLiteral("category")] = category;
     resp[QStringLiteral("range_id")] = rangeId;
@@ -521,6 +527,24 @@ void MicrocoreSync::handleAck(const QJsonObject &msg)
         msg.value(QStringLiteral("range_id")).toString();
     const QString checksum =
         msg.value(QStringLiteral("checksum")).toString();
+    if (rangeId.isEmpty()) {
+        // The current phone app acknowledges a category without naming the
+        // range: take it as the last response sent for that category.
+        QString latest;
+        for (auto it = m_pendingSyncRanges.constBegin();
+             it != m_pendingSyncRanges.constEnd(); ++it) {
+            if (it->category == category &&
+                (latest.isEmpty() || it->issuedAtMs >
+                     m_pendingSyncRanges.value(latest).issuedAtMs)) {
+                latest = it.key();
+            }
+        }
+        if (!latest.isEmpty() && m_store &&
+            (m_store->isOpen() || m_store->open())) {
+            settleBackfill(m_pendingSyncRanges.take(latest));
+        }
+        return;
+    }
     auto pending = m_pendingSyncRanges.constFind(rangeId);
     if (pending == m_pendingSyncRanges.constEnd()) {
         qWarning() << "MicrocoreSync: ignoring ACK for unknown range";
@@ -548,9 +572,18 @@ void MicrocoreSync::handleAck(const QJsonObject &msg)
     }
     qInfo() << "MicrocoreSync: watermark" << category
             << "->" << pending->toMs;
+    settleBackfill(*pending);
     m_pendingSyncRanges.remove(rangeId);
     m_lastClientAckMs = QDateTime::currentMSecsSinceEpoch();
     refreshWatchState();
+}
+
+void MicrocoreSync::settleBackfill(const SyncRange &range)
+{
+    m_store->clearSyncBackfill(
+        range.category, range.fromMs, range.issuedAtMs);
+    if (range.truncated)
+        m_store->noteSyncBackfill(range.category, range.toMs);
 }
 
 // ─── Inbox persistence ─────────────────────────────────────────────────────
@@ -578,7 +611,7 @@ void MicrocoreSync::persistInbox(const QString &category, const QJsonObject &msg
 // should accept that as "no data in the requested window".
 
 QJsonObject MicrocoreSync::buildHrResponse(
-    qint64 sinceMs, qint64 toMs) const
+    qint64 sinceMs, qint64 &toMs) const
 {
     QJsonArray samples;
     if (m_store && m_store->isOpen()) {
@@ -586,6 +619,9 @@ QJsonObject MicrocoreSync::buildHrResponse(
         // Cap at 5000 samples per sync to keep BLE transfer bounded.
         const QJsonArray raw = m_store->querySamples(
             QStringLiteral("hr"), fromMs, toMs, 5000);
+        if (raw.size() >= 5000)
+            toMs = raw.last().toObject()
+                       .value(QStringLiteral("ts")).toVariant().toLongLong();
         for (const auto &v : raw) {
             const auto obj = v.toObject();
             samples.append(QJsonObject{
@@ -601,7 +637,7 @@ QJsonObject MicrocoreSync::buildHrResponse(
 }
 
 QJsonObject MicrocoreSync::buildStepsResponse(
-    qint64 sinceMs, qint64 toMs) const
+    qint64 sinceMs, qint64 &toMs) const
 {
     // Aggregate the "steps" metric into per-day totals. HealthStore stores
     // step counter deltas as samples; we sum within each local calendar day.
@@ -610,6 +646,9 @@ QJsonObject MicrocoreSync::buildStepsResponse(
         const qint64 fromMs = (sinceMs > 0) ? sinceMs : toMs - qint64(30) * 86400 * 1000;
         const QJsonArray raw = m_store->querySamples(
             QStringLiteral("steps"), fromMs, toMs, 10000);
+        if (raw.size() >= 10000)
+            toMs = raw.last().toObject()
+                       .value(QStringLiteral("ts")).toVariant().toLongLong();
 
         QMap<QString, double> byDate;
         for (const auto &v : raw) {

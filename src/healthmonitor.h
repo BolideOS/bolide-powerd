@@ -122,6 +122,8 @@ public:
     // Saved settings with the active profile's policy applied.
     HealthSettings effectiveSettings() const { return m_settings; }
     bool setSettings(const HealthSettings &settings);
+    // Set while the saved settings could not be read.
+    QString settingsReloadFault() const { return m_settingsReloadFault; }
 
     // The active profile may switch background heart-rate or step logging off.
     // This is applied over the saved settings and never persisted.

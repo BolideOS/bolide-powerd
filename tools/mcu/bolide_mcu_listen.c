@@ -514,8 +514,11 @@ static int hist_run(const struct hist_kind *k, uint32_t start, uint32_t end, int
 		}
 		got++;
 		if (k->sleep) {
-			if (mh_decode_sleep(g_got, g_got_len, &pkg) < 0)
-				continue;
+			if (mh_decode_sleep(g_got, g_got_len, &pkg) < 0) {
+				printf("error sleep stage=decode index=%u\n", index);
+				rc = 8;
+				break;
+			}
 			for (size_t i = 0; i < pkg.nstate; i++) {
 				uint32_t minute = pkg.start_time + (uint32_t)i * 60;
 
@@ -534,6 +537,11 @@ static int hist_run(const struct hist_kind *k, uint32_t start, uint32_t end, int
 			break;
 		}
 		cur = mh_next_start(&pkg);
+	}
+	/* A stopped run is incomplete: the caller must not move its watermark past it. */
+	if (rc == 0 && got < packages) {
+		printf("error %s stage=incomplete\n", k->name);
+		rc = 8;
 	}
 	if (k->sleep)
 		printf("done sleep packages=%u received=%u minutes=%u s0=%u s1=%u s2=%u s3=%u\n", packages, got, a.sleep_minutes,

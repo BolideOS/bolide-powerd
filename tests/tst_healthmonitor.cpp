@@ -2926,6 +2926,8 @@ void TestHealthMonitor::testMovementBurstPiggybacksOnPeriodicHrWakeAndRecordsSam
     hr.sequence = 1;
     hr.backendGeneration = 1;
     hr.sessionMarker = 1;
+    // Left over from an earlier burst: must not count towards this one.
+    monitor.m_movementClassifier.addSample(1, 0, 0, 1000);
     monitor.onMinuteHeartRateReading(hr);
 
     // The movement burst piggybacks on this same wake: a transient
@@ -2943,6 +2945,8 @@ void TestHealthMonitor::testMovementBurstPiggybacksOnPeriodicHrWakeAndRecordsSam
     QVERIFY(store.open());
     const QJsonArray movement = store.queryLatest(QStringLiteral("movement"), 1);
     QCOMPARE(movement.size(), 1);
+    QCOMPARE(movement.first().toObject().value(QStringLiteral("metadata"))
+                 .toObject().value(QStringLiteral("samples")).toInt(-1), 0);
     store.close();
     monitor.stop();
 }

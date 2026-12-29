@@ -37,8 +37,8 @@ public:
     // demands and the lease files other owners write. The alarm kind is left
     // out because the bedtime Power Saver plans around the next alarm time
     // instead of refusing to run while an alarm exists. An unreadable lease
-    // counts as held.
-    bool nonAlarmLeaseActive() const;
+    // counts as held. `ignored` drops powerd's own demands of those kinds.
+    bool nonAlarmLeaseActive(const QStringList &ignored = QStringList()) const;
 
 signals:
     void policyStateChanged();

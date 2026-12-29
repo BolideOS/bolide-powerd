@@ -50,6 +50,7 @@ private slots:
     void testGpsStopRetriesUntilConfirmed();
     void testMicrocoreAdvertisingAndSyncCompletion();
     void testMicrocoreAckCommitsOnlyExactRange();
+    void testMicrocoreResendsLateAndCutOffData();
     void testMicrocoreStopCleansPartialStartWhenNotRunning();
 
     // RadioController tests
@@ -865,6 +866,47 @@ void TestControllers::testMicrocoreAckCommitsOnlyExactRange()
         {QStringLiteral("checksum"), range.checksum}});
     QCOMPARE(store.syncWatermark(QStringLiteral("hr")), range.toMs);
     QVERIFY(!sync.m_pendingSyncRanges.contains(rangeId));
+}
+
+void TestControllers::testMicrocoreResendsLateAndCutOffData()
+{
+    HealthStore store(m_tempDir->path() + QStringLiteral("/late.db"));
+    QVERIFY(store.open());
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 lateMs = nowMs - 3600000;
+    QVector<HealthStore::Sample> rows(5001);
+    for (int i = 0; i < rows.size(); ++i) {
+        rows[i].ts = lateMs + i;
+        rows[i].metric = QStringLiteral("hr");
+        rows[i].value = 70;
+        rows[i].source = QStringLiteral("mcu_hist");
+    }
+    QVERIFY(store.importMcuRange(
+        QStringLiteral("hr"), lateMs, lateMs + rows.size(), rows).ok);
+    QCOMPARE(store.syncBackfill(QStringLiteral("hr")), lateMs);
+
+    // The phone's own mark is newer than the late rows.
+    MicrocoreSync sync(&store, nullptr, m_tempDir->path());
+    const QJsonObject request{
+        {QStringLiteral("category"), QStringLiteral("hr")},
+        {QStringLiteral("since"),
+         QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}};
+    const QJsonObject legacyAck{
+        {QStringLiteral("category"), QStringLiteral("hr")}};
+    sync.handleRequestData(request);
+    QCOMPARE(sync.m_pendingSyncRanges.first().fromMs, lateMs);
+    QVERIFY(sync.m_pendingSyncRanges.first().truncated);
+    QTest::qWait(5);
+
+    // The legacy ACK keeps the part the full response did not reach.
+    sync.handleAck(legacyAck);
+    QCOMPARE(store.syncBackfill(QStringLiteral("hr")), lateMs + 4999);
+    QCOMPARE(store.syncWatermark(QStringLiteral("hr")), qint64(0));
+
+    sync.handleRequestData(request);
+    QTest::qWait(5);
+    sync.handleAck(legacyAck);
+    QCOMPARE(store.syncBackfill(QStringLiteral("hr")), qint64(0));
 }
 
 // ============================================================================

@@ -2661,12 +2661,22 @@ void TestDBusInterface::testBandApi()
     QCOMPARE(schedule.value(QStringLiteral("min_battery_percent")).toInt(),
              20);
 
+    QVERIFY(!schedule.value(QStringLiteral("heart_rate")).toBool());
+    QVERIFY(interface->SetBandSchedule(
+        QStringLiteral("{\"heart_rate\":true}")));
+    QCOMPARE(changed.count(), 2);
+    schedule = parse(interface->GetBandSchedule());
+    QVERIFY(schedule.value(QStringLiteral("heart_rate")).toBool());
+    QVERIFY(interface->SetBandSchedule(
+        QStringLiteral("{\"heart_rate\":false}")));
+    QCOMPARE(changed.count(), 3);
+
     // Invalid input changes nothing.
     QVERIFY(!interface->SetBandSchedule(
         QStringLiteral("{\"bedtime_minute\":1440}")));
     QVERIFY(!interface->SetBandSchedule(QStringLiteral("{\"nope\":1}")));
     QVERIFY(!interface->SetBandSchedule(QStringLiteral("not json")));
-    QCOMPARE(changed.count(), 1);
+    QCOMPARE(changed.count(), 3);
     QCOMPARE(parse(interface->GetBandSchedule())
                  .value(QStringLiteral("bedtime_minute")).toInt(), 1260);
 

@@ -37,6 +37,9 @@ namespace {
 const qint64 kMaxBandS = 25200;
 // E is never nearer than this: the helper and the RTC alarm need time.
 const qint64 kMinBandS = 240;
+// The helper checks kMinBandS against its own clock some seconds after the
+// request, so a manual wake at the floor needs this much slack.
+const qint64 kLaunchMarginS = 60;
 // A user alarm closer than this is not planned around: the watch stays up.
 const qint64 kAlarmRefuseS = 360;
 // The RTC wake comes this long before a user alarm.
@@ -48,6 +51,8 @@ const qint64 kDefaultManualS = 600;
 // The watch boots from the RTC alarm this long before E at the latest.
 const qint64 kRtcSlackS = 180;
 const qint64 kRequestTtlS = 60;
+// An "idle" entry is dropped if the panel is not off within this.
+const qint64 kIdleEntryTtlS = 10;
 // Held (timed, so it needs no release) from the launch until the helper runs.
 const QByteArray kLaunchWakeLockName = QByteArrayLiteral("bolide-band-enter-launch");
 const int kLaunchWakeLockMs = 90 * 1000;
@@ -428,6 +433,7 @@ BandController::Paths BandController::Paths::underRoot(
     paths.exitLog = root + paths.exitLog;
     paths.helper = root + paths.helper;
     paths.exitHook = root + paths.exitHook;
+    paths.heartRateMarker = root + paths.heartRateMarker;
     for (QString &unit : paths.unitFiles)
         unit = root + unit;
     return paths;
@@ -654,6 +660,10 @@ bool BandController::loadState()
                  &value) && inBatteryRange(value)) {
         m_policy.minBatteryPercent = value;
     }
+    if (object.value(QStringLiteral("heart_rate")).isBool()) {
+        m_policy.heartRate =
+            object.value(QStringLiteral("heart_rate")).toBool();
+    }
     if (intValue(object.value(QStringLiteral("idle_before_enter_s")),
                  &value) && value >= 0 && value <= 24 * 3600) {
         m_policy.idleBeforeEnterS = value;
@@ -687,6 +697,7 @@ bool BandController::saveState() const
     object.insert(QStringLiteral("wake_minute"), m_policy.wakeMinute);
     object.insert(QStringLiteral("min_battery_percent"),
                   m_policy.minBatteryPercent);
+    object.insert(QStringLiteral("heart_rate"), m_policy.heartRate);
     object.insert(QStringLiteral("idle_before_enter_s"),
                   m_policy.idleBeforeEnterS);
     object.insert(QStringLiteral("last_entry"), last);
@@ -828,6 +839,11 @@ bool BandController::available() const
     return helperPresent() && hookPresent();
 }
 
+bool BandController::heartRateSupported() const
+{
+    return QFileInfo(m_paths.heartRateMarker).isFile();
+}
+
 bool BandController::isQuiet() const
 {
     return !m_probes.displayOn() && !m_probes.chargerPresent() &&
@@ -852,7 +868,9 @@ qint64 BandController::wakeEpochFor(
         wake = std::min(wake, window.endMs / 1000);
     if (alarm.known && alarm.nextEpoch > atS)
         wake = std::min(wake, alarm.nextEpoch - kAlarmMarginS);
-    return std::max(wake, atS + kMinBandS);
+    const qint64 floorS =
+        kMinBandS + (kind == EntryKind::Manual ? kLaunchMarginS : 0);
+    return std::max(wake, atS + floorS);
 }
 
 BandController::Evaluation BandController::evaluate(
@@ -929,16 +947,32 @@ bool BandController::setSchedule(const QString &json)
             if (!intValue(it.value(), &value) || !inBatteryRange(value))
                 return false;
             next.minBatteryPercent = value;
+        } else if (key == QLatin1String("heart_rate")) {
+            if (!it.value().isBool())
+                return false;
+            next.heartRate = it.value().toBool();
         } else {
             return false;
         }
     }
     if (next.bedtimeMinute == next.wakeMinute)
         return false;
-    if (next.enabled == m_policy.enabled &&
+    const bool scheduleSame = next.enabled == m_policy.enabled &&
         next.bedtimeMinute == m_policy.bedtimeMinute &&
         next.wakeMinute == m_policy.wakeMinute &&
-        next.minBatteryPercent == m_policy.minBatteryPercent) {
+        next.minBatteryPercent == m_policy.minBatteryPercent;
+    if (scheduleSame && next.heartRate == m_policy.heartRate)
+        return true;
+    if (scheduleSame) {
+        // Read at the next entry: tonight's window, a cancel and the idle
+        // wait are not touched by it.
+        const bool previousHeartRate = m_policy.heartRate;
+        m_policy.heartRate = next.heartRate;
+        if (!saveState()) {
+            m_policy.heartRate = previousHeartRate;
+            return false;
+        }
+        publish();
         return true;
     }
 
@@ -982,7 +1016,11 @@ void BandController::start()
 
 void BandController::onEnvironmentChanged()
 {
-    if (!m_started || !m_policy.enabled)
+    if (!m_started)
+        return;
+    if (m_idleUntilBootMs > 0 && !m_probes.displayOn())
+        enterPending();
+    if (!m_policy.enabled)
         return;
     m_entryBlocked = false;
     updateQuiet(false);
@@ -1145,14 +1183,18 @@ bool BandController::commit(qint64 wakeEpoch, const QString &reason,
     QSaveFile request(requestPath());
     if (!request.open(QIODevice::WriteOnly))
         return refuse(QStringLiteral("request_write_failed"));
-    const QByteArray contents =
+    QString text =
         QStringLiteral("issued_unix=%1\nexpires_unix=%2\nwake_epoch=%3\n"
                        "reason=%4\n")
             .arg(issued)
             .arg(issued + kRequestTtlS)
             .arg(wakeEpoch)
-            .arg(reason)
-            .toUtf8();
+            .arg(reason);
+    // Only a watch with the patched MCU is told what to do with heart rate;
+    // for any other the helper leaves the MCU's switch alone.
+    if (heartRateSupported())
+        text += QStringLiteral("hr=%1\n").arg(m_policy.heartRate ? 1 : 0);
+    const QByteArray contents = text.toUtf8();
     request.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
                            QFileDevice::ReadGroup | QFileDevice::ReadOther);
     if (request.write(contents) != contents.size() || !request.commit())
@@ -1237,10 +1279,29 @@ void BandController::failEntry(const QString &detail, bool automatic)
     reevaluate();
 }
 
+void BandController::enterPending()
+{
+    const bool expired = m_bootMs() > m_idleUntilBootMs;
+    m_idleUntilBootMs = 0;
+    if (expired || m_entering)
+        return;
+    const Evaluation evaluation =
+        evaluate(EntryKind::Manual, m_wallMs(), m_idleDeltaS);
+    if (!evaluation.vetoes.isEmpty()) {
+        qWarning() << "BAND: not entering:" << evaluation.vetoes;
+        return;
+    }
+    QString error;
+    if (!commit(evaluation.wakeEpoch, QStringLiteral("manual"), &error)) {
+        qWarning() << "BAND: not entering:" << error;
+        reevaluate();
+    }
+}
+
 QJsonObject BandController::enterBand(const QString &reason)
 {
     static const QRegularExpression pattern(
-        QStringLiteral("^manual(?::(\\d{1,6}))?$"));
+        QStringLiteral("^(manual|idle)(?::(\\d{1,6}))?$"));
     QJsonObject reply;
     reply.insert(QStringLiteral("ok"), false);
     const QRegularExpressionMatch match = pattern.match(reason);
@@ -1254,12 +1315,24 @@ QJsonObject BandController::enterBand(const QString &reason)
         return reply;
     }
     qint64 delta = kDefaultManualS;
-    if (!match.captured(1).isEmpty())
-        delta = match.captured(1).toLongLong();
-    delta = std::max(kMinBandS, std::min(kMaxBandS, delta));
+    if (!match.captured(2).isEmpty())
+        delta = match.captured(2).toLongLong();
+    delta = std::max(kMinBandS + kLaunchMarginS, std::min(kMaxBandS, delta));
 
+    m_idleUntilBootMs = 0;
     const qint64 now = m_wallMs();
     const Evaluation evaluation = evaluate(EntryKind::Manual, now, delta);
+    // Asked from a lit screen: blank it, then enter once it reports off.
+    if (match.captured(1) == QLatin1String("idle") && m_blank &&
+        evaluation.vetoes == QStringList{QStringLiteral("display_on")}) {
+        m_idleDeltaS = delta;
+        m_idleUntilBootMs = m_bootMs() + kIdleEntryTtlS * 1000;
+        m_blank();
+        reply.insert(QStringLiteral("ok"), true);
+        reply.insert(QStringLiteral("detail"),
+                     QStringLiteral("waiting_display_off"));
+        return reply;
+    }
     if (!evaluation.vetoes.isEmpty()) {
         reply.insert(QStringLiteral("detail"),
                      QStringLiteral("vetoes=") +
@@ -1283,6 +1356,14 @@ bool BandController::cancel()
 {
     const bool automatic = m_last.reason == QLatin1String("window");
     bool cancelled = QFile::remove(requestPath());
+    // The request is written before the helper starts, so one that is gone
+    // has been taken by it and the watch is about to power off.
+    if (m_entering && !cancelled)
+        return false;
+    if (m_idleUntilBootMs > 0) {
+        m_idleUntilBootMs = 0;
+        cancelled = true;
+    }
     bool automaticEntry = false;
     if (m_entering) {
         endEntering();
@@ -1376,6 +1457,9 @@ QJsonObject BandController::toJson()
     object.insert(QStringLiteral("wake_minute"), m_policy.wakeMinute);
     object.insert(QStringLiteral("min_battery_percent"),
                   m_policy.minBatteryPercent);
+    object.insert(QStringLiteral("heart_rate"), m_policy.heartRate);
+    object.insert(QStringLiteral("heart_rate_supported"),
+                  heartRateSupported());
     object.insert(QStringLiteral("state"), stateName(m_state));
     object.insert(QStringLiteral("next_entry_epoch"),
                   static_cast<double>(nextEntryMs / 1000));
@@ -1402,6 +1486,7 @@ void BandController::publish()
     object.insert(QStringLiteral("wake_minute"), m_policy.wakeMinute);
     object.insert(QStringLiteral("min_battery_percent"),
                   m_policy.minBatteryPercent);
+    object.insert(QStringLiteral("heart_rate"), m_policy.heartRate);
     object.insert(QStringLiteral("state"), stateName(shown));
     object.insert(QStringLiteral("wake"),
                   static_cast<double>(m_last.wakeEpoch));

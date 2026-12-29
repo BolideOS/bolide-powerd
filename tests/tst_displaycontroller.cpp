@@ -517,7 +517,17 @@ void TestDisplayController::physicalButtonTogglesNativeDisplay()
 
     QSignalSpy blanked(
         &controller, &DisplayController::physicalButtonBlankedDisplay);
+    bool boostedBeforeBackend = false;
+    int boosts = 0;
+    connect(&controller, &DisplayController::displayOnRequested, [&]() {
+        ++boosts;
+        boostedBeforeBackend = native.nextPending(
+            FakeMceDisplayAdapter::Kind::DisplaySet) == 0;
+    });
     QVERIFY(controller.handlePhysicalButtonInput(1000000, 1005000));
+    // The CPU boost fires before the renderer is asked to light the panel.
+    QCOMPARE(boosts, 1);
+    QVERIFY(boostedBeforeBackend);
     // A press that wakes the display is not a blanking press.
     QCOMPARE(blanked.count(), 0);
     const quint64 wake = native.nextPending(
@@ -549,6 +559,7 @@ void TestDisplayController::physicalButtonTogglesNativeDisplay()
             QStringLiteral("off"))) != 0,
         1000);
     QVERIFY(blank != 0);
+    QCOMPARE(boosts, 1);
 }
 
 void TestDisplayController::startNativeWithTouchActive()

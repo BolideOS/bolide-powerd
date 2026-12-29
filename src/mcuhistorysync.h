@@ -5,6 +5,7 @@
 
 #include <QObject>
 #include <QProcess>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
@@ -46,6 +47,7 @@ class McuHistorySync : public QObject
 
 public:
     explicit McuHistorySync(HealthStore *store, QObject *parent = nullptr);
+    ~McuHistorySync() override;
 
     void setProgram(const QString &path) { m_program = path; }
     void setMinIntervalSeconds(int seconds) { m_minIntervalS = seconds; }
@@ -54,6 +56,17 @@ public:
     void setEnabled(bool on) { m_enabled = on; }
     // A pull only starts while this returns true (BAND entry owns the MCU).
     void setGate(std::function<bool()> gate) { m_gate = std::move(gate); }
+    // Whether the user records this kind. What was recorded while it was off
+    // is never imported: the watermark moves past it.
+    void setKindFilter(std::function<bool(const QString &kind)> filter)
+    {
+        m_kindFilter = std::move(filter);
+    }
+    // Moves the watermarks of switched-off kinds now, so that switching one off
+    // and on again between two pulls still skips that period.
+    void applyKindFilter();
+    // Stops a running pull without counting it as a failure.
+    void abort();
 
     bool running() const { return m_running; }
     qint64 lastSuccessMs() const { return m_lastSuccessMs; }
@@ -83,6 +96,9 @@ private:
     void startProcess();
     void jobFailed(const QString &why, bool retryable);
     void finish(bool ok);
+    void stopProcess();
+    // True when this kind's history up to toSec must not be imported.
+    bool skipPeriod(const QString &kind, qint64 toSec);
     static QString watermarkCategory(const QString &kind);
 
     HealthStore *m_store;
@@ -103,6 +119,8 @@ private:
     bool m_lastFailed = false;
     bool m_enabled = true;
     std::function<bool()> m_gate;
+    std::function<bool(const QString &kind)> m_kindFilter;
+    QSet<QString> m_offKinds;
 };
 
 #endif // MCUHISTORYSYNC_H

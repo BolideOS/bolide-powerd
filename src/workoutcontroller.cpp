@@ -158,6 +158,17 @@ WorkoutController::WorkoutController(
             if (m_active || !m_sessionId.isEmpty())
                 recordFault(sensor, error);
         });
+        // A High workout asks for 1 Hz heart rate; the heartbeat alone would
+        // keep only one reading per tick.
+        connect(m_sensors, &SensorController::heartRateReadingAvailable,
+                this, [this](const SensorController::SensorReading &reading) {
+            if (m_active && !m_paused && reading.valid &&
+                m_policy.heartRateRequired &&
+                m_policy.heartRateMovingMs <= 1000) {
+                collectHeartRateMetric(
+                    reading, QDateTime::currentMSecsSinceEpoch());
+            }
+        });
     }
 }
 
@@ -210,8 +221,12 @@ WorkoutController::SamplingPolicy WorkoutController::samplingPolicy(
 
     policy.heartRateRequired =
         profile.sensors.heart_rate != SensorMode::Off;
+    // "High" records continuously during a workout; its 60 s interval is for
+    // all-day monitoring. Lower modes keep their battery-saving interval.
     policy.heartRateMovingMs =
-        qMax(1000, heartRateInterval(profile.sensors.heart_rate));
+        profile.sensors.heart_rate == SensorMode::High
+            ? 1000
+            : qMax(1000, heartRateInterval(profile.sensors.heart_rate));
     policy.heartRateStationaryMs = policy.heartRateMovingMs;
     policy.gpsRequired = profile.sensors.gps != GpsMode::Off;
     policy.gpsMovingMs =

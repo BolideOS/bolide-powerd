@@ -157,12 +157,13 @@ public Q_SLOTS:
     // RTC alarm wakes the watch at the wake time. See the README for the
     // JSON schema, the request-file contract and the vetoes.
     QString GetBandSchedule();
-    // Partial update of enabled, bedtime_minute, wake_minute and
-    // min_battery_percent. False, with nothing changed, for anything else.
+    // Partial update of enabled, bedtime_minute, wake_minute,
+    // min_battery_percent and heart_rate. False, with nothing changed, for
+    // anything else.
     bool SetBandSchedule(const QString &json);
-    // Manual entry for the bench: "manual" or "manual:<seconds>". Same
-    // vetoes as the schedule, except the window length and the idle wait.
-    // Returns {"ok": bool, "detail": string}.
+    // Manual entry: "manual[:<seconds>]", or "idle[:<seconds>]" to turn the
+    // panel off first. Same vetoes as the schedule, except the window length
+    // and the idle wait. Returns {"ok": bool, "detail": string}.
     QString EnterBand(const QString &reason);
     // Withdraws a pending request or an entry that has not been committed.
     bool CancelBand();

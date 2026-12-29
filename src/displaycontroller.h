@@ -71,6 +71,8 @@ signals:
     void displayStateChanged(const QString &state);
     void displayKnownChanged(bool known);
     void physicalButtonBlankedDisplay();
+    // Emitted before the backend is asked to light the display.
+    void displayOnRequested();
 
 private slots:
     void onBackendAvailabilityChanged(bool available);

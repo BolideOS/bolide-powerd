@@ -344,6 +344,11 @@ int main(int argc, char *argv[])
     QObject::connect(
         &displayController, &DisplayController::displayStateChanged,
         &systemController, &SystemController::onDisplayStateChanged);
+    // On the single online core a wake takes over a second; boost before
+    // the renderer works, not after its first frame.
+    QObject::connect(
+        &displayController, &DisplayController::displayOnRequested,
+        &systemController, &SystemController::triggerScreenBoost);
     QObject::connect(
         &displayController, &DisplayController::displayStateChanged,
         &batteryMonitor, &BatteryMonitor::onDisplayStateChanged);
@@ -541,8 +546,14 @@ int main(int argc, char *argv[])
     bandProbes.displayOn = [&displayController] {
         return displayController.displayState() != QLatin1String("off");
     };
-    bandProbes.leaseActive = [&userLifecycle] {
-        return userLifecycle.nonAlarmLeaseActive();
+    bandProbes.leaseActive = [&userLifecycle, &displayController] {
+        // A lit screen is vetoed as display_on, and is where the user asks for
+        // BAND from: its UI demand is not also an activity. "settings" only
+        // bridges a profile write.
+        QStringList ignored{QStringLiteral("settings")};
+        if (displayController.displayState() != QLatin1String("off"))
+            ignored << QStringLiteral("ui");
+        return userLifecycle.nonAlarmLeaseActive(ignored);
     };
     bandProbes.chargerPresent = [&batteryMonitor] {
         return batteryMonitor.chargerConnected();
@@ -554,6 +565,9 @@ int main(int argc, char *argv[])
         return bandAlarms.info(nowEpoch);
     };
     band.setProbes(bandProbes);
+    band.setBlanker([&displayController] {
+        displayController.requestDisplayState(false);
+    });
     const auto bandChanged = [&band] { band.onEnvironmentChanged(); };
     QObject::connect(&displayController, &DisplayController::displayStateChanged,
                      &band, bandChanged, Qt::QueuedConnection);
@@ -674,8 +688,29 @@ int main(int argc, char *argv[])
     // an idle watch does no extra work.
     McuHistorySync mcuHistory(&healthStore);
     mcuHistory.setEnabled(false);
-    mcuHistory.setGate([&band] {
-        return band.state() != BandController::State::Entering;
+    // Not while unreadable settings leave what to record unknown: a pull
+    // then would skip everything for good.
+    mcuHistory.setGate([&band, &healthMonitor] {
+        return band.state() != BandController::State::Entering &&
+               healthMonitor.settingsReloadFault().isEmpty();
+    });
+    // The user's saved choice, not the power profile's: the MCU records on
+    // its own, and BAND has a heart-rate switch of its own.
+    mcuHistory.setKindFilter([&band, &healthMonitor](const QString &kind) {
+        const HealthSettings saved = healthMonitor.settings();
+        if (kind == QLatin1String("act"))
+            return saved.enabled && saved.steps.enabled;
+        if (kind == QLatin1String("hr"))
+            return (saved.enabled && saved.heartRate.enabled) ||
+                   band.policy().heartRate;
+        return saved.enabled;
+    });
+    QObject::connect(&healthMonitor, &HealthMonitor::settingsChanged,
+                     &mcuHistory, [&mcuHistory] { mcuHistory.applyKindFilter(); });
+    QObject::connect(&band, &BandController::changed, &mcuHistory,
+                     [&band, &mcuHistory] {
+        if (band.state() == BandController::State::Entering)
+            mcuHistory.abort();
     });
     dbusIface.setMcuHistorySync(&mcuHistory);
     QObject::connect(&displayController, &DisplayController::displayStateChanged,

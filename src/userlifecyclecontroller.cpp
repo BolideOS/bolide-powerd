@@ -743,11 +743,12 @@ bool UserLifecycleController::leasesClear(QString *vetoReason) const
     return true;
 }
 
-bool UserLifecycleController::nonAlarmLeaseActive() const
+bool UserLifecycleController::nonAlarmLeaseActive(
+    const QStringList &ignored) const
 {
     const QString alarm = QStringLiteral("alarm");
     for (auto it = m_demands.constBegin(); it != m_demands.constEnd(); ++it) {
-        if (it.key() != alarm && it.value())
+        if (it.key() != alarm && it.value() && !ignored.contains(it.key()))
             return true;
     }
     QDir dir(m_leaseDir);

@@ -217,11 +217,13 @@ private slots:
     void testPolicyValidation_data();
     void testPolicyValidation();
     void testPolicyPersistence();
+    void testHeartRate();
     void testMidWindowStart();
     void testPolicyChangeInWindow();
     void testManualEnter_data();
     void testManualEnter();
     void testManualVetoes();
+    void testIdleEntryWaitsForBlank();
     void testManualIgnoresWindowRules();
     void testCancel();
     void testCancelEntering();
@@ -742,10 +744,14 @@ void TestBandController::testJsonShape()
     QCOMPARE(object.keys(),
              (QStringList{"available", "bedtime_minute", "enabled",
                           "estimated_percent_per_hour_max",
-                          "estimated_percent_per_hour_min", "last",
+                          "estimated_percent_per_hour_min", "heart_rate",
+                          "heart_rate_supported", "last",
                           "min_battery_percent", "next_entry_epoch",
                           "next_wake_epoch", "state", "vetoes",
                           "wake_minute"}));
+    QCOMPARE(object.value(QStringLiteral("heart_rate")).toBool(), false);
+    QCOMPARE(object.value(QStringLiteral("heart_rate_supported")).toBool(),
+             false);
     QCOMPARE(object.value(QStringLiteral("enabled")).toBool(), false);
     QCOMPARE(object.value(QStringLiteral("bedtime_minute")).toInt(), 1380);
     QCOMPARE(object.value(QStringLiteral("wake_minute")).toInt(), 420);
@@ -1407,6 +1413,10 @@ void TestBandController::testPolicyValidation_data()
     QTest::newRow("daytime window")
         << QStringLiteral("{\"bedtime_minute\":780,\"wake_minute\":900}")
         << true << true;
+    QTest::newRow("heart rate on")
+        << QStringLiteral("{\"heart_rate\":true}") << true << true;
+    QTest::newRow("heart rate already off")
+        << QStringLiteral("{\"heart_rate\":false}") << true << false;
     QTest::newRow("empty object") << QStringLiteral("{}") << true << false;
     QTest::newRow("same values")
         << QStringLiteral("{\"enabled\":false,\"bedtime_minute\":1380}")
@@ -1432,6 +1442,10 @@ void TestBandController::testPolicyValidation_data()
         << QStringLiteral("{\"min_battery_percent\":4}") << false << false;
     QTest::newRow("battery too high")
         << QStringLiteral("{\"min_battery_percent\":91}") << false << false;
+    QTest::newRow("heart rate as a number")
+        << QStringLiteral("{\"heart_rate\":1}") << false << false;
+    QTest::newRow("heart rate as a string")
+        << QStringLiteral("{\"heart_rate\":\"true\"}") << false << false;
     QTest::newRow("unknown key") << QStringLiteral("{\"unknown\":1}")
                                  << false << false;
     QTest::newRow("internal key")
@@ -1468,6 +1482,7 @@ void TestBandController::testPolicyValidation()
         QCOMPARE(after.bedtimeMinute, before.bedtimeMinute);
         QCOMPARE(after.wakeMinute, before.wakeMinute);
         QCOMPARE(after.minBatteryPercent, before.minBatteryPercent);
+        QCOMPARE(after.heartRate, before.heartRate);
         QCOMPARE(rig.json(), shown);
         QVERIFY(!QFile::exists(rig.statePath));
         QCOMPARE(rig.windowTimer->armCalls, 0);
@@ -1494,6 +1509,7 @@ void TestBandController::testPolicyPersistence()
     QCOMPARE(policy.wakeMinute, 330);
     QCOMPARE(policy.minBatteryPercent, 20);
     QCOMPARE(policy.idleBeforeEnterS, 600);
+    QCOMPARE(policy.heartRate, false);
     const QJsonObject object = rig.json();
     QCOMPARE(object.value(QStringLiteral("bedtime_minute")).toInt(), 1320);
     QCOMPARE(object.value(QStringLiteral("wake_minute")).toInt(), 330);
@@ -1501,6 +1517,14 @@ void TestBandController::testPolicyPersistence()
     QCOMPARE(object.value(QStringLiteral("state")).toString(),
              QStringLiteral("armed"));
     QCOMPARE(rig.windowTimer->atMs, ms(QStringLiteral("2026-12-18T22:00:00")));
+
+    // The heart rate choice survives a restart on its own.
+    QVERIFY(rig.band->setSchedule(QStringLiteral("{\"heart_rate\":true}")));
+    rig.band = rig.makeController();
+    rig.band->start();
+    QCOMPARE(rig.band->policy().heartRate, true);
+    QCOMPARE(rig.band->policy().minBatteryPercent, 20);
+    QCOMPARE(rig.json().value(QStringLiteral("heart_rate")).toBool(), true);
 
     // The idle wait is not a setting, but a hand-edited file is honoured.
     QJsonObject edited =
@@ -1540,6 +1564,50 @@ void TestBandController::testPolicyPersistence()
     QCOMPARE(range.band->policy().bedtimeMinute, 1320);
     QCOMPARE(range.band->policy().minBatteryPercent, 10);
     QCOMPARE(range.band->policy().idleBeforeEnterS, 600);
+}
+
+void TestBandController::testHeartRate()
+{
+    // Without the proof marker a request does not mention heart rate and the
+    // toggle is not offered, whatever the policy says.
+    Rig plain;
+    plain.begin(true);
+    QVERIFY(plain.band->setSchedule(QStringLiteral("{\"heart_rate\":true}")));
+    QCOMPARE(plain.json().value(QStringLiteral("heart_rate_supported")).toBool(),
+             false);
+    plain.advance(600000);
+    plain.entryTimer->fire();
+    QCOMPARE(plain.launches, 1);
+    QVERIFY(!plain.request().contains(QStringLiteral("hr=")));
+
+    // With it, every request states the choice, on or off.
+    for (const bool on : {false, true}) {
+        Rig rig;
+        spit(rig.paths.heartRateMarker, "");
+        rig.begin(true);
+        QVERIFY(rig.band->setSchedule(
+            QStringLiteral("{\"heart_rate\":%1}")
+                .arg(on ? "true" : "false")));
+        QCOMPARE(rig.json().value(QStringLiteral("heart_rate_supported"))
+                     .toBool(), true);
+        rig.advance(600000);
+        rig.entryTimer->fire();
+        QCOMPARE(rig.launches, 1);
+        QVERIFY2(rig.request().endsWith(
+                     QStringLiteral("reason=window\nhr=%1\n").arg(on ? 1 : 0)),
+                 qPrintable(rig.request()));
+    }
+
+    // Changing only the heart rate does not restart the idle wait.
+    Rig rig;
+    rig.begin(true);
+    const qint64 due = rig.entryTimer->atMs;
+    rig.advance(120000);
+    QSignalSpy spy(rig.band.get(), &BandController::changed);
+    QVERIFY(rig.band->setSchedule(QStringLiteral("{\"heart_rate\":true}")));
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(rig.entryTimer->atMs, due);
+    QCOMPARE(rig.band->state(), BandController::State::WaitingIdle);
 }
 
 void TestBandController::testMidWindowStart()
@@ -1608,9 +1676,9 @@ void TestBandController::testManualEnter_data()
     QTest::newRow("suffix") << QStringLiteral("manual:900") << true
                             << qint64(900);
     QTest::newRow("below the floor") << QStringLiteral("manual:10") << true
-                                     << qint64(240);
+                                     << qint64(300);
     QTest::newRow("at the floor") << QStringLiteral("manual:240") << true
-                                  << qint64(240);
+                                  << qint64(300);
     QTest::newRow("at the ceiling") << QStringLiteral("manual:25200") << true
                                     << qint64(25200);
     QTest::newRow("above the ceiling") << QStringLiteral("manual:99999")
@@ -1722,6 +1790,52 @@ void TestBandController::testManualVetoes()
     QCOMPARE(unset.band->enterBand(QStringLiteral("manual"))
                  .value(QStringLiteral("detail")).toString(),
              QStringLiteral("vetoes=rtc_invalid"));
+}
+
+void TestBandController::testIdleEntryWaitsForBlank()
+{
+    int blanks = 0;
+    const auto lit = [&blanks](Rig &rig) {
+        rig.beginNoState();
+        rig.band->setBlanker([&blanks] { ++blanks; });
+        rig.displayOn = true;
+        return rig.band->enterBand(QStringLiteral("idle:3600"));
+    };
+
+    Rig rig(QStringLiteral("2026-12-18T12:00:00"));
+    QCOMPARE(lit(rig).value(QStringLiteral("detail")).toString(),
+             QStringLiteral("waiting_display_off"));
+    QCOMPARE(blanks, 1);
+    rig.band->onEnvironmentChanged();
+    QCOMPARE(rig.launches, 0);
+    rig.displayOn = false;
+    rig.band->onEnvironmentChanged();
+    QCOMPARE(rig.launches, 1);
+    const qint64 now = rig.wallMs / 1000;
+    QVERIFY(rig.request().contains(
+        QStringLiteral("wake_epoch=%1\n").arg(now + 3600)));
+
+    // A panel that goes off late, or a cancel, drops the request.
+    Rig late;
+    lit(late);
+    late.advance(11000);
+    late.displayOn = false;
+    late.band->onEnvironmentChanged();
+    QCOMPARE(late.launches, 0);
+    Rig cancelled;
+    lit(cancelled);
+    QVERIFY(cancelled.band->cancel());
+    cancelled.displayOn = false;
+    cancelled.band->onEnvironmentChanged();
+    QCOMPARE(cancelled.launches, 0);
+
+    // Any other veto is reported and the panel is left alone.
+    blanks = 0;
+    Rig charging;
+    charging.charger = true;
+    QCOMPARE(lit(charging).value(QStringLiteral("detail")).toString(),
+             QStringLiteral("vetoes=charger,display_on"));
+    QCOMPARE(blanks, 0);
 }
 
 void TestBandController::testManualIgnoresWindowRules()
@@ -1841,6 +1955,16 @@ void TestBandController::testCancelEntering()
     QCOMPARE(rig.band->state(), BandController::State::Suppressed);
     QVERIFY(!rig.band->cancel());
     QCOMPARE(rig.launches, 1);
+
+    // Once the helper has taken the request, the watch is powering off.
+    Rig taken;
+    taken.beginNoState();
+    QVERIFY(taken.band->enterBand(QStringLiteral("manual"))
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(QFile::rename(taken.requestPath(),
+                          taken.requestPath() + QStringLiteral(".taken")));
+    QVERIFY(!taken.band->cancel());
+    QCOMPARE(taken.band->state(), BandController::State::Entering);
 }
 
 void TestBandController::testChangedSignal()

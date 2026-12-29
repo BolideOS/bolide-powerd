@@ -127,8 +127,8 @@ private:
     void persistInbox(const QString &category, const QJsonObject &msg);
 
     // ── Responses (DB-backed, no sensor side-effects) ────────────────────
-    QJsonObject buildHrResponse(qint64 sinceMs, qint64 toMs) const;
-    QJsonObject buildStepsResponse(qint64 sinceMs, qint64 toMs) const;
+    QJsonObject buildHrResponse(qint64 sinceMs, qint64 &toMs) const;
+    QJsonObject buildStepsResponse(qint64 sinceMs, qint64 &toMs) const;
     QJsonObject buildSleepResponse(qint64 sinceMs, qint64 toMs) const;
     QJsonObject buildMeasurementsResponse(qint64 sinceMs, qint64 toMs) const;
     QJsonObject buildWorkoutSessionsResponse(
@@ -166,8 +166,11 @@ private:
         qint64 toMs = 0;
         QString checksum;
         qint64 issuedAtMs = 0;
+        bool truncated = false;
     };
     QMap<QString, SyncRange> m_pendingSyncRanges;
+    // The phone took a response: late rows it covered are delivered.
+    void settleBackfill(const SyncRange &range);
 
     // Qt 5 exposes no negotiated MTU; allow for ATT (3) and framing (1)
     // overhead within the minimum MTU of 23 bytes.

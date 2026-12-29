@@ -586,7 +586,8 @@ static constexpr int HR_BURST_ATTEMPT_MS = 30 * 1000;
 static constexpr int HR_BURST_RETRY_DELAY_MS = 15 * 1000;
 static constexpr int HR_NO_CONTACT_CONFIRM_MS = 5 * 1000;
 static constexpr int HR_LEASE_TTL_MS = 60 * 1000;
-static constexpr int STEP_LEASE_TTL_MS = 30 * 60 * 1000;
+// Renewed on health wakes, which can be an hour apart.
+static constexpr int STEP_LEASE_TTL_MS = 3 * 60 * 60 * 1000;
 static constexpr int ACTIVITY_LEASE_TTL_MARGIN_MS = 5 * 1000;
 static constexpr int TEN_MINUTE_HR_WAKE_TIMEOUT_MS =
     HR_BURST_ATTEMPT_MS * 2 + HR_BURST_RETRY_DELAY_MS + 15 * 1000;
@@ -1615,6 +1616,7 @@ bool HealthMonitor::startMovementBurst()
         return false;
     }
 
+    m_movementClassifier.reset();
     m_movementBurstActive = true;
     m_movementFault.clear();
     m_movementBurstStartedMs = QDateTime::currentMSecsSinceEpoch();

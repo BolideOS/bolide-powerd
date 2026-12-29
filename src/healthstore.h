@@ -104,6 +104,13 @@ public:
 
     qint64 syncWatermark(const QString &category) const;
     bool setSyncWatermark(const QString &category, qint64 ackedTs);
+    // Data older than the phone's watermark that it still has to receive.
+    bool noteSyncBackfill(const QString &category, qint64 fromMs);
+    qint64 syncBackfill(const QString &category) const;
+    // Drops the mark once a response from sentFromMs, sent at sentAtMs, is
+    // acknowledged.
+    bool clearSyncBackfill(const QString &category, qint64 sentFromMs,
+                           qint64 sentAtMs);
 
     // ─── MCU history ─────────────────────────────────────────────────────
 

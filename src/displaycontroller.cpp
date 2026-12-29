@@ -537,6 +537,8 @@ QJsonObject DisplayController::state() const
                     (operation.type == OperationType::AcquireLease ||
                      (operation.type == OperationType::Display && operation.displayOn));
             });
+    // False when always-on, tilt and tap wake can't be configured.
+    result[QStringLiteral("input_policy_supported")] = supportsInputPolicy();
     result[QStringLiteral("fault")] =
         m_fault.isEmpty() ? m_unknownReason : m_fault;
     result[QStringLiteral("fault_retryable")] = m_faultRetryable;
@@ -1841,6 +1843,8 @@ void DisplayController::issueDisplayRequest(
             return;
         operation->pendingDisplayTarget = state;
     }
+    if (state == QLatin1String("on"))
+        emit displayOnRequested();
     const quint64 requestId = m_backend->requestDisplayState(
         state, operation->physicalInputMonotonicNs,
         operation->lifecycleRequestMonotonicNs);
