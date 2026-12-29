@@ -52,6 +52,10 @@ public:
     bool resumeWorkout();
     bool stopWorkout();
     bool recover(qint64 nowMs = 0);
+    void setWakeLockDirectory(const QString &directory)
+    {
+        m_wakeLockDirectory = directory;
+    }
 
     bool active() const { return m_active; }
     bool paused() const { return m_paused; }
@@ -147,6 +151,11 @@ private:
     QJsonArray recentWorkouts() const;
     QJsonObject appliedState() const;
     void publishState(bool force);
+    void syncWakeLock();
+    void releaseWakeLock();
+
+    QString m_wakeLockDirectory;
+    bool m_wakeLockHeld = false;
 
     QString m_sessionId;
     QString m_workoutType;
@@ -213,6 +222,8 @@ private:
     static constexpr int MAX_PENDING_SAMPLES = 2048;
     static constexpr qint64 DEFAULT_RECOVERY_MAX_AGE_MS =
         30 * 60 * 1000;
+    // Outlives a few missed heartbeats, but not a dead daemon.
+    static constexpr int WAKE_LOCK_TIMEOUT_MS = 30000;
 
     friend class TestWorkoutController;
 };

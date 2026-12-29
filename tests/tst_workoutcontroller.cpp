@@ -149,6 +149,7 @@ private slots:
     void testExactHikeProfileMapping();
     void testStartAndStopRestoreProfile();
     void testHighHeartRateWorkoutRecordsContinuously();
+    void testContinuousHeartRateHoldsWakeLock();
     void testRejectedStartRollsBackAllLeases();
     void testPendingRequiredLeaseRejectsStart();
     void testPauseReleasesHighPowerAndResumeReacquires();
@@ -227,6 +228,44 @@ void TestWorkoutController::testHighHeartRateWorkoutRecordsContinuously()
     QVERIFY(fixture.store.open());
     QCOMPARE(fixture.store.querySamples(
         QStringLiteral("hr"), 0, nowMs + 60000).size(), 3);
+}
+
+void TestWorkoutController::testContinuousHeartRateHoldsWakeLock()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto reset = [&dir](const char *name) {
+        QFile file(dir.filePath(QLatin1String(name)));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+    };
+    const auto read = [&dir](const char *name) {
+        QFile file(dir.filePath(QLatin1String(name)));
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    reset("wake_lock");
+    reset("wake_unlock");
+    WorkoutFixture fixture(dir.path());
+    fixture.workout.setWakeLockDirectory(dir.path());
+
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("outdoor_run")));
+    QVERIFY(read("wake_lock").startsWith("bolide-workout "));
+
+    QVERIFY(fixture.workout.pauseWorkout());
+    QCOMPARE(read("wake_unlock"), QByteArray("bolide-workout"));
+
+    reset("wake_lock");
+    reset("wake_unlock");
+    QVERIFY(fixture.workout.resumeWorkout());
+    QVERIFY(read("wake_lock").startsWith("bolide-workout "));
+    QVERIFY(fixture.workout.stopWorkout());
+    QCOMPARE(read("wake_unlock"), QByteArray("bolide-workout"));
+
+    // A hike samples slowly on purpose, so the watch may sleep between beats.
+    reset("wake_lock");
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("hike")));
+    fixture.workout.onHeartbeat();
+    QVERIFY(read("wake_lock").isEmpty());
+    QVERIFY(fixture.workout.stopWorkout());
 }
 
 void TestWorkoutController::testStartAndStopRestoreProfile()

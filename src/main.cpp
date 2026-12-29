@@ -481,6 +481,7 @@ int main(int argc, char *argv[])
         QStringLiteral("/usr/libexec/bolide-audio-activity"));
     wakeLeases.setBusConnection(bus);
     wakeLeases.setWakeLockDirectory(QStringLiteral("/sys/power"));
+    workoutController.setWakeLockDirectory(QStringLiteral("/sys/power"));
 
     // A radio the user switched on does not stay on for good: with nothing
     // connected or scanning (and, for Bluetooth, no audio lease) it goes off

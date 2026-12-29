@@ -1,6 +1,7 @@
 #include "workoutcontroller.h"
 
 #include "healthmonitor.h"
+#include "kernelwakelock.h"
 #include "profilemanager.h"
 #include "sensorcontroller.h"
 #include "sensorleasemanager.h"
@@ -19,6 +20,8 @@ const QString WorkoutController::kWorkoutCaller =
     QStringLiteral("bolide-powerd-workout");
 
 namespace {
+
+const char kWakeLockName[] = "bolide-workout";
 
 int heartRateInterval(SensorMode mode)
 {
@@ -174,6 +177,7 @@ WorkoutController::WorkoutController(
 
 WorkoutController::~WorkoutController()
 {
+    releaseWakeLock();
     const QString status =
         m_state.value(QStringLiteral("status")).toString();
     if (!m_active && status != QLatin1String("starting") &&
@@ -567,9 +571,41 @@ bool WorkoutController::completeVerifiedStart()
     m_startVerificationTimer.stop();
     if (!m_heartbeatTimer.isActive())
         m_heartbeatTimer.start();
+    syncWakeLock();
     emit workoutActiveChanged(true, m_workoutType);
     publishState(true);
     return true;
+}
+
+// Suspend would drop the once-a-second heart rate a High workout records.
+void WorkoutController::syncWakeLock()
+{
+    const bool wanted = m_active && !m_paused &&
+        m_state.value(QStringLiteral("status")).toString() ==
+            QLatin1String("active") &&
+        m_policy.heartRateRequired && m_policy.heartRateMovingMs <= 1000;
+    if (!wanted) {
+        releaseWakeLock();
+        return;
+    }
+    if (m_wakeLockDirectory.isEmpty())
+        return;
+    QString error;
+    if (KernelWakeLock::acquire(m_wakeLockDirectory, kWakeLockName,
+                                WAKE_LOCK_TIMEOUT_MS, &error))
+        m_wakeLockHeld = true;
+    else
+        qWarning() << "Workout wake lock not taken:" << error;
+}
+
+void WorkoutController::releaseWakeLock()
+{
+    if (!m_wakeLockHeld)
+        return;
+    m_wakeLockHeld = false;
+    QString error;
+    if (!KernelWakeLock::release(m_wakeLockDirectory, kWakeLockName, &error))
+        qWarning() << "Workout wake lock not released:" << error;
 }
 
 void WorkoutController::failStartVerification(const QString &reason)
@@ -726,6 +762,7 @@ bool WorkoutController::pauseWorkout()
         m_resumeTimestampMs = nowMs;
         return false;
     }
+    syncWakeLock();
     applySensorConfig(pausedSensorConfig(), true);
     if (m_pauseGraceMs <= 0)
         onPauseGraceElapsed();
@@ -824,6 +861,7 @@ bool WorkoutController::stopWorkout()
         QStringLiteral("completed");
     if (!persistTransition(QStringLiteral("stopping"), true, m_paused))
         return false;
+    syncWakeLock();
     applySensorConfig(pausedSensorConfig(), true);
     return retryStopTransition();
 }
@@ -951,6 +989,7 @@ void WorkoutController::onHeartbeat()
     }
     if (!m_active)
         return;
+    syncWakeLock();
     renewAndAdjustLeases();
     collectMetrics(nowMs);
     if (nowMs - m_lastPersistedMs >= PERSIST_INTERVAL_MS) {
