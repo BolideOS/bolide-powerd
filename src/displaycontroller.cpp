@@ -2065,11 +2065,14 @@ QString DisplayController::effectiveBlankPolicy(
 {
     const bool acquiring =
         operation.type == OperationType::AcquireLease;
-    if (anyLeaseExcept(operation.type ==
-                OperationType::ReleaseLease ||
-            operation.type == OperationType::ExpireLease
-                ? operation.leaseId : QString()) ||
-        acquiring)
+    // Without input policy (native renderer) leases only hold off the
+    // inactivity timer; there is no blank config to write.
+    if (supportsInputPolicy() &&
+        (anyLeaseExcept(operation.type ==
+                 OperationType::ReleaseLease ||
+             operation.type == OperationType::ExpireLease
+                 ? operation.leaseId : QString()) ||
+         acquiring))
         return QStringLiteral("inhibit");
     if (operation.type == OperationType::Policy &&
         operation.policy.hasBlank)

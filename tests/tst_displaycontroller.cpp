@@ -339,6 +339,7 @@ private slots:
     void initialNativeOnDoesNotArmInactivity();
     void nativeFailedBlankIsRetriedUntilPanelIsOff();
     void nativeInactivityTimerSurvivesQueuedForeignOperation();
+    void nativeProfileWithHeldLeaseNeedsNoBlankConfig();
     void blankWatchdogDoesNotBlankNeverArmedDisplay();
     void userInteractionExtendsArmedInactivity();
     void heldTouchContactDefersNativeInactivity();
@@ -1354,6 +1355,38 @@ void TestDisplayController::nativeFailedBlankIsRetriedUntilPanelIsOff()
                  .value(QStringLiteral("blank_owed")).toBool());
     QVERIFY(!m_display->diagnostics()
                  .value(QStringLiteral("blank_watchdog_active")).toBool());
+}
+
+void TestDisplayController::nativeProfileWithHeldLeaseNeedsNoBlankConfig()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    finishInitial(QStringLiteral("off"));
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+
+    QSignalSpy finished(m_display, &DisplayController::operationFinished);
+    const quint64 acquire = m_display->acquireInputLease(
+        QStringLiteral("app"), QStringLiteral("blanking-pause"), 60000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !resultFor(finished, acquire).isEmpty(), 1000);
+
+    SystemConfig balanced;
+    balanced.always_on_display = false;
+    balanced.tilt_to_wake = false;
+    QVERIFY(m_display->applyProfilePolicy(
+        balanced, QStringLiteral("balanced")) != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(
+        m_display->state()
+            .value(QStringLiteral("state_status")).toString(),
+        QStringLiteral("applied"), 1000);
+    QCOMPARE(m_display->state()
+                 .value(QStringLiteral("fault")).toString(), QString());
+    QCOMPARE(m_mce->nextPending(
+                 FakeMceDisplayAdapter::Kind::ConfigSet), quint64(0));
 }
 
 void TestDisplayController::
