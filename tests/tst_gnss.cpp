@@ -27,6 +27,7 @@ private slots:
     void testNoSignalRestsLongerEachTime();
     void testFailedReceiverIsRetried();
     void testTurnedOnAgainWhileStopping();
+    void testStopWaitsForTheReceiverToSleep();
 
     void testDistanceIgnoresWanderAndJumps();
     void testInterruptedTrackDoesNotCount();
@@ -151,6 +152,34 @@ void TestGnssReceiver::testTurnedOnAgainWhileStopping()
     QTRY_COMPARE(fixes.count(), 2);
     QCOMPARE(starts(), 2);
     QCOMPARE(faults.count(), 0);
+}
+
+void TestGnssReceiver::testStopWaitsForTheReceiverToSleep()
+{
+    const QByteArray sleepy = "trap 'echo x >> " +
+        m_dir->filePath(QStringLiteral("hurried")).toLocal8Bit() +
+        "; exit 0' TERM\ncat >/dev/null\nsleep 1 & wait\n";
+    GnssReceiver receiver;
+    prepare(&receiver, "echo 'fix 46.85 -121.76 1024.5 6 0'\n", sleepy);
+    QSignalSpy fixes(&receiver, &GnssReceiver::fix);
+    receiver.setInterval(1000);
+    QTRY_COMPARE(fixes.count(), 1);
+    receiver.setInterval(0);
+    QTest::qWait(300);
+    QVERIFY(receiver.running());
+    QVERIFY(content("wake_unlock").isEmpty());
+    QTRY_VERIFY(!receiver.running());
+    QCOMPARE(content("wake_unlock"), QByteArray("bolide-gnss"));
+    QVERIFY(content("hurried").isEmpty());
+
+    // Wanted again before it sleeps: no need to wait for that.
+    receiver.setInterval(1000);
+    QTRY_COMPARE(fixes.count(), 2);
+    receiver.setInterval(0);
+    QTest::qWait(100);
+    receiver.setInterval(1000);
+    QTRY_COMPARE(fixes.count(), 3);
+    QCOMPARE(content("hurried").count('x'), 1);
 }
 
 // One degree of latitude is 111195 m on the sphere used.

@@ -11,7 +11,9 @@ namespace {
 const char kWakeLockName[] = "bolide-gnss";
 constexpr int kMaxRestMs = 10 * 60 * 1000;
 constexpr int kMaxRetryMs = 5 * 60 * 1000;
-constexpr int kStopTimeoutMs = 5000;
+// The helper waits for the receiver to fall asleep, which takes ten seconds.
+// Killing it earlier leaves the receiver on.
+constexpr int kStopTimeoutMs = 60000;
 constexpr int kWakeLockMs = 30000;
 constexpr double kGoodAccuracyM = 15.0;
 }
@@ -50,8 +52,8 @@ GnssReceiver::~GnssReceiver()
 {
     m_process.disconnect(this);
     if (running()) {
-        m_process.closeWriteChannel();
-        if (!m_process.waitForFinished(2000)) {
+        m_process.terminate();
+        if (!m_process.waitForFinished(4000)) {
             m_process.kill();
             m_process.waitForFinished(1000);
         }
@@ -94,8 +96,11 @@ void GnssReceiver::begin()
         m_searchTimer.start(m_hadFix ? m_searchLimitMs : m_firstSearchLimitMs);
     holdAwake();
     // A session that is stopping starts again from onFinished().
-    if (running())
+    if (running()) {
+        if (m_stopping)
+            m_process.terminate();
         return;
+    }
     m_stopping = false;
     m_buffer.clear();
     m_process.start(m_program, QStringList());
@@ -176,6 +181,7 @@ void GnssReceiver::requestStop()
     if (m_stopping)
         return;
     m_stopping = true;
+    holdAwake();
     m_process.closeWriteChannel();
     m_killTimer.start(kStopTimeoutMs);
 }
