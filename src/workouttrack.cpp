@@ -10,6 +10,7 @@ constexpr double kMaxAccuracyM = 50.0;
 constexpr double kMinStepM = 5.0;
 constexpr double kMinPaceDistanceM = 10.0;
 constexpr qint64 kPaceWindowMs = 30000;
+constexpr int kMaxHeights = 120;
 
 double distanceBetween(double latitude1, double longitude1,
                        double latitude2, double longitude2)
@@ -100,11 +101,26 @@ double WorkoutTrack::addPressure(double pascal)
     if (!m_usesPressure) {
         m_usesPressure = true;
         m_hasAltitude = false;
+        m_heights.clear();
+        m_nextHeightMs = 0;
     }
     // Height above sea level in the standard atmosphere. Only differences
     // matter here, so today's sea level pressure does not.
     return climb(44330.0 * (1.0 - std::pow(pascal / 101325.0, 0.190295)),
                  0.5, 3.0);
+}
+
+void WorkoutTrack::recordHeight(qint64 timestampMs)
+{
+    if (!m_hasAltitude || timestampMs < m_nextHeightMs)
+        return;
+    m_heights.append(m_altitude);
+    if (m_heights.size() > kMaxHeights) {
+        for (int i = m_heights.size() - 2; i > 0; i -= 2)
+            m_heights.remove(i);
+        m_heightStepMs *= 2;
+    }
+    m_nextHeightMs = timestampMs + m_heightStepMs;
 }
 
 double WorkoutTrack::climb(double altitudeM, double smoothing, double step)

@@ -1448,6 +1448,7 @@ void WorkoutController::collectGpsMetric(
     addToMetric(QStringLiteral("distance_m"), moved);
     addToMetric(QStringLiteral("elevation_gain_m"),
                 m_track.addGpsAltitude(reading.altitude));
+    m_track.recordHeight(observedAtMs);
     m_metrics[QStringLiteral("current_pace")] = m_track.paceSecondsPerKm();
     m_metrics[QStringLiteral("speed_mps")] = m_track.speedMps();
     // Cycling moves without steps.
@@ -1517,6 +1518,7 @@ void WorkoutController::collectBarometerMetric(
     m_metrics[QStringLiteral("pressure_pa")] = reading.value;
     addToMetric(QStringLiteral("elevation_gain_m"),
                 m_track.addPressure(reading.value));
+    m_track.recordHeight(reading.observedAtMs);
 
     HealthStore::Sample sample;
     sample.ts = reading.observedAtMs;
@@ -2152,6 +2154,12 @@ QJsonObject WorkoutController::stateForClient() const
     state[QStringLiteral("metrics")] = m_metrics;
     state[QStringLiteral("faults")] = m_faults;
     state[QStringLiteral("hr_history")] = heartRateHistory();
+    QJsonArray heights;
+    if (m_active) {
+        for (const double height : m_track.heights())
+            heights.append(qRound(height * 10) / 10.0);
+    }
+    state[QStringLiteral("elevation_history")] = heights;
     QJsonObject samples;
     samples[QStringLiteral("heart_rate")] =
         state.value(QStringLiteral("hr_history"));

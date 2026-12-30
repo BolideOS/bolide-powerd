@@ -33,6 +33,7 @@ private slots:
     void testInterruptedTrackDoesNotCount();
     void testPaceFollowsTheLastHalfMinute();
     void testClimbNeedsARealRise();
+    void testHeightsCoverTheWholeWorkout();
 
 private:
     // A stand-in for bolide-gnss: prints the lines, then waits for the end
@@ -256,6 +257,33 @@ void TestGnssReceiver::testClimbNeedsARealRise()
         climbed += track.addGpsAltitude(2000);
     }
     QVERIFY2(qAbs(climbed - 100) < 6, qPrintable(QString::number(climbed)));
+}
+
+void TestGnssReceiver::testHeightsCoverTheWholeWorkout()
+{
+    WorkoutTrack track;
+    track.start(12.0);
+    track.addGpsAltitude(0);
+    track.recordHeight(1000);
+    QVERIFY(track.heights().isEmpty());
+
+    // Two hours, 1 m up per second.
+    for (int second = 0; second <= 7200; ++second) {
+        track.addGpsAltitude(500 + second);
+        track.recordHeight(1000000 + second * 1000LL);
+    }
+    const QVector<double> heights = track.heights();
+    QVERIFY2(heights.size() > 60 && heights.size() <= 120,
+             qPrintable(QString::number(heights.size())));
+    QCOMPARE(heights.first(), 500.0);
+    QVERIFY(heights.last() > 7500);
+    QVERIFY(qAbs(heights.at(heights.size() / 2) - 4100) < 200);
+
+    // Pressure heights have another zero, so the two are never mixed.
+    track.addPressure(95000);
+    track.recordHeight(9000000);
+    QCOMPARE(track.heights().size(), 1);
+    QVERIFY(track.heights().first() < 600);
 }
 
 QTEST_GUILESS_MAIN(TestGnssReceiver)

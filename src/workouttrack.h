@@ -24,6 +24,10 @@ public:
     double addGpsAltitude(double altitudeM);
     double addPressure(double pascal);
 
+    // Heights in metres, evenly spread over the workout so far.
+    void recordHeight(qint64 timestampMs);
+    const QVector<double> &heights() const { return m_heights; }
+
     // Over the last half minute; 0 while standing still.
     double paceSecondsPerKm() const { return m_paceSecondsPerKm; }
     double speedMps() const
@@ -50,6 +54,9 @@ private:
     bool m_hasAltitude = false;
     double m_altitude = 0;
     double m_lowPoint = 0;
+    QVector<double> m_heights;
+    qint64 m_heightStepMs = 5000;
+    qint64 m_nextHeightMs = 0;
 };
 
 #endif // WORKOUTTRACK_H
