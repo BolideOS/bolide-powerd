@@ -154,9 +154,10 @@ private:
         // Set by the grace timer so a millisecond-rounding early fire does
         // not push the blank to the next one-second retry.
         bool physicalGraceExpired = false;
-        // A physical-off op clears the touch controller's easy-wake flag
-        // in-process once, before the blank (the IC ignores the write after
-        // it sleeps with the panel). touchStopRequested marks that the
+        // An off op clears the touch controller's easy-wake flag in-process
+        // once, before the blank (the IC ignores the write after it sleeps
+        // with the panel), so the panel need not wait for the subsystem stop
+        // job. touchStopRequested marks that the
         // subsystem stop job was queued; the op ends only after it applies.
         bool touchQuiesceTried = false;
         bool touchQuiesced = false;
@@ -210,9 +211,10 @@ private:
     void beginNextOperation();
     void continueWork();
     void continueOperation(const Operation &operation);
-    void continuePhysicalOff(const Operation &operation);
-    bool wakeWaitingBehindPhysicalOff() const;
-    bool physicalOffCurrent() const;
+    void continueDarkFirstOff(const Operation &operation);
+    bool wakeWaitingBehindDarkFirstOff() const;
+    bool darkFirstOffCurrent() const;
+    bool tryTouchQuiesce(Operation *op);
     void completeCurrentOperation(
         const QJsonObject &extra = QJsonObject());
     void failCurrentOperation(

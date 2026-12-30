@@ -372,6 +372,8 @@ private slots:
     void physicalOffQuiescesTouchBeforeBlankAndWaitsForStop();
     void physicalOffWithoutQuiesceKeepsGraceAndWaitsForStop();
     void physicalOffWithInactiveTouchSkipsQuiesce();
+    void requestedAndInactivityOffGoDarkBeforeTouchStop_data();
+    void requestedAndInactivityOffGoDarkBeforeTouchStop();
     void wakeDuringTouchStopRestoresTouch();
     void wakeBeforeTouchStopStartsWaitsForStop();
     void touchQuiesceClearsEasyWakeOnlyWhenSafe();
@@ -723,6 +725,48 @@ void TestDisplayController::physicalOffWithInactiveTouchSkipsQuiesce()
         FakeMceDisplayAdapter::Kind::DisplaySet,
         QStringLiteral("off")) != 0);
     QCOMPARE(quiesceCalls, 0);
+}
+
+void TestDisplayController::requestedAndInactivityOffGoDarkBeforeTouchStop_data()
+{
+    QTest::addColumn<bool>("inactivity");
+    QTest::newRow("requested") << false;
+    QTest::newRow("inactivity") << true;
+}
+
+void TestDisplayController::requestedAndInactivityOffGoDarkBeforeTouchStop()
+{
+    QFETCH(bool, inactivity);
+    startNativeWithTouchActive();
+    m_display->m_touchQuiesce = [](QString *) { return true; };
+    m_runner->holdStop = true;
+
+    if (inactivity) {
+        m_display->m_nativeInactivityTimer.stop();
+        m_display->onNativeInactivityTimeout();
+    } else {
+        m_display->requestDisplayState(false);
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(
+        m_mce->nextPending(
+            FakeMceDisplayAdapter::Kind::DisplaySet,
+            QStringLiteral("off")) != 0,
+        1000);
+    QCOMPARE(m_runner->touchStops, 0);
+
+    // Easy-wake is already cleared: a late touch must not keep the panel on.
+    m_display->noteUserInteraction();
+    finishBlank();
+    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStops > 0, 1000);
+    QVERIFY(m_display->m_currentOperationId != 0);
+    QVERIFY(m_display->state()
+                .value(QStringLiteral("fault")).toString().isEmpty());
+
+    m_runner->holdStop = false;
+    m_runner->setTouchInactive();
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 3000);
+    QVERIFY(m_display->touchStateApplied(false));
+    QVERIFY(!m_display->displayOn());
 }
 
 void TestDisplayController::wakeDuringTouchStopRestoresTouch()
