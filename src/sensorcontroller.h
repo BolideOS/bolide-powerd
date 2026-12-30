@@ -128,6 +128,7 @@ signals:
     void stepCountReadingAvailable(const SensorReading &reading);
     void accelerometerReadingAvailable(
         const SensorReading &reading);
+    void gpsReadingAvailable(const SensorReading &reading);
     void sensorError(const QString &sensorName, const QString &error);
     void backendChanged(const QString &backendName);
     void discoveryFinished(bool available);

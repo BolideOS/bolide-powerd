@@ -949,9 +949,14 @@ Map workout types to profiles so you can switch with one tap:
 }
 ```
 
-The fitness workout settings let the user pick any profile per workout type
-(`SetWorkoutProfile`). A saved choice is never replaced; the canonical mapping
+Settings and the fitness app let the user pick a profile per workout type
+(`SetWorkoutProfile`) from `GetWorkoutProfileChoices`: a short list from Normal
+to Outdoor with the heart-rate and GPS interval each one runs, followed by any
+other profile already in use and any the user made. A saved choice is never replaced; the canonical mapping
 only fills types that have none.
+
+A workout whose profile has heart rate off (Normal) keeps the everyday
+measurements running. Any other workout replaces them with its own.
 
 Workout identifiers are exact. `hike` is mapped to `hike_balanced`; powerd does
 not normalize `hike` to `hiking` or accept `hiking` as an alias.
@@ -1210,7 +1215,7 @@ fitness UI and its process lifetime are not consulted for liveness.
     "provenance": {
       "heart_rate": "sensor_controller_quality_sample",
       "steps": "hardware_step_counter",
-      "gps": "geoclue2",
+      "gps": "gnss_hal",
       "gps_position_exposed": true,
       "gps_verified": true,
       "barometer": "sensorfw",
@@ -1444,13 +1449,14 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `StartWorkout` | `type: string` | `bool` | Start workout, switches to mapped profile |
 | `PauseWorkout` | none | `bool` | Persist pause, then release HR/GPS/barometer after the grace interval |
 | `ResumeWorkout` | none | `bool` | Reacquire and verify workout leases before resuming |
-| `StopWorkout` | none | `bool` | End workout, go back to previous profile |
+| `StopWorkout` | none | `bool` | End workout, go back to previous profile. True once the end is saved; the state reads `stopping` until the sensors are off |
 | `GetWorkoutState` | none | JSON string | Authoritative state, metrics, samples, faults and history |
 | `GetRecentWorkouts` | `limit: int` | JSON array string | Completed workouts, with the limit clamped to 1..500 |
 | `GetWorkout` | `sessionId: string` | JSON string | One persisted workout plus bounded grouped samples |
 | `ImportWorkout` | `envelopeJson: string` | JSON string | Idempotently persist a completed companion workout, including schema-v2 manifest/append chunks |
 | `GetWorkoutSamples` | `sessionId, offset, limit` | JSON string | Page exact imported samples in source order, at most 500 per reply |
 | `GetWorkoutProfiles` | none | JSON string | Get workout-to-profile mapping |
+| `GetWorkoutProfileChoices` | none | JSON string | Profiles to offer for a workout, with `id`, `name`, `description`, `heart_rate_ms` and `gps_ms` (0 = off) |
 | `SetWorkoutProfile` | `type, id: string` | `bool` | Map a workout type to a profile |
 | `GetBatteryHistory` | `hours: int` | JSON string | Atomic history with `timestamp`, `level`, `charging`, `charger_connected`, `screen_on`, `workout_active` and profile |
 | `GetBatteryPrediction` | none | JSON string | Drain rate and time remaining estimate |
@@ -1837,9 +1843,9 @@ This is a first version. It works but there are things to fix:
 - **Beluga qualification**: SensorFW, step-counter continuity, HR contact quality
   and 300/435 mAh fuel-gauge agreement require on-device runs. They are exposed
   as diagnostics/fault states rather than simulated success.
-- **Beluga antenna/accuracy/contact gate**: powerd now reads GeoClue2
-  `LocationUpdated` positions and SensorFW pressure, persists only validated
-  samples, and reports explicit readback faults/verification state. The physical
+- **Beluga antenna/accuracy/contact gate**: powerd reads positions
+  from the Android GNSS HAL (through the `bolide-gnss` helper) and SensorFW
+  pressure, persists only validated samples, and reports explicit readback faults/verification state. The physical
   Beluga GNSS antenna/provider/fix accuracy and wearable HR contact gates still
   require on-device qualification.
 

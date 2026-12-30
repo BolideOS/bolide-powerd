@@ -12,6 +12,7 @@
 #include "healthstore.h"
 #include "profilemodel.h"
 #include "sensorcontroller.h"
+#include "workouttrack.h"
 
 class HealthMonitor;
 class ProfileManager;
@@ -61,6 +62,9 @@ public:
     bool paused() const { return m_paused; }
     QString stateJson() const;
     QJsonObject state() const;
+    // The power profiles worth offering for a workout, best known first, with
+    // the sensors each one runs: {id, name, description, heart_rate_ms, gps_ms}.
+    QJsonArray profileChoices() const;
 
 signals:
     void workoutStateChanged(const QString &stateJson);
@@ -130,6 +134,7 @@ private:
         const QString &sensorName,
         const SensorController::SensorReading &reading,
         SourceCursor *cursor);
+    void addToMetric(const QString &name, double amount);
     void appendSample(const HealthStore::Sample &sample);
     bool flushSamples();
 
@@ -180,6 +185,7 @@ private:
     quint64 m_lastHeartRateBackendGeneration;
     quint64 m_lastHeartRateSessionMarker;
     quint64 m_lastHeartRateSequence;
+    WorkoutTrack m_track;
     SourceCursor m_gpsCursor;
     SourceCursor m_barometerCursor;
     bool m_gpsVerified;
@@ -224,6 +230,7 @@ private:
         30 * 60 * 1000;
     // Outlives a few missed heartbeats, but not a dead daemon.
     static constexpr int WAKE_LOCK_TIMEOUT_MS = 30000;
+    static constexpr int STOP_WAKE_LOCK_LIMIT_MS = 60000;
 
     friend class TestWorkoutController;
 };

@@ -13,6 +13,7 @@
 #include "subsystemcontroller.h"
 #include "subsystempolicy.h"
 #include "workoutcontroller.h"
+#include "dbusinterface.h"
 
 class WorkoutSubsystemRunner : public SubsystemCommandRunner
 {
@@ -149,6 +150,10 @@ private slots:
     void testExactHikeProfileMapping();
     void testStartAndStopRestoreProfile();
     void testHighHeartRateWorkoutRecordsContinuously();
+    void testNormalWorkoutKeepsEverydayHeartRate();
+    void testProfileChoicesDescribeTheirSensors();
+    void testRequestsAreAcceptedDuringATransition();
+    void testStopEndsTheWorkoutBeforeTheSensorsAreOff();
     void testContinuousHeartRateHoldsWakeLock();
     void testRejectedStartRollsBackAllLeases();
     void testPendingRequiredLeaseRejectsStart();
@@ -163,6 +168,8 @@ private slots:
     void testPermanentSubsystemFailureFailsStartImmediately();
     void testMissingGnssProviderFailsGpsWorkoutButNotProfile();
     void testWorkoutPersistsGpsAndBarometerSamples();
+    void testGpsFixesAddUpToDistance();
+    void testHikeFollowsItsProfile();
     void testUnavailableReadbackNeverClaimsVerification();
     void testDbusXmlContract();
 };
@@ -228,6 +235,155 @@ void TestWorkoutController::testHighHeartRateWorkoutRecordsContinuously()
     QVERIFY(fixture.store.open());
     QCOMPARE(fixture.store.querySamples(
         QStringLiteral("hr"), 0, nowMs + 60000).size(), 3);
+}
+
+void TestWorkoutController::testNormalWorkoutKeepsEverydayHeartRate()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    WorkoutFixture fixture(dir.path());
+    QVERIFY(fixture.profiles.setWorkoutProfile(
+        QStringLiteral("other"), QStringLiteral("week")));
+
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("other")));
+    QTRY_VERIFY(fixture.workout.state().value(
+        QStringLiteral("active")).toBool());
+    QVERIFY(!fixture.health.m_workoutActive);
+    QVERIFY(fixture.workout.stopWorkout());
+
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("yoga")));
+    QVERIFY(fixture.health.m_workoutActive);
+    QVERIFY(fixture.workout.stopWorkout());
+    QVERIFY(!fixture.health.m_workoutActive);
+}
+
+void TestWorkoutController::testProfileChoicesDescribeTheirSensors()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    WorkoutFixture fixture(dir.path());
+    PowerProfile custom =
+        fixture.profiles.profile(QStringLiteral("health_outdoor"));
+    custom.id = QStringLiteral("mine");
+    custom.name = QStringLiteral("Mine");
+    custom.builtin = false;
+    custom.sensors.gps = GpsMode::Off;
+    QVERIFY(fixture.profiles.addProfile(custom));
+    QVERIFY(fixture.profiles.setWorkoutProfile(
+        QStringLiteral("other"), QStringLiteral("steps_only")));
+
+    QStringList ids;
+    QMap<QString, QJsonObject> choices;
+    for (const QJsonValue &value : fixture.workout.profileChoices()) {
+        const QJsonObject choice = value.toObject();
+        ids << choice.value(QStringLiteral("id")).toString();
+        choices[ids.last()] = choice;
+    }
+    QCOMPARE(ids, (QStringList{
+        QStringLiteral("week"), QStringLiteral("health_indoor"),
+        QStringLiteral("health_outdoor"), QStringLiteral("hike_balanced"),
+        QStringLiteral("ultra_saver_outdoor"),
+        QStringLiteral("performance_outdoor"),
+        QStringLiteral("steps_only"), QStringLiteral("mine")}));
+    const auto ms = [&](const char *id, const char *sensor) {
+        return choices.value(QLatin1String(id))
+            .value(QLatin1String(sensor)).toInt(-1);
+    };
+    QCOMPARE(ms("week", "heart_rate_ms"), 0);
+    QCOMPARE(ms("week", "gps_ms"), 0);
+    QCOMPARE(ms("health_indoor", "heart_rate_ms"), 1000);
+    QCOMPARE(ms("health_indoor", "gps_ms"), 0);
+    QCOMPARE(ms("health_outdoor", "gps_ms"), 1000);
+    QCOMPARE(ms("hike_balanced", "heart_rate_ms"), 15000);
+    QCOMPARE(ms("hike_balanced", "gps_ms"), 60000);
+    QCOMPARE(ms("mine", "gps_ms"), 0);
+}
+
+// A tap must not fail because some subsystem happens to be starting.
+void TestWorkoutController::testRequestsAreAcceptedDuringATransition()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    WorkoutFixture fixture(dir.path(), false, true);
+    DBusInterface dbus(
+        &fixture.profiles, nullptr, &fixture.health, &fixture.store,
+        &fixture.leases, &fixture.subsystems, &fixture.workout);
+    const auto startTransition = [&](const char *subsystem) {
+        QVERIFY(fixture.subsystems.requestRequirements(
+            QStringLiteral("test"), {QString::fromLatin1(subsystem)},
+            QStringLiteral("test")));
+        QTRY_VERIFY(fixture.subsystems.isTransitioning());
+    };
+
+    startTransition("wifi");
+    QVERIFY(dbus.SetActiveProfile(QStringLiteral("steps_only")));
+    QCOMPARE(dbus.GetActiveProfile(), QStringLiteral("steps_only"));
+    QTRY_VERIFY(!fixture.subsystems.isTransitioning());
+
+    startTransition("audio");
+    QVERIFY(dbus.StartWorkout(QStringLiteral("yoga")));
+    QTRY_VERIFY(fixture.workout.state().value(
+        QStringLiteral("active")).toBool());
+}
+
+void TestWorkoutController::testStopEndsTheWorkoutBeforeTheSensorsAreOff()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto reset = [&dir](const char *name) {
+        QFile file(dir.filePath(QLatin1String(name)));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+    };
+    const auto size = [&dir](const char *name) {
+        return QFileInfo(dir.filePath(QLatin1String(name))).size();
+    };
+    reset("wake_lock");
+    reset("wake_unlock");
+    WorkoutFixture fixture(dir.path(), false, true);
+    fixture.workout.setWakeLockDirectory(dir.path());
+    DBusInterface dbus(
+        &fixture.profiles, nullptr, &fixture.health, &fixture.store,
+        &fixture.leases, &fixture.subsystems, &fixture.workout);
+    const auto status = [&] {
+        return fixture.workout.state().value(
+            QStringLiteral("status")).toString();
+    };
+    fixture.profiles.setActiveProfile(QStringLiteral("smartwatch_indoor"));
+
+    // A hike only needs the wake lock while it starts and stops.
+    QVERIFY(dbus.StartWorkout(QStringLiteral("hike")));
+    QCOMPARE(status(), QStringLiteral("starting"));
+    QVERIFY(size("wake_lock") > 0);
+    QTRY_COMPARE(status(), QStringLiteral("active"));
+    QVERIFY(size("wake_unlock") > 0);
+
+    reset("wake_lock");
+    reset("wake_unlock");
+    QVERIFY(dbus.StopWorkout());
+    QCOMPARE(status(), QStringLiteral("stopping"));
+    QVERIFY(size("wake_lock") > 0);
+    const QJsonValue elapsed =
+        fixture.workout.state().value(QStringLiteral("elapsed_ms"));
+    const QJsonValue ended =
+        fixture.workout.m_state.value(QStringLiteral("end_timestamp_ms"));
+    QTRY_COMPARE(status(), QStringLiteral("completed"));
+    QVERIFY(size("wake_unlock") > 0);
+    QCOMPARE(fixture.workout.state().value(
+        QStringLiteral("elapsed_ms")), elapsed);
+    QCOMPARE(fixture.workout.m_state.value(
+        QStringLiteral("end_timestamp_ms")), ended);
+    QCOMPARE(fixture.profiles.activeProfileId(),
+             QStringLiteral("smartwatch_indoor"));
+
+    // Stop also works before the sensors have come up.
+    QVERIFY(dbus.StartWorkout(QStringLiteral("hike")));
+    QCOMPARE(status(), QStringLiteral("starting"));
+    QVERIFY(dbus.StopWorkout());
+    QVERIFY(!fixture.workout.active());
+    QTRY_VERIFY(!fixture.subsystems.isTransitioning());
+    QCOMPARE(status(), QStringLiteral("failed"));
+    QCOMPARE(fixture.profiles.activeProfileId(),
+             QStringLiteral("smartwatch_indoor"));
 }
 
 void TestWorkoutController::testContinuousHeartRateHoldsWakeLock()
@@ -749,11 +905,11 @@ void TestWorkoutController::testWorkoutPersistsGpsAndBarometerSamples()
     fixture.sensors.gps.sequence = 1;
     fixture.sensors.gps.backendGeneration = 2;
     fixture.sensors.gps.sessionMarker = 3;
-    fixture.sensors.gps.source = QStringLiteral("geoclue2");
+    fixture.sensors.gps.source = QStringLiteral("gnss_hal");
     fixture.sensors.gps.sourceTimestampMs = observedAtMs - 250;
     fixture.sensors.gps.observedAtMs = observedAtMs;
     fixture.sensors.gps.timestampOrigin =
-        QStringLiteral("geoclue2_timestamp");
+        QStringLiteral("gnss_fix_received");
 
     fixture.sensors.barometer.valid = true;
     fixture.sensors.barometer.fresh = true;
@@ -790,7 +946,7 @@ void TestWorkoutController::testWorkoutPersistsGpsAndBarometerSamples()
     const QJsonObject gpsSample = gps.first().toObject();
     QCOMPARE(gpsSample.value(
                  QStringLiteral("source")).toString(),
-             QStringLiteral("geoclue2"));
+             QStringLiteral("gnss_hal"));
     QCOMPARE(gpsSample.value(
                  QStringLiteral("source_ts")).toVariant().toLongLong(),
              observedAtMs - 250);
@@ -840,6 +996,73 @@ void TestWorkoutController::testWorkoutPersistsGpsAndBarometerSamples()
     QVERIFY(fixture.workout.stopWorkout());
 }
 
+void TestWorkoutController::testGpsFixesAddUpToDistance()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    WorkoutFixture fixture(dir.path());
+    SensorController::SensorReading fix;
+    fix.valid = true;
+    fix.fresh = true;
+    fix.longitude = 7.0;
+    fix.accuracy = 5.0;
+    fix.quality = 0;
+    fix.sourceTimestampMs = QDateTime::currentMSecsSinceEpoch();
+    // Ten metres north every ten seconds.
+    int metres = 0;
+    const auto move = [&]() {
+        metres += 10;
+        fix.latitude = 46.0 + metres / 111195.0;
+        fix.sourceTimestampMs += 10000;
+        fix.observedAtMs = fix.sourceTimestampMs;
+        ++fix.sequence;
+        fixture.sensors.notifyGps(fix);
+    };
+    const auto metric = [&](const char *name) {
+        return fixture.workout.m_metrics.value(
+            QString::fromLatin1(name)).toDouble();
+    };
+
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("outdoor_run")));
+    for (int i = 0; i < 11; ++i)
+        move();
+    QVERIFY(qAbs(metric("distance_m") - 100) < 1);
+    QVERIFY(qAbs(metric("current_pace") - 1000) < 10);
+    int samples = 0;
+    for (const HealthStore::Sample &sample : fixture.workout.m_pendingSamples)
+        samples += sample.metric == QLatin1String("gps");
+    QCOMPARE(samples, 11);
+
+    // The way walked during a pause is not part of the workout.
+    QVERIFY(fixture.workout.pauseWorkout());
+    QCOMPARE(metric("current_pace"), 0.0);
+    for (int i = 0; i < 5; ++i)
+        move();
+    QVERIFY(fixture.workout.resumeWorkout());
+    move();
+    QVERIFY(qAbs(metric("distance_m") - 100) < 1);
+    move();
+    QVERIFY(qAbs(metric("distance_m") - 110) < 1);
+    QVERIFY(fixture.workout.stopWorkout());
+}
+
+void TestWorkoutController::testHikeFollowsItsProfile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    WorkoutFixture fixture(dir.path());
+    const auto policy = [&](const char *profile) {
+        return fixture.workout.samplingPolicy(
+            QStringLiteral("hike"),
+            fixture.profiles.profile(QString::fromLatin1(profile)));
+    };
+    QCOMPARE(policy("hike_balanced").gpsMovingMs, 60000);
+    QVERIFY(policy("health_outdoor").gpsRequired);
+    QCOMPARE(policy("health_outdoor").gpsMovingMs, 1000);
+    QVERIFY(!policy("health_indoor").gpsRequired);
+    QVERIFY(policy("health_indoor").heartRateRequired);
+}
+
 void TestWorkoutController::
     testUnavailableReadbackNeverClaimsVerification()
 {
@@ -868,7 +1091,7 @@ void TestWorkoutController::
     QVERIFY(!provenance.value(
         QStringLiteral("barometer_verified")).toBool());
     QCOMPARE(provenance.value(QStringLiteral("gps")).toString(),
-             QStringLiteral("geoclue2_readback_unavailable"));
+             QStringLiteral("gnss_readback_unavailable"));
     QCOMPARE(provenance.value(QStringLiteral("barometer")).toString(),
              QStringLiteral("sensorfw_readback_unavailable"));
 

@@ -72,6 +72,7 @@ public Q_SLOTS:
         const QString &sessionId, int offset, int limit);
     QString ImportWorkout(const QString &envelopeJson);
     QString GetWorkoutProfiles();
+    QString GetWorkoutProfileChoices();
     bool SetWorkoutProfile(const QString &workoutType, const QString &profileId);
 
     // Battery telemetry
@@ -243,7 +244,6 @@ private:
     const QDBusContext &dbusContext() const;
     bool calledFromDBus() const;
     QString requestCaller() const;
-    bool rejectIfTransitioning(const QString &operation);
     QString beginDisplayOperation(quint64 operationId);
     QString compactJson(const QJsonObject &object) const;
     QString audioLeaseUnavailable() const;

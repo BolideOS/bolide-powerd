@@ -6,12 +6,14 @@ set(POWERD_CORE_SOURCES
     subsystemcontroller.cpp
     subsystempolicy.cpp
     workoutcontroller.cpp
+    workouttrack.cpp
     userlifecyclecontroller.cpp
     sensorcontroller.cpp
     sensorcontrollerrouter.cpp
     sensorleasemanager.cpp
     audioleasemanager.cpp
     wakeleasemanager.cpp
+    gnssreceiver.cpp
     sensorfwbackend.cpp
     sysfsbackend.cpp
     radiocontroller.cpp
@@ -49,12 +51,14 @@ set(POWERD_CORE_HEADERS
     subsystemcontroller.h
     subsystempolicy.h
     workoutcontroller.h
+    workouttrack.h
     userlifecyclecontroller.h
     sensorcontroller.h
     sensorcontrollerrouter.h
     sensorleasemanager.h
     audioleasemanager.h
     wakeleasemanager.h
+    gnssreceiver.h
     sensorfwbackend.h
     sysfsbackend.h
     radiocontroller.h
@@ -115,6 +119,18 @@ add_executable(bolide-mcu-listen ${CMAKE_SOURCE_DIR}/tools/mcu/bolide_mcu_listen
 set_target_properties(bolide-mcu-listen PROPERTIES C_STANDARD 99)
 target_compile_options(bolide-mcu-listen PRIVATE -Wall -Wextra)
 install(TARGETS bolide-mcu-listen DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# Prints fixes from the Android GNSS HAL for GnssReceiver. Host builds without
+# libgbinder skip it.
+pkg_check_modules(GBINDER libgbinder glib-2.0)
+if(GBINDER_FOUND)
+    add_executable(bolide-gnss ${CMAKE_SOURCE_DIR}/tools/gnss/bolide_gnss.c)
+    set_target_properties(bolide-gnss PROPERTIES C_STANDARD 99)
+    target_compile_options(bolide-gnss PRIVATE -Wall -Wextra)
+    target_include_directories(bolide-gnss PRIVATE ${GBINDER_INCLUDE_DIRS})
+    target_link_libraries(bolide-gnss PRIVATE ${GBINDER_LINK_LIBRARIES})
+    install(TARGETS bolide-gnss DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 # D-Bus config
 install(FILES ${CMAKE_SOURCE_DIR}/data/org.bolideos.powerd.conf

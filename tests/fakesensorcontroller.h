@@ -136,6 +136,12 @@ public:
         emit accelerometerReadingAvailable(reading);
     }
 
+    void notifyGps(const SensorReading &reading)
+    {
+        gps = reading;
+        emit gpsReadingAvailable(reading);
+    }
+
     bool ready = true;
     QSet<QString> available;
     QMap<QString, int> appliedIntervals;

@@ -93,6 +93,11 @@
       <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QString"/>
     </method>
 
+    <method name="GetWorkoutProfileChoices">
+      <arg name="choicesJson" type="s" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QString"/>
+    </method>
+
     <method name="SetWorkoutProfile">
       <arg name="workoutType" type="s" direction="in"/>
       <arg name="profileId" type="s" direction="in"/>

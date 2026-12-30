@@ -41,13 +41,13 @@ private slots:
     void testSensorFwAccelerometerSocketFrameDecoding();
     void testGpsLocationReadingValidation();
     void testBarometerReadingMapping();
+    void testUntimedBarometerWaitsForAChange();
     void testSensorFwBackendGenerationReset();
     void testSensorFwOwnerLossInvalidatesLateDiscovery();
     void testSensorFwBackendApplyConfig();
     void testSysfsBackendDiscovery();
     void testSysfsBackendEnableDisable();
     void testSensorModeToIntervalMapping();
-    void testGpsStopRetriesUntilConfirmed();
     void testMicrocoreAdvertisingAndSyncCompletion();
     void testMicrocoreAckCommitsOnlyExactRange();
     void testMicrocoreResendsLateAndCutOffData();
@@ -368,8 +368,6 @@ void TestControllers::testSensorFwLiveServiceContract()
     QVERIFY(contents.contains("readStepCountProperty"));
     QVERIFY(contents.contains("readPressureProperty"));
     QVERIFY(contents.contains("HeartRateChanged"));
-    QVERIFY(contents.contains("LocationUpdated"));
-    QVERIFY(contents.contains("DesiredAccuracyLevel"));
     QVERIFY(contents.contains(
         "SENSOR_MANAGER_PATH + QStringLiteral(\"/\") + sensorId"));
     QVERIFY(!contents.contains(
@@ -505,9 +503,9 @@ void TestControllers::testGpsLocationReadingValidation()
     QCOMPARE(valid.longitude, 2.3522);
     QCOMPARE(valid.altitude, 35.0);
     QCOMPARE(valid.accuracy, 7.5);
-    QCOMPARE(valid.source, QStringLiteral("geoclue2"));
+    QCOMPARE(valid.source, QStringLiteral("gnss_hal"));
     QCOMPARE(valid.timestampOrigin,
-             QStringLiteral("geoclue2_timestamp"));
+             QStringLiteral("gnss_fix_received"));
     QCOMPARE(valid.backendGeneration, static_cast<quint64>(3));
     QVERIFY(valid.sequence > 0);
 
@@ -582,6 +580,31 @@ void TestControllers::testBarometerReadingMapping()
             1234567000ULL, 0, 1770000002000LL);
     QVERIFY(!invalid.valid);
     QCOMPARE(invalid.fault, QStringLiteral("invalid_pressure"));
+}
+
+void TestControllers::testUntimedBarometerWaitsForAChange()
+{
+    SensorFwBackend backend;
+    const auto read = [&](quint32 pressure, qint64 atMs) {
+        return backend.barometerReadingFromValues(0, pressure, atMs);
+    };
+    for (int session = 0; session < 2; ++session) {
+        backend.markBarometerSessionStarted();
+        const qint64 base = 1770000000000LL + session * 3600000;
+
+        const SensorController::SensorReading kept = read(97766, base);
+        QVERIFY(kept.valid);
+        QVERIFY(!kept.fresh);
+        QVERIFY(kept.sequence > 0);
+        QVERIFY(!read(97766, base + 1000).fresh);
+
+        const SensorController::SensorReading live = read(97701, base + 2000);
+        QVERIFY(live.fresh);
+        QVERIFY(live.sequence > kept.sequence);
+        QCOMPARE(live.sourceTimestampMs, base + 2000);
+        QCOMPARE(live.timestampOrigin,
+                 QStringLiteral("sensorfw_value_observation"));
+    }
 }
 
 void TestControllers::testSensorFwBackendGenerationReset()
@@ -742,32 +765,6 @@ void TestControllers::testSensorModeToIntervalMapping()
     
     QCOMPARE(alsLow, 30000);
     QCOMPARE(alsHigh, 5000);
-}
-
-void TestControllers::testGpsStopRetriesUntilConfirmed()
-{
-    SensorFwBackend backend;
-    backend.m_geoclueClient =
-        QSharedPointer<QDBusInterface>::create(
-            QStringLiteral("org.example.invalid"),
-            QStringLiteral("/invalid"),
-            QStringLiteral("org.example.Invalid"),
-            QDBusConnection::systemBus());
-    const QDBusInterface *client =
-        backend.m_geoclueClient.data();
-    backend.m_gpsActiveInCycle = true;
-    backend.m_forceGpsStopFailure = true;
-    QVERIFY(!backend.stopGps());
-    QVERIFY(backend.m_gpsStopPending);
-    QVERIFY(backend.m_gpsStopRetryTimer->isActive());
-    QCOMPARE(backend.m_geoclueClient.data(), client);
-    QVERIFY(backend.m_gpsActiveInCycle);
-    QVERIFY(QMetaObject::invokeMethod(
-        &backend, "retryGpsStop", Qt::DirectConnection));
-    QVERIFY(!backend.m_gpsStopPending);
-    QVERIFY(!backend.m_gpsStopRetryTimer->isActive());
-    QVERIFY(!backend.m_gpsActiveInCycle);
-    QVERIFY(!backend.m_geoclueClient);
 }
 
 void TestControllers::testMicrocoreAdvertisingAndSyncCompletion()

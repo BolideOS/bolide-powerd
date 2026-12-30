@@ -10,7 +10,9 @@ SensorControllerRouter::SensorControllerRouter(
     : SensorControllerRouter(
           subsystems,
           [](QObject *backendParent) -> SensorController * {
-              return new SensorFwBackend(backendParent);
+              auto *backend = new SensorFwBackend(backendParent);
+              backend->setWakeLockDirectory(QStringLiteral("/sys/power"));
+              return backend;
           },
           2000, parent)
 {
@@ -67,6 +69,11 @@ bool SensorControllerRouter::activateSensorFw()
             [this, candidate](const SensorReading &reading) {
         if (candidate == m_activeBackend)
             emit accelerometerReadingAvailable(reading);
+    });
+    connect(candidate, &SensorController::gpsReadingAvailable, this,
+            [this, candidate](const SensorReading &reading) {
+        if (candidate == m_activeBackend)
+            emit gpsReadingAvailable(reading);
     });
     connect(candidate, &SensorController::backendChanged, this,
             [this, candidate](const QString &) {

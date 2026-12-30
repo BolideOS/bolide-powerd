@@ -185,7 +185,7 @@ bool SysfsBackend::applyConfig(const SensorConfig &config,
     
     // GPS - just log, can't control easily via sysfs
     if (config.gps != GpsMode::Off) {
-        qDebug() << "SysfsBackend: GPS control not supported via sysfs, use geoclue2";
+        qDebug() << "SysfsBackend: GPS control not supported via sysfs";
     }
     
     // HRV, SpO2 - log warnings

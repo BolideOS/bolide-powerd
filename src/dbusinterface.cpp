@@ -148,8 +148,6 @@ bool DBusInterface::SetActiveProfile(const QString &id)
     if (m_lifecycleController)
         m_lifecycleController->setDemand(
             QStringLiteral("settings"), true, 30);
-    if (rejectIfTransitioning(QStringLiteral("profile switch")))
-        return false;
     if (id.isEmpty()) {
         qWarning() << "SetActiveProfile: empty profile ID";
         return false;
@@ -213,8 +211,6 @@ bool DBusInterface::UpdateProfile(const QString &profileJson)
     if (m_lifecycleController)
         m_lifecycleController->setDemand(
             QStringLiteral("settings"), true, 30);
-    if (rejectIfTransitioning(QStringLiteral("profile update")))
-        return false;
     if (profileJson.isEmpty()) {
         qWarning() << "UpdateProfile: empty JSON";
         return false;
@@ -322,44 +318,31 @@ bool DBusInterface::DeleteProfile(const QString &id)
 
 bool DBusInterface::StartWorkout(const QString &workoutType)
 {
-    if (rejectIfTransitioning(QStringLiteral("workout start")))
-        return false;
     return m_workoutController &&
         m_workoutController->startWorkout(workoutType);
 }
 
 bool DBusInterface::PauseWorkout()
 {
-    if (rejectIfTransitioning(QStringLiteral("workout pause")))
-        return false;
     return m_workoutController &&
         m_workoutController->pauseWorkout();
 }
 
 bool DBusInterface::ResumeWorkout()
 {
-    if (rejectIfTransitioning(QStringLiteral("workout resume")))
-        return false;
     return m_workoutController &&
         m_workoutController->resumeWorkout();
 }
 
 bool DBusInterface::StopWorkout()
 {
-    if (rejectIfTransitioning(QStringLiteral("workout stop")))
+    if (!m_workoutController)
         return false;
-    const bool stopped = m_workoutController &&
-        m_workoutController->stopWorkout();
-    if (!stopped && m_workoutController && calledFromDBus() &&
-        m_workoutController->state()
-            .value(QStringLiteral("status")).toString() ==
-                QLatin1String("stopping")) {
-        dbusContext().sendErrorReply(
-            QStringLiteral("org.bolideos.powerd.WorkoutTransitionPending"),
-            QStringLiteral(
-                "Workout stop is persisted and retrying profile/lease teardown"));
-    }
-    return stopped;
+    // Once the end is saved the workout is over for the caller; the sensors
+    // and the previous profile follow on their own.
+    return m_workoutController->stopWorkout() ||
+        m_workoutController->state().value(QStringLiteral("status"))
+                .toString() == QLatin1String("stopping");
 }
 
 QString DBusInterface::GetWorkoutState()
@@ -495,6 +478,13 @@ QString DBusInterface::GetWorkoutProfiles()
     
     QJsonDocument doc(workoutObj);
     return QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
+}
+
+QString DBusInterface::GetWorkoutProfileChoices()
+{
+    return QString::fromUtf8(QJsonDocument(
+        m_workoutController ? m_workoutController->profileChoices()
+                            : QJsonArray()).toJson(QJsonDocument::Compact));
 }
 
 bool DBusInterface::SetWorkoutProfile(const QString &workoutType, const QString &profileId)
@@ -655,8 +645,6 @@ void DBusInterface::onProfileManagerProfilesChanged()
 
 bool DBusInterface::RequestSensorAccess(const QString &sensorName, int minIntervalMs)
 {
-    if (rejectIfTransitioning(QStringLiteral("sensor request")))
-        return false;
     if (sensorName.isEmpty() || minIntervalMs <= 0) {
         qWarning() << "RequestSensorAccess: invalid parameters:" << sensorName << minIntervalMs;
         return false;
@@ -689,8 +677,6 @@ bool DBusInterface::RequestSensorAccess(const QString &sensorName, int minInterv
 
 bool DBusInterface::ReleaseSensorAccess(const QString &sensorName)
 {
-    if (rejectIfTransitioning(QStringLiteral("sensor release")))
-        return false;
     if (sensorName.isEmpty()) {
         qWarning() << "ReleaseSensorAccess: empty sensor name";
         return false;
@@ -772,8 +758,6 @@ QString DBusInterface::AcquireSensorLease(const QString &sensorName,
                                           const QString &purpose,
                                           int ttlMs)
 {
-    if (rejectIfTransitioning(QStringLiteral("sensor lease acquire")))
-        return QString();
     if (!m_sensorLeases)
         return QString();
     return m_sensorLeases->acquireLease(
@@ -782,16 +766,12 @@ QString DBusInterface::AcquireSensorLease(const QString &sensorName,
 
 bool DBusInterface::RenewSensorLease(const QString &leaseId, int ttlMs)
 {
-    if (rejectIfTransitioning(QStringLiteral("sensor lease renew")))
-        return false;
     return m_sensorLeases &&
         m_sensorLeases->renewLease(leaseId, ttlMs, requestCaller());
 }
 
 bool DBusInterface::ReleaseSensorLease(const QString &leaseId)
 {
-    if (rejectIfTransitioning(QStringLiteral("sensor lease release")))
-        return false;
     return m_sensorLeases &&
         m_sensorLeases->releaseLease(leaseId, requestCaller());
 }
@@ -1294,21 +1274,6 @@ bool DBusInterface::calledFromDBus() const
         m_profileManager->dbusContext().calledFromDBus();
 }
 
-bool DBusInterface::rejectIfTransitioning(const QString &operation)
-{
-    if (!m_subsystems || !m_subsystems->isTransitioning())
-        return false;
-    const QString detail =
-        QStringLiteral("%1 is ambiguous while subsystem state is transitioning")
-            .arg(operation);
-    if (calledFromDBus()) {
-        dbusContext().sendErrorReply(
-            QStringLiteral("org.bolideos.powerd.TransitionPending"), detail);
-    }
-    qWarning().noquote() << "DBusInterface:" << detail;
-    return true;
-}
-
 // ─── Charge limit ───────────────────────────────────────────────────────────
 
 bool DBusInterface::GetChargeLimitEnabled()
@@ -1353,8 +1318,6 @@ QString DBusInterface::GetHealthSettings()
 
 bool DBusInterface::SetHealthSettings(const QString &settingsJson)
 {
-    if (rejectIfTransitioning(QStringLiteral("health settings update")))
-        return false;
     if (!m_healthMonitor) return false;
     HealthSettings settings = m_healthMonitor->settings();
     QString fault;

@@ -14,6 +14,8 @@
 #include <QScopedValueRollback>
 #include <QUuid>
 #include <QDebug>
+#include <algorithm>
+#include <iterator>
 #include <limits>
 
 const QString WorkoutController::kWorkoutCaller =
@@ -33,6 +35,12 @@ int heartRateInterval(SensorMode mode)
     case SensorMode::Off: return 0;
     }
     return 0;
+}
+
+// Faster than this between two fixes is a GPS error.
+double maxSpeedMps(const QString &workoutType)
+{
+    return workoutType == QLatin1String("cycling") ? 30.0 : 12.0;
 }
 
 int barometerInterval(BaroMode mode)
@@ -172,6 +180,12 @@ WorkoutController::WorkoutController(
                     reading, QDateTime::currentMSecsSinceEpoch());
             }
         });
+        connect(m_sensors, &SensorController::gpsReadingAvailable,
+                this, [this](const SensorController::SensorReading &reading) {
+            if (m_active && !m_paused && m_policy.gpsRequired)
+                collectGpsMetric(
+                    reading, QDateTime::currentMSecsSinceEpoch());
+        });
     }
 }
 
@@ -211,7 +225,9 @@ WorkoutController::SamplingPolicy WorkoutController::samplingPolicy(
     const QString &workoutType, const PowerProfile &profile) const
 {
     SamplingPolicy policy;
-    if (workoutType == QLatin1String("hike")) {
+    // A day out: enough points for a track, without running the receiver all
+    // the time.
+    if (profile.id == QLatin1String("hike_balanced")) {
         policy.heartRateRequired = true;
         policy.heartRateMovingMs = 15000;
         policy.heartRateStationaryMs = 60000;
@@ -239,9 +255,61 @@ WorkoutController::SamplingPolicy WorkoutController::samplingPolicy(
         profile.sensors.gps == GpsMode::Continuous ? 1000 : 300000;
     policy.barometerRequired =
         profile.sensors.barometer != BaroMode::Off;
-    policy.barometerMs = qMax(
-        60000, barometerInterval(profile.sensors.barometer));
+    // The receiver keeps the system awake anyway, so follow the climbs.
+    policy.barometerMs = profile.sensors.gps == GpsMode::Continuous
+        ? 10000
+        : qMax(60000, barometerInterval(profile.sensors.barometer));
     return policy;
+}
+
+QJsonArray WorkoutController::profileChoices() const
+{
+    static const struct { const char *id, *name, *description; } kChoices[] = {
+        {"week", "Normal",
+         "Steps, and heart rate every 10 minutes. Same as every day."},
+        {"health_indoor", "Indoor",
+         "Steps, and heart rate every second."},
+        {"health_outdoor", "Outdoor",
+         "Steps, heart rate every second and GPS."},
+        {"hike_balanced", "Long hike",
+         "GPS every minute, heart rate every 15 seconds. Saves battery."},
+        {"ultra_saver_outdoor", "Ultra hike",
+         "GPS every minute, heart rate every 30 minutes. Lasts longest."},
+        {"performance_outdoor", "Outdoor, screen on",
+         "Like Outdoor, and the screen stays on. Uses the most battery."},
+    };
+    QJsonArray choices;
+    if (!m_profiles)
+        return choices;
+    const auto append = [&](const PowerProfile &profile, const QString &name,
+                            const QString &description) {
+        const SamplingPolicy policy = samplingPolicy(QString(), profile);
+        choices.append(QJsonObject{
+            {QStringLiteral("id"), profile.id},
+            {QStringLiteral("name"), name},
+            {QStringLiteral("description"), description},
+            {QStringLiteral("heart_rate_ms"),
+             policy.heartRateRequired ? policy.heartRateMovingMs : 0},
+            {QStringLiteral("gps_ms"),
+             policy.gpsRequired ? policy.gpsMovingMs : 0}});
+    };
+    for (const auto &choice : kChoices) {
+        const PowerProfile profile =
+            m_profiles->profile(QString::fromLatin1(choice.id));
+        if (profile.isValid())
+            append(profile, QString::fromLatin1(choice.name),
+                   QString::fromLatin1(choice.description));
+    }
+    const QList<QString> assigned = m_profiles->workoutProfiles().values();
+    for (const PowerProfile &profile : m_profiles->profiles()) {
+        const bool listed = std::any_of(
+            std::begin(kChoices), std::end(kChoices), [&](const auto &choice) {
+                return profile.id == QLatin1String(choice.id);
+            });
+        if (!listed && (!profile.builtin || assigned.contains(profile.id)))
+            append(profile, profile.name, profile.description);
+    }
+    return choices;
 }
 
 SensorConfig WorkoutController::pausedSensorConfig() const
@@ -310,6 +378,7 @@ bool WorkoutController::startWorkout(const QString &workoutType)
     m_moving = false;
     m_faults = QJsonObject();
     m_metrics = idleMetrics();
+    m_track.start(maxSpeedMps(workoutType));
     m_pendingSamples.clear();
     m_leaseIds.clear();
 
@@ -342,6 +411,7 @@ bool WorkoutController::startWorkout(const QString &workoutType)
         return rollbackStart(QStringLiteral("profile_transaction_failed"));
     }
     if (m_startPhase != StartPhase::Idle) {
+        syncWakeLock();
         persistState();
         m_startVerificationTimer.start();
         m_heartbeatTimer.start();
@@ -577,13 +647,21 @@ bool WorkoutController::completeVerifiedStart()
     return true;
 }
 
-// Suspend would drop the once-a-second heart rate a High workout records.
+// Suspend would drop the once-a-second heart rate a High workout records, and
+// stretch a start or stop from seconds to minutes.
 void WorkoutController::syncWakeLock()
 {
-    const bool wanted = m_active && !m_paused &&
-        m_state.value(QStringLiteral("status")).toString() ==
-            QLatin1String("active") &&
-        m_policy.heartRateRequired && m_policy.heartRateMovingMs <= 1000;
+    const QString status =
+        m_state.value(QStringLiteral("status")).toString();
+    // A stop that can't finish keeps retrying, but not at the battery's cost.
+    const bool changing = m_startPhase != StartPhase::Idle ||
+        (status == QLatin1String("stopping") &&
+         QDateTime::currentMSecsSinceEpoch() - m_state.value(
+             QStringLiteral("end_timestamp_ms")).toVariant().toLongLong() <
+             STOP_WAKE_LOCK_LIMIT_MS);
+    const bool wanted = changing ||
+        (m_active && !m_paused && status == QLatin1String("active") &&
+         m_policy.heartRateRequired && m_policy.heartRateMovingMs <= 1000);
     if (!wanted) {
         releaseWakeLock();
         return;
@@ -621,6 +699,7 @@ void WorkoutController::failStartVerification(const QString &reason)
         m_resumeTimestampMs = 0;
         recordFault(QStringLiteral("resume"), reason);
         persistTransition(QStringLiteral("paused"), true, true);
+        syncWakeLock();
         publishState(true);
         return;
     }
@@ -732,6 +811,7 @@ bool WorkoutController::rollbackStart(const QString &reason)
     m_heartbeatTimer.stop();
     m_pauseGraceTimer.stop();
     persistTransition(QStringLiteral("failed"), false, false);
+    syncWakeLock();
     publishState(true);
     return false;
 }
@@ -740,7 +820,10 @@ void WorkoutController::applySensorConfig(
     const SensorConfig &config, bool workoutActive)
 {
     if (m_health) {
-        m_health->setWorkoutActive(workoutActive);
+        // A workout that doesn't record heart rate itself keeps the everyday
+        // measurements running.
+        m_health->setWorkoutActive(
+            workoutActive && m_policy.heartRateRequired);
         m_health->onProfileChanged(config);
     }
     if (m_leases)
@@ -763,6 +846,9 @@ bool WorkoutController::pauseWorkout()
         return false;
     }
     syncWakeLock();
+    m_track.interrupt();
+    m_metrics[QStringLiteral("current_pace")] = 0.0;
+    m_metrics[QStringLiteral("speed_mps")] = 0.0;
     applySensorConfig(pausedSensorConfig(), true);
     if (m_pauseGraceMs <= 0)
         onPauseGraceElapsed();
@@ -819,6 +905,7 @@ bool WorkoutController::resumeWorkout()
         QDateTime::currentMSecsSinceEpoch();
     if (!requiredLeasesVerified()) {
         m_startPhase = StartPhase::LeaseVerificationPending;
+        syncWakeLock();
         persistState();
         m_startVerificationTimer.start();
         if (!m_heartbeatTimer.isActive())
@@ -854,13 +941,32 @@ bool WorkoutController::releaseAllLeases()
 
 bool WorkoutController::stopWorkout()
 {
-    if (!m_active)
-        return false;
+    if (!m_active) {
+        if (m_startPhase == StartPhase::Idle)
+            return false;
+        if (m_state.value(QStringLiteral("status")).toString() ==
+            QLatin1String("starting")) {
+            rollbackStart(QStringLiteral("cancelled"));
+            return true;
+        }
+        m_active = true;
+    }
+    m_startVerificationTimer.stop();
+    m_startPhase = StartPhase::Idle;
+    m_completingResume = false;
     m_pauseGraceTimer.stop();
+    // The workout ends now, however long the sensors take to switch off.
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    m_elapsedBeforeResumeMs = elapsedMs(nowMs);
+    m_resumeTimestampMs = 0;
+    m_state[QStringLiteral("end_timestamp_ms")] =
+        static_cast<double>(nowMs);
     m_state[QStringLiteral("pending_final_status")] =
         QStringLiteral("completed");
     if (!persistTransition(QStringLiteral("stopping"), true, m_paused))
         return false;
+    if (!m_heartbeatTimer.isActive())
+        m_heartbeatTimer.start();
     syncWakeLock();
     applySensorConfig(pausedSensorConfig(), true);
     return retryStopTransition();
@@ -917,6 +1023,7 @@ bool WorkoutController::retryStopTransition()
     m_active = false;
     m_paused = false;
     m_heartbeatTimer.stop();
+    syncWakeLock();
     emit workoutActiveChanged(false, m_workoutType);
     publishState(true);
     return true;
@@ -971,6 +1078,7 @@ void WorkoutController::onHeartbeat()
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     m_lastHeartbeatMs = nowMs;
     if (m_startPhase != StartPhase::Idle) {
+        syncWakeLock();
         advanceStartTransition();
         if (nowMs - m_lastPersistedMs >= HEARTBEAT_INTERVAL_MS)
             persistState();
@@ -980,6 +1088,7 @@ void WorkoutController::onHeartbeat()
     }
     if (m_state.value(QStringLiteral("status")).toString() ==
         QLatin1String("stopping")) {
+        syncWakeLock();
         retryStopTransition();
         if (nowMs - m_lastPersistedMs >= PERSIST_INTERVAL_MS)
             persistState();
@@ -1016,8 +1125,16 @@ void WorkoutController::onStartVerificationTick()
 
 void WorkoutController::onRequirementsApplied(const QString &owner)
 {
-    if (m_startPhase == StartPhase::Idle)
+    if (m_startPhase == StartPhase::Idle) {
+        // Queued because the restore itself can report its requirements.
+        if (owner == QLatin1String("profile") &&
+            m_state.value(QStringLiteral("status")).toString() ==
+                QLatin1String("stopping")) {
+            QTimer::singleShot(
+                0, this, &WorkoutController::retryStopTransition);
+        }
         return;
+    }
     if (owner == QLatin1String("profile") &&
         m_startPhase == StartPhase::ProfileRequirementsPending) {
         m_profileRequirementsVerified = true;
@@ -1190,7 +1307,7 @@ void WorkoutController::collectHeartRateMetric(
     const SensorController::SensorReading &reading, qint64 nowMs)
 {
     if (!reading.valid || reading.quality > 0) {
-        if (!reading.fault.isEmpty())
+        if (m_policy.heartRateRequired && !reading.fault.isEmpty())
             recordFault(QStringLiteral("heart_rate"), reading.fault);
         return;
     }
@@ -1304,7 +1421,7 @@ void WorkoutController::collectGpsMetric(
     }
     m_gpsVerified = true;
     m_gpsSource = reading.source.isEmpty()
-        ? QStringLiteral("geoclue2") : reading.source;
+        ? QStringLiteral("gnss_hal") : reading.source;
     m_faults.remove(QStringLiteral("gps"));
     if (!accepted)
         return;
@@ -1315,6 +1432,17 @@ void WorkoutController::collectGpsMetric(
     m_metrics[QStringLiteral("longitude")] = reading.longitude;
     m_metrics[QStringLiteral("altitude_m")] = reading.altitude;
     m_metrics[QStringLiteral("accuracy_m")] = reading.accuracy;
+    const double moved = m_track.addFix(
+        reading.sourceTimestampMs, reading.latitude, reading.longitude,
+        reading.accuracy);
+    addToMetric(QStringLiteral("distance_m"), moved);
+    addToMetric(QStringLiteral("elevation_gain_m"),
+                m_track.addGpsAltitude(reading.altitude));
+    m_metrics[QStringLiteral("current_pace")] = m_track.paceSecondsPerKm();
+    m_metrics[QStringLiteral("speed_mps")] = m_track.speedMps();
+    // Cycling moves without steps.
+    if (moved > 0)
+        updateMotionState(true, nowMs);
 
     HealthStore::Sample sample;
     sample.ts = observedAtMs;
@@ -1377,6 +1505,8 @@ void WorkoutController::collectBarometerMetric(
         return;
 
     m_metrics[QStringLiteral("pressure_pa")] = reading.value;
+    addToMetric(QStringLiteral("elevation_gain_m"),
+                m_track.addPressure(reading.value));
 
     HealthStore::Sample sample;
     sample.ts = reading.observedAtMs;
@@ -1401,6 +1531,12 @@ void WorkoutController::collectBarometerMetric(
         static_cast<qint64>(reading.sessionMarker);
     appendSample(sample);
     Q_UNUSED(nowMs);
+}
+
+void WorkoutController::addToMetric(const QString &name, double amount)
+{
+    if (amount > 0)
+        m_metrics[name] = m_metrics.value(name).toDouble() + amount;
 }
 
 void WorkoutController::appendSample(const HealthStore::Sample &sample)
@@ -1441,7 +1577,7 @@ void WorkoutController::onLeaseExpired(
 
 qint64 WorkoutController::elapsedMs(qint64 nowMs) const
 {
-    if (!m_active)
+    if (!m_active && m_startPhase == StartPhase::Idle)
         return m_state.value(QStringLiteral("elapsed_ms")).toVariant().toLongLong();
     if (m_paused)
         return m_elapsedBeforeResumeMs;
@@ -1570,8 +1706,10 @@ bool WorkoutController::finalizeStopped(
     const QString &status, const QString &reason)
 {
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    m_state[QStringLiteral("end_timestamp_ms")] =
-        static_cast<double>(nowMs);
+    if (!m_state.contains(QStringLiteral("end_timestamp_ms"))) {
+        m_state[QStringLiteral("end_timestamp_ms")] =
+            static_cast<double>(nowMs);
+    }
     m_state[QStringLiteral("recoverable")] = false;
     if (!reason.isEmpty())
         recordFault(QStringLiteral("finalization"), reason);
@@ -1596,6 +1734,12 @@ bool WorkoutController::finalizeStale(
     m_metrics = state.value(QStringLiteral("metrics")).toObject();
     if (m_metrics.isEmpty())
         m_metrics = idleMetrics();
+    m_track.start(maxSpeedMps(m_workoutType));
+    if (!m_paused && m_gpsCursor.accepted)
+        m_track.resumeFrom(
+            m_gpsCursor.sourceTimestampMs,
+            m_metrics.value(QStringLiteral("latitude")).toDouble(),
+            m_metrics.value(QStringLiteral("longitude")).toDouble());
     m_active = false;
     m_paused = false;
     m_state[QStringLiteral("end_timestamp_ms")] =
@@ -1752,6 +1896,7 @@ bool WorkoutController::restoreRecoveryState(
         return false;
     }
     if (m_startPhase != StartPhase::Idle) {
+        syncWakeLock();
         persistState();
         m_startVerificationTimer.start();
         m_heartbeatTimer.start();
@@ -1932,7 +2077,7 @@ QJsonObject WorkoutController::appliedState() const
     provenance[QStringLiteral("gps")] =
         gpsVerified && !m_gpsSource.isEmpty()
             ? m_gpsSource
-            : QStringLiteral("geoclue2_readback_unavailable");
+            : QStringLiteral("gnss_readback_unavailable");
     provenance[QStringLiteral("gps_position_exposed")] = gpsVerified;
     provenance[QStringLiteral("gps_verified")] = gpsVerified;
     provenance[QStringLiteral("barometer")] =

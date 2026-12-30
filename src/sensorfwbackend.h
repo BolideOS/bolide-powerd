@@ -1,6 +1,7 @@
 #ifndef SENSORFWBACKEND_H
 #define SENSORFWBACKEND_H
 
+#include "gnssreceiver.h"
 #include "sensorcontroller.h"
 #include <QDBusConnection>
 #include <QDBusInterface>
@@ -70,19 +71,22 @@ public:
 
     bool discoveryComplete() const override { return m_discoveryComplete; }
     static QString sensorIdFor(const QString &sensorName);
+    // Lets the GNSS receiver keep the CPU out of suspend while it runs.
+    void setWakeLockDirectory(const QString &directory)
+    {
+        m_gnss.setWakeLockDirectory(directory);
+    }
 
 private slots:
-    void onGpsTimerTick();
-    void onGpsOffTimer();
-    void onLocationUpdated(const QDBusObjectPath &oldLocation,
-                           const QDBusObjectPath &newLocation);
+    void onGpsFix(double latitude, double longitude, double altitude,
+                  double accuracy);
+    void onGpsFault(const QString &reason);
     void onHeartRateChanged(const SensorFwHeartRate &value);
     void onStepCounterChanged(const SensorFwTimedUnsigned &value);
     void onSensorServiceOwnerChanged(
         const QString &service, const QString &oldOwner,
         const QString &newOwner);
     void retrySensorDiscovery();
-    void retryGpsStop();
 
 private:
     struct SensorSession {
@@ -162,12 +166,8 @@ private:
         quint64 sourceTimestampUs, quint32 pressure,
         qint64 observedAtMs) const;
     
-    // GPS control (uses geoclue2)
-    bool startGpsContinuous();
-    bool startGpsPeriodic(int intervalMs = 60000);
+    bool startGps(int intervalMs);
     bool stopGps();
-    bool startGpsClient();
-    bool stopGpsClient();
 
     // Interval mapping helpers
     int getAccelGyroInterval(SensorMode mode) const;
@@ -195,18 +195,8 @@ private:
     QSet<QString> m_socketAttachBlocked;
     SensorConfig m_currentConfig;
     
-    // GPS state
-    QSharedPointer<QDBusInterface> m_geoclueManager;
-    QSharedPointer<QDBusInterface> m_geoclueClient;
-    QString m_geoclueClientPath;
-    QTimer *m_gpsPeriodicTimer;
-    QTimer *m_gpsOffTimer;
-    QTimer *m_gpsStopRetryTimer;
-    bool m_gpsActiveInCycle;
-    int m_gpsRequestedIntervalMs;
-    bool m_gpsStopPending;
-    bool m_forceGpsStopFailure;
-    
+    GnssReceiver m_gnss;
+
     // Sensor name to SensorFW ID mapping
     QMap<QString, QString> m_sensorIdMap;
     QMap<QString, QString> m_sensorInterfaceMap;
@@ -255,8 +245,9 @@ private:
     mutable quint64 m_lastBarometerTimestampUs;
     mutable quint32 m_lastBarometerPressure;
     mutable quint64 m_barometerSequence;
-    quint64 m_barometerSequenceAtStart;
+    mutable quint64 m_barometerSequenceAtStart;
     mutable quint64 m_barometerSessionMarker;
+    mutable bool m_barometerFirstRead;
     mutable SensorReading m_lastBarometerReading;
 
     void invalidateSensorFwBackend();

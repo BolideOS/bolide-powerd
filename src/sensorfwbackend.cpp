@@ -223,56 +223,6 @@ bool readPressureProperty(
     return true;
 }
 
-bool readDoubleProperty(
-    const QSharedPointer<QDBusInterface> &location,
-    const QString &name, double *result)
-{
-    if (!location || !location->isValid() || !result)
-        return false;
-    QVariant value = location->property(name.toLatin1().constData());
-    if (value.userType() == qMetaTypeId<QDBusVariant>())
-        value = qdbus_cast<QDBusVariant>(value).variant();
-    bool ok = false;
-    const double number = value.toDouble(&ok);
-    if (!ok)
-        return false;
-    *result = number;
-    return true;
-}
-
-bool readLocationTimestamp(
-    const QSharedPointer<QDBusInterface> &location,
-    qint64 *result)
-{
-    if (!location || !location->isValid() || !result)
-        return false;
-    QVariant value = location->property("Timestamp");
-    if (value.userType() == qMetaTypeId<QDBusVariant>())
-        value = qdbus_cast<QDBusVariant>(value).variant();
-    if (value.userType() != qMetaTypeId<QDBusArgument>())
-        return false;
-    const QDBusArgument argument = value.value<QDBusArgument>();
-    quint64 seconds = 0;
-    quint64 microseconds = 0;
-    argument.beginStructure();
-    argument >> seconds >> microseconds;
-    argument.endStructure();
-    if (microseconds >= 1000000ULL ||
-        seconds > static_cast<quint64>(
-            std::numeric_limits<qint64>::max() / 1000)) {
-        return false;
-    }
-    const quint64 timestampMs =
-        seconds * 1000ULL + microseconds / 1000ULL;
-    if (timestampMs == 0 ||
-        timestampMs > static_cast<quint64>(
-            std::numeric_limits<qint64>::max())) {
-        return false;
-    }
-    *result = static_cast<qint64>(timestampMs);
-    return true;
-}
-
 } // namespace
 
 SensorFwBackend::SensorFwBackend(QObject *parent)
@@ -292,13 +242,6 @@ SensorFwBackend::SensorFwBackend(
     , m_discoveryAttempts(0)
     , m_discoveryGeneration(0)
     , m_backendGeneration(0)
-    , m_gpsPeriodicTimer(new QTimer(this))
-    , m_gpsOffTimer(new QTimer(this))
-    , m_gpsStopRetryTimer(new QTimer(this))
-    , m_gpsActiveInCycle(false)
-    , m_gpsRequestedIntervalMs(0)
-    , m_gpsStopPending(false)
-    , m_forceGpsStopFailure(false)
     , m_sensorfwAvailable(false)
     , m_discoveryComplete(false)
     , m_hasHeartRateFingerprint(false)
@@ -331,6 +274,7 @@ SensorFwBackend::SensorFwBackend(
     , m_barometerSequence(0)
     , m_barometerSequenceAtStart(0)
     , m_barometerSessionMarker(0)
+    , m_barometerFirstRead(true)
 {
     qDBusRegisterMetaType<SensorFwStatus>();
     qDBusRegisterMetaType<SensorFwHeartRate>();
@@ -353,20 +297,9 @@ SensorFwBackend::SensorFwBackend(
     m_sensorInterfaceMap[QStringLiteral("compasssensor")] = QStringLiteral("local.CompassSensor");
     m_sensorInterfaceMap[QStringLiteral("alssensor")] = QStringLiteral("local.ALSSensor");
 
-    // GPS periodic timer setup
-    m_gpsPeriodicTimer->setInterval(60000); // 60 seconds cycle
-    m_gpsPeriodicTimer->setTimerType(Qt::CoarseTimer);
-    connect(m_gpsPeriodicTimer, &QTimer::timeout, this, &SensorFwBackend::onGpsTimerTick);
-    m_gpsOffTimer->setSingleShot(true);
-    m_gpsOffTimer->setInterval(10000);
-    m_gpsOffTimer->setTimerType(Qt::CoarseTimer);
-    connect(m_gpsOffTimer, &QTimer::timeout,
-            this, &SensorFwBackend::onGpsOffTimer);
-    m_gpsStopRetryTimer->setSingleShot(true);
-    m_gpsStopRetryTimer->setInterval(1000);
-    m_gpsStopRetryTimer->setTimerType(Qt::CoarseTimer);
-    connect(m_gpsStopRetryTimer, &QTimer::timeout,
-            this, &SensorFwBackend::retryGpsStop);
+    connect(&m_gnss, &GnssReceiver::fix, this, &SensorFwBackend::onGpsFix);
+    connect(&m_gnss, &GnssReceiver::fault,
+            this, &SensorFwBackend::onGpsFault);
     m_discoveryRetryTimer->setSingleShot(true);
     m_discoveryRetryTimer->setTimerType(Qt::CoarseTimer);
     connect(m_discoveryRetryTimer, &QTimer::timeout,
@@ -653,8 +586,9 @@ SensorConfig SensorFwBackend::currentConfig() const
 bool SensorFwBackend::isAvailable(const QString &sensorName) const
 {
     if (sensorName == QLatin1String("gps")) {
-        // GPS availability checked via geoclue
-        return true; // Assume available, will fail gracefully if not
+        // Without a receiver the gnss subsystem fails to start, which is
+        // what refuses a GPS workout.
+        return true;
     }
     
     if (sensorName == QLatin1String("hrv") || sensorName == QLatin1String("spo2")) {
@@ -763,21 +697,9 @@ bool SensorFwBackend::setSensorInterval(const QString &sensorName, int intervalM
 {
     if (sensorName == QLatin1String("gps")) {
         if (intervalMs == 0) {
-            if (m_currentConfig.gps == GpsMode::Periodic)
-                return startGpsPeriodic();
-            if (m_currentConfig.gps == GpsMode::Continuous)
-                return startGpsContinuous();
-            return stopGps();
+            return setGpsMode(m_currentConfig.gps);
         }
-        if (intervalMs <= 0 || !isAvailable(QStringLiteral("gps")))
-            return false;
-        if (!m_gpsStopPending && qMax(intervalMs, 1000) == m_gpsRequestedIntervalMs)
-            return true;
-        if (intervalMs <= 1000)
-            return startGpsContinuous();
-        if (intervalMs < 15000)
-            return false;
-        return startGpsPeriodic(intervalMs);
+        return intervalMs > 0 && startGps(intervalMs);
     }
 
     const QString sensorId = m_sensorIdMap.value(sensorName);
@@ -809,7 +731,7 @@ bool SensorFwBackend::setSensorInterval(const QString &sensorName, int intervalM
 int SensorFwBackend::appliedIntervalMs(const QString &sensorName) const
 {
     if (sensorName == QLatin1String("gps"))
-        return m_gpsRequestedIntervalMs;
+        return m_gnss.interval();
     const QString sensorId = m_sensorIdMap.value(sensorName);
     const auto it = m_activeSensors.constFind(sensorId);
     if (it == m_activeSensors.constEnd() || !it->dataSocket ||
@@ -1089,9 +1011,9 @@ void SensorFwBackend::onStepCounterChanged(
 SensorController::SensorReading SensorFwBackend::lastGpsReading() const
 {
     SensorReading reading = m_lastGpsReading;
-    reading.source = QStringLiteral("geoclue2");
+    reading.source = QStringLiteral("gnss_hal");
     reading.backendGeneration = m_backendGeneration;
-    if (m_gpsRequestedIntervalMs <= 0) {
+    if (m_gnss.interval() == 0) {
         reading.valid = false;
         reading.fresh = false;
         reading.fault = QStringLiteral("not_active");
@@ -1099,7 +1021,7 @@ SensorController::SensorReading SensorFwBackend::lastGpsReading() const
     }
     if (!reading.valid) {
         if (reading.fault.isEmpty())
-            reading.fault = QStringLiteral("gps_readback_unavailable");
+            reading.fault = QStringLiteral("gps_searching");
         return reading;
     }
 
@@ -1148,11 +1070,11 @@ SensorController::SensorReading SensorFwBackend::gpsReadingFromValues(
     qint64 sourceTimestampMs, qint64 observedAtMs) const
 {
     SensorReading result;
-    result.source = QStringLiteral("geoclue2");
+    result.source = QStringLiteral("gnss_hal");
     result.backendGeneration = m_backendGeneration;
     result.sourceTimestampMs = sourceTimestampMs;
     result.observedAtMs = observedAtMs;
-    result.timestampOrigin = QStringLiteral("geoclue2_timestamp");
+    result.timestampOrigin = QStringLiteral("gnss_fix_received");
     result.latitude = latitude;
     result.longitude = longitude;
     result.altitude = altitude;
@@ -1261,11 +1183,26 @@ SensorFwBackend::barometerReadingFromValues(
         m_lastBarometerReading = result;
         return result;
     }
-    if (sourceTimestampUs == 0 || observedAtMs <= 0) {
+    if (observedAtMs <= 0) {
         result.fault = QStringLiteral("invalid_pressure_timestamp");
         m_lastBarometerReading = result;
         return result;
     }
+
+    // sensorfwd reports 0 on Beluga, and keeps its last value while the
+    // sensor is off. Only a change proves that such a value is current.
+    if (sourceTimestampUs == 0) {
+        result.sourceTimestampMs = observedAtMs;
+        result.timestampOrigin =
+            QStringLiteral("sensorfw_value_observation");
+        if (m_barometerFirstRead) {
+            m_hasBarometerFingerprint = true;
+            m_lastBarometerTimestampUs = 0;
+            m_lastBarometerPressure = pressure;
+            m_barometerSequenceAtStart = ++m_barometerSequence;
+        }
+    }
+    m_barometerFirstRead = false;
 
     const bool newObservation =
         !m_hasBarometerFingerprint ||
@@ -1291,6 +1228,7 @@ void SensorFwBackend::markBarometerSessionStarted()
 {
     ++m_barometerSessionMarker;
     m_barometerSequenceAtStart = m_barometerSequence;
+    m_barometerFirstRead = true;
     m_lastBarometerReading = SensorReading();
 }
 
@@ -1437,9 +1375,9 @@ bool SensorFwBackend::setGpsMode(GpsMode mode)
     if (mode == GpsMode::Off) {
         return stopGps();
     } else if (mode == GpsMode::Periodic) {
-        return startGpsPeriodic();
+        return startGps(60000);
     } else if (mode == GpsMode::Continuous) {
-        return startGpsContinuous();
+        return startGps(1000);
     }
 
     return false;
@@ -2089,256 +2027,38 @@ bool SensorFwBackend::ensureSensorSession(const QString &sensorId)
     return true;
 }
 
-bool SensorFwBackend::startGpsContinuous()
+bool SensorFwBackend::startGps(int intervalMs)
 {
-    if (!stopGps())
+    if (intervalMs > 1000 && intervalMs < 15000)
         return false;
-    m_gpsRequestedIntervalMs = 1000;
-    m_gpsActiveInCycle = startGpsClient();
-    if (!m_gpsActiveInCycle) {
-        m_gpsRequestedIntervalMs = 0;
-        return false;
-    }
-    qDebug() << "GPS started in continuous mode";
-    return true;
-}
-
-bool SensorFwBackend::startGpsClient()
-{
-    if (!m_geoclueManager || !m_geoclueManager->isValid()) {
-        m_geoclueManager = QSharedPointer<QDBusInterface>::create(
-            QStringLiteral("org.freedesktop.GeoClue2"),
-            QStringLiteral("/org/freedesktop/GeoClue2/Manager"),
-            QStringLiteral("org.freedesktop.GeoClue2.Manager"),
-            QDBusConnection::systemBus()
-        );
-    }
-
-    if (!m_geoclueManager->isValid()) {
-        qWarning() << "GeoClue2 not available:" << m_geoclueManager->lastError().message();
-        emit sensorError(QStringLiteral("gps"), QStringLiteral("GeoClue2 not available"));
-        return false;
-    }
-
-    // Get client
-    QDBusReply<QDBusObjectPath> clientReply = m_geoclueManager->call(QStringLiteral("GetClient"));
-    if (!clientReply.isValid()) {
-        const QString error = clientReply.error().message();
-        qWarning() << "Failed to get GeoClue2 client:" << error;
-        emit sensorError(QStringLiteral("gps"), error);
-        return false;
-    }
-
-    QString clientPath = clientReply.value().path();
-    m_geoclueClient = QSharedPointer<QDBusInterface>::create(
-        QStringLiteral("org.freedesktop.GeoClue2"),
-        clientPath,
-        QStringLiteral("org.freedesktop.GeoClue2.Client"),
-        QDBusConnection::systemBus()
-    );
-
-    if (!m_geoclueClient->isValid()) {
-        const QString error =
-            m_geoclueClient->lastError().message();
-        qWarning() << "Failed to create GeoClue2 client interface:" << error;
-        emit sensorError(QStringLiteral("gps"), error);
-        return false;
-    }
-
-    m_geoclueClientPath = clientPath;
-    const bool connected = QDBusConnection::systemBus().connect(
-        QStringLiteral("org.freedesktop.GeoClue2"),
-        clientPath,
-        QStringLiteral("org.freedesktop.GeoClue2.Client"),
-        QStringLiteral("LocationUpdated"),
-        this,
-        SLOT(onLocationUpdated(QDBusObjectPath,QDBusObjectPath)));
-    if (!connected) {
-        qWarning() << "Failed to connect GeoClue2 LocationUpdated signal";
-        emit sensorError(
-            QStringLiteral("gps"),
-            QStringLiteral("LocationUpdated subscription failed"));
-        m_geoclueClient.clear();
-        m_geoclueClientPath.clear();
-        return false;
-    }
-
-    m_geoclueClient->setProperty(
-        "DesiredAccuracyLevel", static_cast<quint32>(8));
-    markGpsSessionStarted();
-    QDBusMessage startMessage = QDBusMessage::createMethodCall(
-        m_geoclueClient->service(), m_geoclueClient->path(),
-        m_geoclueClient->interface(), QStringLiteral("Start"));
-    const QDBusMessage startReply =
-        QDBusConnection::systemBus().call(startMessage, QDBus::Block, 3000);
-    if (startReply.type() == QDBusMessage::ErrorMessage) {
-        const QString error = startReply.errorMessage();
-        qWarning() << "Failed to start GPS:" << error;
-        emit sensorError(QStringLiteral("gps"), error);
-        QDBusConnection::systemBus().disconnect(
-            QStringLiteral("org.freedesktop.GeoClue2"),
-            m_geoclueClientPath,
-            QStringLiteral("org.freedesktop.GeoClue2.Client"),
-            QStringLiteral("LocationUpdated"),
-            this,
-            SLOT(onLocationUpdated(QDBusObjectPath,QDBusObjectPath)));
-        m_geoclueClient.clear();
-        m_geoclueClientPath.clear();
-        return false;
-    }
-    return true;
-}
-
-bool SensorFwBackend::startGpsPeriodic(int intervalMs)
-{
-    if (intervalMs < 15000)
-        return false;
-    if (!stopGps())
-        return false;
-    m_gpsRequestedIntervalMs = intervalMs;
-    m_gpsActiveInCycle = startGpsClient();
-    if (!m_gpsActiveInCycle) {
-        m_gpsRequestedIntervalMs = 0;
-        return false;
-    }
-    m_gpsOffTimer->start();
-    qDebug() << "GPS started in periodic mode with interval"
-             << intervalMs << "ms";
+    if (m_gnss.interval() == 0)
+        markGpsSessionStarted();
+    m_gnss.setInterval(qMax(1000, intervalMs));
     return true;
 }
 
 bool SensorFwBackend::stopGps()
 {
-    m_gpsPeriodicTimer->stop();
-    m_gpsOffTimer->stop();
-    m_gpsRequestedIntervalMs = 0;
-    const bool stopped = stopGpsClient();
-    if (stopped)
-        m_gpsActiveInCycle = false;
-    return stopped;
-}
-
-bool SensorFwBackend::stopGpsClient()
-{
-    if (m_forceGpsStopFailure) {
-        m_forceGpsStopFailure = false;
-        m_gpsStopPending = true;
-        if (!m_gpsStopRetryTimer->isActive())
-            m_gpsStopRetryTimer->start();
-        emit sensorError(
-            QStringLiteral("gps"), QStringLiteral("stop-not-confirmed"));
-        return false;
-    }
-    if (m_geoclueClient && m_geoclueClient->isValid()) {
-        QDBusMessage stopMessage = QDBusMessage::createMethodCall(
-            m_geoclueClient->service(), m_geoclueClient->path(),
-            m_geoclueClient->interface(), QStringLiteral("Stop"));
-        const QDBusMessage stopReply =
-            QDBusConnection::systemBus().call(
-                stopMessage, QDBus::Block, 3000);
-        if (stopReply.type() == QDBusMessage::ErrorMessage) {
-            const QString error = stopReply.errorMessage();
-            qWarning() << "Failed to stop GPS:" << error;
-            emit sensorError(QStringLiteral("gps"), error);
-            m_gpsStopPending = true;
-            if (!m_gpsStopRetryTimer->isActive())
-                m_gpsStopRetryTimer->start();
-            return false;
-        }
-    }
-    if (!m_geoclueClientPath.isEmpty()) {
-        QDBusConnection::systemBus().disconnect(
-            QStringLiteral("org.freedesktop.GeoClue2"),
-            m_geoclueClientPath,
-            QStringLiteral("org.freedesktop.GeoClue2.Client"),
-            QStringLiteral("LocationUpdated"),
-            this,
-            SLOT(onLocationUpdated(QDBusObjectPath,QDBusObjectPath)));
-    }
-    m_geoclueClient.clear();
-    m_geoclueClientPath.clear();
-    m_gpsStopPending = false;
-    m_gpsStopRetryTimer->stop();
+    m_gnss.setInterval(0);
     return true;
 }
 
-void SensorFwBackend::onLocationUpdated(
-    const QDBusObjectPath &, const QDBusObjectPath &newLocation)
+void SensorFwBackend::onGpsFix(double latitude, double longitude,
+                               double altitude, double accuracy)
 {
-    if (m_gpsRequestedIntervalMs <= 0 ||
-        m_geoclueClientPath.isEmpty() ||
-        newLocation.path().isEmpty() ||
-        newLocation.path() == QLatin1String("/")) {
-        return;
-    }
-
-    QSharedPointer<QDBusInterface> location =
-        QSharedPointer<QDBusInterface>::create(
-            QStringLiteral("org.freedesktop.GeoClue2"),
-            newLocation.path(),
-            QStringLiteral("org.freedesktop.GeoClue2.Location"),
-            QDBusConnection::systemBus());
-    double latitude = 0.0;
-    double longitude = 0.0;
-    double altitude = 0.0;
-    double accuracy = 0.0;
-    qint64 sourceTimestampMs = 0;
-    if (!readDoubleProperty(location, QStringLiteral("Latitude"), &latitude) ||
-        !readDoubleProperty(location, QStringLiteral("Longitude"), &longitude) ||
-        !readDoubleProperty(location, QStringLiteral("Altitude"), &altitude) ||
-        !readDoubleProperty(location, QStringLiteral("Accuracy"), &accuracy) ||
-        !readLocationTimestamp(location, &sourceTimestampMs)) {
-        SensorReading reading;
-        reading.source = QStringLiteral("geoclue2");
-        reading.backendGeneration = m_backendGeneration;
-        reading.sessionMarker = m_gpsSessionMarker;
-        reading.fault = QStringLiteral("location_read_failed");
-        m_lastGpsReading = reading;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const SensorReading reading = gpsReadingFromValues(
+        latitude, longitude, altitude, accuracy, nowMs, nowMs);
+    if (reading.valid)
+        emit gpsReadingAvailable(reading);
+    else
         emit sensorError(QStringLiteral("gps"), reading.fault);
-        return;
-    }
-
-    m_lastGpsReading = gpsReadingFromValues(
-        latitude, longitude, altitude, accuracy, sourceTimestampMs,
-        QDateTime::currentMSecsSinceEpoch());
-    if (!m_lastGpsReading.valid)
-        emit sensorError(QStringLiteral("gps"), m_lastGpsReading.fault);
 }
 
-void SensorFwBackend::onGpsTimerTick()
+void SensorFwBackend::onGpsFault(const QString &reason)
 {
-    if (m_gpsRequestedIntervalMs <= 0 || m_gpsActiveInCycle)
-        return;
-    m_gpsActiveInCycle = startGpsClient();
-    if (!m_gpsActiveInCycle) {
-        m_gpsPeriodicTimer->start(5000);
-        return;
-    }
-    m_gpsOffTimer->start();
-}
-
-void SensorFwBackend::onGpsOffTimer()
-{
-    if (m_gpsRequestedIntervalMs <= 0)
-        return;
-    if (!stopGpsClient())
-        return;
-    m_gpsActiveInCycle = false;
-    m_gpsPeriodicTimer->start(
-        qMax(1000, m_gpsRequestedIntervalMs - 10000));
-}
-
-void SensorFwBackend::retryGpsStop()
-{
-    if (!m_gpsStopPending)
-        return;
-    if (!stopGpsClient())
-        return;
-    m_gpsActiveInCycle = false;
-    if (m_gpsRequestedIntervalMs > 0) {
-        m_gpsPeriodicTimer->start(
-            qMax(1000, m_gpsRequestedIntervalMs - 10000));
-    }
+    m_lastGpsReading.fault = reason;
+    emit sensorError(QStringLiteral("gps"), reason);
 }
 
 int SensorFwBackend::getAccelGyroInterval(SensorMode mode) const

@@ -54,8 +54,13 @@ add_executable(tst_mcuhistorysync tst_mcuhistorysync.cpp)
 target_link_libraries(tst_mcuhistorysync Qt5::Test powerd-core)
 add_test(NAME tst_mcuhistorysync COMMAND tst_mcuhistorysync)
 
-add_executable(tst_workoutcontroller tst_workoutcontroller.cpp)
-target_link_libraries(tst_workoutcontroller Qt5::Test powerd-core)
+add_executable(tst_gnss tst_gnss.cpp)
+target_link_libraries(tst_gnss Qt5::Test powerd-core)
+add_test(NAME tst_gnss COMMAND tst_gnss)
+
+add_executable(tst_workoutcontroller tst_workoutcontroller.cpp
+    ${CMAKE_SOURCE_DIR}/src/dbusinterface.cpp)
+target_link_libraries(tst_workoutcontroller Qt5::Test Qt5::DBus powerd-core)
 add_test(NAME tst_workoutcontroller COMMAND tst_workoutcontroller)
 
 add_executable(tst_userlifecycle tst_userlifecycle.cpp)

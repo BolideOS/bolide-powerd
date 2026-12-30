@@ -380,6 +380,7 @@ private:
     qint64 m_lastHeartRateWakeOverdueMs = 0;
 
     friend class TestHealthMonitor;
+    friend class TestWorkoutController;
 };
 
 #endif // HEALTHMONITOR_H
