@@ -1580,6 +1580,7 @@ void BatteryMonitor::setChargeLimitEnabled(bool enabled)
         writeInputSuspend(false);
         m_chargingSuspended = false;
     }
+    m_heldAtLimit = false;
 
     saveSettings();
     emit chargeLimitChanged(m_chargeLimitEnabled, m_chargeLimitPercent);
@@ -1601,6 +1602,11 @@ void BatteryMonitor::setChargeLimitPercent(int percent)
 
 void BatteryMonitor::enforceChargeLimit()
 {
+    if (!m_chargeLimitEnabled || !m_chargerConnected ||
+        m_level < m_chargeLimitPercent - 2 * CHARGE_LIMIT_HYSTERESIS)
+        m_heldAtLimit = false;
+    else if (m_chargingSuspended)
+        m_heldAtLimit = true;
     if (!m_chargeLimitEnabled || m_inputSuspendPath.isEmpty()) return;
 
     if (m_chargerConnected &&
@@ -1608,6 +1614,7 @@ void BatteryMonitor::enforceChargeLimit()
         // Battery at or above limit — suspend charging
         if (writeInputSuspend(true)) {
             m_chargingSuspended = true;
+            m_heldAtLimit = true;
             qInfo() << "BatteryMonitor: Charge limit reached (" << m_level
                     << "% >= " << m_chargeLimitPercent << "%), charging suspended";
         }

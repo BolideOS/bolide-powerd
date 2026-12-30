@@ -683,7 +683,10 @@ QString MceCompatibilityBridge::batteryStatus() const
 {
     if (!m_battery || m_battery->level() < 0)
         return QStringLiteral("unknown");
-    if (m_battery->level() >= 100 && m_battery->charging())
+    // "full" also at the charge limit: lipstick would otherwise take the falling
+    // level for a charger that is too weak and show a warning.
+    if ((m_battery->level() >= 100 && m_battery->charging()) ||
+        m_battery->heldAtChargeLimit())
         return QStringLiteral("full");
     if (m_battery->level() <= 5)
         return QStringLiteral("empty");

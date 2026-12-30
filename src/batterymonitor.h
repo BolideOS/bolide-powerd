@@ -69,6 +69,8 @@ public:
     int chargeLimitPercent() const;
     // True while the charger input is held off by the limit.
     bool chargingPaused() const { return m_chargingSuspended; }
+    // As full as the limit allows, including the short top-ups on the charger.
+    bool heldAtChargeLimit() const { return m_heldAtLimit; }
     void setChargeLimitEnabled(bool enabled);
     void setChargeLimitPercent(int percent);
 
@@ -203,6 +205,7 @@ private:
     bool m_chargeLimitEnabled;
     int m_chargeLimitPercent;    // 0-100, default 90
     bool m_chargingSuspended;    // true when we've written input_suspend=1
+    bool m_heldAtLimit = false;
     static const int CHARGE_LIMIT_HYSTERESIS = 2; // resume charging at (limit - 2)%
 
     // USB wakeup control — disable USB wakelock when cable unplugged

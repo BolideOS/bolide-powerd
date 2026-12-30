@@ -715,6 +715,11 @@ void TestBatteryMonitor::testChargeLimitPausesAndResumesWithHysteresis()
     monitor.enforceChargeLimit();
     QVERIFY(!monitor.chargingPaused());
     QCOMPARE(readSuspend(), QByteArray("0"));
+    // The top-up that follows is still "full" for the user.
+    QVERIFY(monitor.heldAtChargeLimit());
+    monitor.m_level = 80;
+    monitor.enforceChargeLimit();
+    QVERIFY(!monitor.heldAtChargeLimit());
 
     // Choosing 100 % (limit off) always releases the charger.
     monitor.m_level = 90;
