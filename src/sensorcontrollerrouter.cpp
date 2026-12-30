@@ -5,6 +5,12 @@
 #include <QDebug>
 #include <utility>
 
+namespace {
+
+const int kBackendRetryMs = 30000;
+
+} // namespace
+
 SensorControllerRouter::SensorControllerRouter(
     SubsystemController *subsystems, QObject *parent)
     : SensorControllerRouter(
@@ -28,6 +34,14 @@ SensorControllerRouter::SensorControllerRouter(
     , m_activeBackend(nullptr)
     , m_discoveryTimeoutMs(qMax(0, discoveryTimeoutMs))
 {
+    m_retryTimer.setSingleShot(true);
+    m_retryTimer.setInterval(kBackendRetryMs);
+    connect(&m_retryTimer, &QTimer::timeout, this, [this] {
+        if (!m_subsystems ||
+            m_subsystems->isActive(QStringLiteral("sensors"))) {
+            activateSensorFw();
+        }
+    });
     if (m_subsystems) {
         connect(m_subsystems, &SubsystemController::subsystemStateChanged,
                 this, &SensorControllerRouter::onSubsystemStateChanged);
@@ -111,6 +125,7 @@ bool SensorControllerRouter::finishPendingSensorBackend()
         candidate->deleteLater();
         qWarning() << "SensorControllerRouter: sensors subsystem active but"
                    << "SensorFW discovery failed";
+        m_retryTimer.start();
         return false;
     }
 
@@ -121,14 +136,16 @@ bool SensorControllerRouter::finishPendingSensorBackend()
         candidate->deleteLater();
         qWarning() << "SensorControllerRouter: failed to clear pre-existing"
                    << "sensor backend state";
+        m_retryTimer.start();
         return false;
     }
+    // One setting this device can't honour, such as HRV, must not cost the
+    // steps and heart rate that every other client depends on.
     if (!candidate->applyConfig(m_currentConfig)) {
-        candidate->deleteLater();
-        qWarning() << "SensorControllerRouter: failed to replay validated"
-                   << "sensor backend config";
-        return false;
+        qWarning() << "SensorControllerRouter: some sensor settings could not"
+                   << "be replayed";
     }
+    m_retryTimer.stop();
     if (m_activeBackend)
         m_activeBackend->deleteLater();
     m_activeBackend = candidate;
@@ -139,6 +156,7 @@ bool SensorControllerRouter::finishPendingSensorBackend()
 
 void SensorControllerRouter::deactivateSensorBackend()
 {
+    m_retryTimer.stop();
     if (m_pendingBackend) {
         m_pendingBackend->deleteLater();
         m_pendingBackend = nullptr;

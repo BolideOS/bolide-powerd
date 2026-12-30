@@ -497,7 +497,7 @@ private slots:
     void testAudioIdleWatchdogSparesAlarmsAndIsOffWithoutProbe();
     void testSensorRouterClearsPreexistingStateBeforeLeases();
     void testProfileReapplyKeepsActiveSensorLeases();
-    void testSensorRouterRejectsFailedReplay();
+    void testSensorRouterKeepsBackendWhenReplayFails();
     void testSensorRouterAcceptsLateDiscovery();
     void testRadioSyncWindowIsBoundedAndRetryable();
     void testRadioRequestedIgnoresProfileSyncState();
@@ -2473,7 +2473,7 @@ void TestSubsystems::testSensorRouterClearsPreexistingStateBeforeLeases()
     QCOMPARE(created->appliedIntervalMs(QStringLiteral("heart_rate")), 0);
 }
 
-void TestSubsystems::testSensorRouterRejectsFailedReplay()
+void TestSubsystems::testSensorRouterKeepsBackendWhenReplayFails()
 {
     FakeSubsystemRunner runner;
     SubsystemController controller(&runner);
@@ -2493,10 +2493,11 @@ void TestSubsystems::testSensorRouterRejectsFailedReplay()
     SensorConfig active;
     active.heart_rate = SensorMode::High;
     QVERIFY(!router.applyConfig(active));
+    // A setting the device refuses must not take the other sensors away.
     created->finishDiscovery();
-    QVERIFY(!router.isReady());
+    QVERIFY(router.isReady());
     QVERIFY(created->quiesceCount > 0);
-    QCOMPARE(created->appliedIntervalMs(QStringLiteral("heart_rate")), 0);
+    QVERIFY(router.setSensorInterval(QStringLiteral("heart_rate"), 1000));
 }
 
 void TestSubsystems::testProfileReapplyKeepsActiveSensorLeases()

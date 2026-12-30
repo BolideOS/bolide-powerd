@@ -159,6 +159,7 @@ private slots:
     void testPendingRequiredLeaseRejectsStart();
     void testPauseReleasesHighPowerAndResumeReacquires();
     void testStopRetriesPriorProfileRestore();
+    void testStopNeverHangs();
     void testRecentRecoveryReopensSession();
     void testStaleSessionFinalizesWithoutActivation();
     void testUnavailableSensorAndGnssFaults();
@@ -588,6 +589,48 @@ void TestWorkoutController::testStopRetriesPriorProfileRestore()
                  .contains(QStringLiteral("profile")));
     QCOMPARE(fixture.profiles.activeProfileId(), prior.id);
     QCOMPARE(fixture.leases.leaseCount(), 0);
+}
+
+void TestWorkoutController::testStopNeverHangs()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    WorkoutFixture fixture(dir.path());
+
+    // The sensor backend went away: nothing is left to switch off.
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("yoga")));
+    fixture.sensors.ready = false;
+    const QString steps = fixture.leases.acquireLease(
+        QStringLiteral("health"), QStringLiteral("daily"),
+        QStringLiteral("step_count"), 600000, 600000);
+    fixture.leases.applyProfileConfig(SensorConfig());
+    QVERIFY(fixture.workout.stopWorkout());
+    QVERIFY(!fixture.workout.active());
+    fixture.sensors.ready = true;
+    fixture.leases.releaseLease(steps);
+
+    // A subsystem that never settles only delays the stop.
+    QVERIFY(fixture.profiles.setActiveProfile(
+        QStringLiteral("smartwatch_indoor")));
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("hike")));
+    fixture.runner.failStarts = QStringLiteral("audio");
+    QVERIFY(!fixture.workout.stopWorkout());
+    QVERIFY(fixture.workout.active());
+    const double endMs =
+        static_cast<double>(QDateTime::currentMSecsSinceEpoch() - 61000);
+    fixture.workout.m_state[QStringLiteral("end_timestamp_ms")] = endMs + 30000;
+    QVERIFY(!fixture.workout.stopWorkout());
+    QCOMPARE(fixture.workout.m_state
+                 .value(QStringLiteral("end_timestamp_ms")).toDouble(),
+             endMs + 30000);
+    fixture.workout.m_state[QStringLiteral("end_timestamp_ms")] = endMs;
+    fixture.workout.onHeartbeat();
+    QVERIFY(!fixture.workout.active());
+    QCOMPARE(fixture.workout.state()
+                 .value(QStringLiteral("status")).toString(),
+             QStringLiteral("completed"));
+    QCOMPARE(fixture.profiles.activeProfileId(),
+             QStringLiteral("smartwatch_indoor"));
 }
 
 void TestWorkoutController::testRecentRecoveryReopensSession()

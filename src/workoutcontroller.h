@@ -111,7 +111,8 @@ private:
     bool completeVerifiedStart();
     void failStartVerification(const QString &reason);
     QString startPhaseName() const;
-    bool restoreProfileTransaction();
+    bool stopOverdue() const;
+    bool restoreProfileTransaction(bool force = false);
     bool acquireActiveLeases();
     bool acquireLease(const QString &sensorName, int intervalMs,
                       bool required);
@@ -230,7 +231,7 @@ private:
         30 * 60 * 1000;
     // Outlives a few missed heartbeats, but not a dead daemon.
     static constexpr int WAKE_LOCK_TIMEOUT_MS = 30000;
-    static constexpr int STOP_WAKE_LOCK_LIMIT_MS = 60000;
+    static constexpr int STOP_LIMIT_MS = 60000;
 
     friend class TestWorkoutController;
 };

@@ -653,12 +653,9 @@ void WorkoutController::syncWakeLock()
 {
     const QString status =
         m_state.value(QStringLiteral("status")).toString();
-    // A stop that can't finish keeps retrying, but not at the battery's cost.
+    // A stop that can't finish must not keep the watch awake for good.
     const bool changing = m_startPhase != StartPhase::Idle ||
-        (status == QLatin1String("stopping") &&
-         QDateTime::currentMSecsSinceEpoch() - m_state.value(
-             QStringLiteral("end_timestamp_ms")).toVariant().toLongLong() <
-             STOP_WAKE_LOCK_LIMIT_MS);
+        (status == QLatin1String("stopping") && !stopOverdue());
     const bool wanted = changing ||
         (m_active && !m_paused && status == QLatin1String("active") &&
          m_policy.heartRateRequired && m_policy.heartRateMovingMs <= 1000);
@@ -950,6 +947,10 @@ bool WorkoutController::stopWorkout()
             return true;
         }
         m_active = true;
+    } else if (m_state.value(QStringLiteral("status")).toString() ==
+               QLatin1String("stopping")) {
+        // Asking again must not move the end of the workout.
+        return retryStopTransition();
     }
     m_startVerificationTimer.stop();
     m_startPhase = StartPhase::Idle;
@@ -984,7 +985,9 @@ bool WorkoutController::retryStopTransition()
         ? m_leases->diagnostics()
             .value(QStringLiteral("pending_sensor_states")).toArray()
         : QJsonArray();
-    if (!pending.isEmpty()) {
+    const bool overdue = stopOverdue();
+    // Without a sensor backend nothing is left running to wait for.
+    if (!pending.isEmpty() && !overdue && m_sensors && m_sensors->isReady()) {
         recordFault(QStringLiteral("leases"), QStringLiteral("release_pending"));
         persistState();
         publishState(true);
@@ -992,7 +995,7 @@ bool WorkoutController::retryStopTransition()
     }
     // These two faults only describe a pending retry, not a failed stop.
     m_faults.remove(QStringLiteral("leases"));
-    if (!restoreProfileTransaction()) {
+    if (!restoreProfileTransaction(overdue)) {
         recordFault(QStringLiteral("profile"), QStringLiteral("restore_failed"));
         persistTransition(QStringLiteral("stopping"), m_active, m_paused);
         publishState(true);
@@ -1029,7 +1032,14 @@ bool WorkoutController::retryStopTransition()
     return true;
 }
 
-bool WorkoutController::restoreProfileTransaction()
+bool WorkoutController::stopOverdue() const
+{
+    return QDateTime::currentMSecsSinceEpoch() - m_state.value(
+        QStringLiteral("end_timestamp_ms")).toVariant().toLongLong() >=
+        STOP_LIMIT_MS;
+}
+
+bool WorkoutController::restoreProfileTransaction(bool force)
 {
     if (!m_profiles)
         return false;
@@ -1057,7 +1067,7 @@ bool WorkoutController::restoreProfileTransaction()
                 QStringLiteral("profile"),
                 requirements,
                 QStringLiteral("workout end")));
-    if (m_subsystems &&
+    if (!force && m_subsystems &&
         (!accepted ||
          !m_subsystems->isRequirementsApplied(
              QStringLiteral("profile"), requirements))) {

@@ -3,6 +3,7 @@
 
 #include "sensorcontroller.h"
 #include "subsystemcontroller.h"
+#include <QTimer>
 #include <functional>
 
 class SensorControllerRouter : public SensorController
@@ -57,6 +58,7 @@ private:
     SensorController *m_activeBackend;
     int m_discoveryTimeoutMs;
     SensorConfig m_currentConfig;
+    QTimer m_retryTimer;
 };
 
 #endif // SENSORCONTROLLERROUTER_H
