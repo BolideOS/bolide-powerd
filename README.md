@@ -1008,7 +1008,10 @@ no lease is held and no charger is present, and runs `idle_before_enter_s`
 (measured on the boot clock, so a clock change cannot stretch it). Display
 on, a lease or the charger cancels it; it starts again when the watch is quiet
 again. If powerd starts, or the policy changes, inside the window, the window
-is treated as having just started. At the end of the wait every veto is
+is treated as having just started. After the RTC woke the watch inside the
+window (a user alarm, or the longest BAND ran out), the wait is at most 120 s
+instead, so a handled alarm does not leave the watch up for ten minutes. At
+the end of the wait every veto is
 checked again; a veto that is present then waits for the next event instead of
 retrying. An entry is not started when less than 45 minutes of the window
 would remain at the end of the wait.

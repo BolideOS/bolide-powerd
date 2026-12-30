@@ -1288,6 +1288,12 @@ void TestBandController::testSuppression_data()
         << QStringLiteral("2026-12-16T01:30:00")
         << QStringLiteral("PASS exited") << false << QStringLiteral("key")
         << QStringLiteral("pass") << false;
+    QTest::newRow("rtc exit of an earlier window")
+        << QStringLiteral("2026-12-16T01:00:00")
+        << QStringLiteral("2026-12-16T07:00:00")
+        << QStringLiteral("2026-12-16T07:00:00")
+        << QStringLiteral("PASS cause=rtc") << false << QStringLiteral("rtc")
+        << QStringLiteral("pass") << false;
     QTest::newRow("no log, booted since")
         << QStringLiteral("2026-12-17T23:05:00") << wake << none << none
         << false << QStringLiteral("key") << QStringLiteral("unknown") << true;
@@ -1349,6 +1355,11 @@ void TestBandController::testSuppression()
     } else if (!charger) {
         QCOMPARE(object.value(QStringLiteral("state")).toString(),
                  QStringLiteral("waiting_idle"));
+        // After an RTC wake in this window BAND comes back sooner.
+        const bool soon = cause == QLatin1String("rtc") &&
+            epoch(entry) > epoch(QStringLiteral("2026-12-17T08:00:00"));
+        QCOMPARE(rig.entryTimer->atMs,
+                 rig.wallMs + (soon ? 120000 : 600000));
     }
     if (!entry.isEmpty()) {
         QCOMPARE(qint64(last.value(QStringLiteral("entry_epoch")).toDouble()),

@@ -48,6 +48,9 @@ const qint64 kAlarmMarginS = 120;
 const qint64 kMinWindowS = 45 * 60;
 const qint64 kRetryBackoffS = 30 * 60;
 const qint64 kDefaultManualS = 600;
+// An RTC wake inside the window was a user alarm or the BAND cap: once it is
+// handled, go back after this much quiet rather than the bedtime wait.
+const int kAfterRtcWakeIdleS = 120;
 // The watch boots from the RTC alarm this long before E at the latest.
 const qint64 kRtcSlackS = 180;
 const qint64 kRequestTtlS = 60;
@@ -1079,8 +1082,14 @@ void BandController::reevaluate()
         return;
     }
 
+    int idleS = m_policy.idleBeforeEnterS;
+    // suppressedIn() above has derived the last exit.
+    if (m_last.exitCause == kCauseRtc &&
+        m_last.entryEpoch * 1000 >= window.startMs) {
+        idleS = std::min(idleS, kAfterRtcWakeIdleS);
+    }
     const qint64 dueBoot = std::max(
-        m_quietSinceBootMs + qint64(m_policy.idleBeforeEnterS) * 1000,
+        m_quietSinceBootMs + qint64(idleS) * 1000,
         m_retryBootMs);
     const qint64 dueWall = std::max(nowWall + (dueBoot - nowBoot), nowWall + 1);
     // Too little of the window is left for a BAND to pay for itself.
