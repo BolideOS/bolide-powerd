@@ -343,6 +343,7 @@ private slots:
     void blankWatchdogDoesNotBlankNeverArmedDisplay();
     void userInteractionExtendsArmedInactivity();
     void heldTouchContactDefersNativeInactivity();
+    void profileChangeKeepsTheScreenOn();
     void heldTouchContactIsBounded();
     void touchBeforeBlankStartsCancelsIt();
     void touchWhileTouchStopsCancelsBlankAndRestoresTouch();
@@ -1474,6 +1475,34 @@ void TestDisplayController::userInteractionExtendsArmedInactivity()
     QTest::qWait(1000);
     QVERIFY(m_display->displayOn());
     QCOMPARE(m_runner->touchStops, 0);
+}
+
+void TestDisplayController::profileChangeKeepsTheScreenOn()
+{
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    finishInitial(QStringLiteral("off"));
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_operationQueue.isEmpty(), 1000);
+    // As after a restart with the panel lit: nothing is timing it yet.
+    m_display->m_nativeInactivityArmed = false;
+    m_display->m_nativeInactivityTimer.stop();
+
+    SystemConfig week;
+    week.always_on_display = false;
+    week.tilt_to_wake = false;
+    m_display->applyProfilePolicy(week, QStringLiteral("week"));
+    QTest::qWait(200);
+    QVERIFY(m_display->displayOn());
+    QCOMPARE(m_runner->touchStops, 0);
+    for (const auto &operation : m_display->m_operations)
+        QVERIFY(operation.type != DisplayController::OperationType::Display);
+    // It still goes off by itself when nobody touches it.
+    QVERIFY(m_display->m_nativeInactivityTimer.isActive());
 }
 
 void TestDisplayController::heldTouchContactDefersNativeInactivity()

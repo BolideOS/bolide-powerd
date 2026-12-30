@@ -205,6 +205,11 @@ void DisplayController::refresh()
 quint64 DisplayController::applyProfilePolicy(
     const SystemConfig &config, const QString &profileId)
 {
+    if (!supportsInputPolicy() && !m_blankOwed) {
+        // powerd times the panel itself, also when it started with it lit.
+        m_nativeInactivityArmed = true;
+        scheduleNativeInactivity();
+    }
     QJsonObject policy;
     policy[QStringLiteral("aod_enabled")] =
         config.always_on_display;
@@ -230,7 +235,9 @@ quint64 DisplayController::applyProfilePolicy(
     profileOperation.internal = true;
     const quint64 operation =
         enqueueOperation(profileOperation);
-    if (profileId == QLatin1String("week")) {
+    // Stopping a workout or picking a profile must not turn off a screen
+    // that is in use.
+    if (supportsInputPolicy() && profileId == QLatin1String("week")) {
         for (const QString &id : m_leases.keys()) {
             Operation release;
             release.type = OperationType::ReleaseLease;
