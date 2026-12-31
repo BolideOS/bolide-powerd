@@ -19,6 +19,7 @@ set(POWERD_CORE_SOURCES
     sysfsbackend.cpp
     radiocontroller.cpp
     radioidlewatch.cpp
+    heartratestrap.cpp
     radiosyncscheduler.cpp
     bandcontroller.cpp
     systemcontroller.cpp
@@ -65,6 +66,7 @@ set(POWERD_CORE_HEADERS
     sysfsbackend.h
     radiocontroller.h
     radioidlewatch.h
+    heartratestrap.h
     radiosyncscheduler.h
     bandcontroller.h
     systemcontroller.h

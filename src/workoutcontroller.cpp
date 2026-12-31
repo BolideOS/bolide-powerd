@@ -48,6 +48,7 @@ int barometerInterval(BaroMode mode)
 }
 
 const qint64 MAX_HEART_RATE_COVER_MS = 300000;
+const qint64 STRAP_HEART_RATE_VALID_MS = 10000;
 
 QJsonObject idleMetrics()
 {
@@ -370,6 +371,7 @@ bool WorkoutController::startWorkout(const QString &workoutType)
     m_lastHeartRateSessionMarker = 0;
     m_lastHeartRateSequence = 0;
     m_lastHeartRateMs = 0;
+    m_lastStrapHeartRateMs = 0;
     m_gpsCursor = SourceCursor();
     m_barometerCursor = SourceCursor();
     m_gpsVerified = false;
@@ -847,6 +849,7 @@ bool WorkoutController::pauseWorkout()
     syncWakeLock();
     m_track.interrupt();
     m_lastHeartRateMs = 0;
+    m_lastStrapHeartRateMs = 0;
     m_metrics[QStringLiteral("current_pace")] = 0.0;
     m_metrics[QStringLiteral("speed_mps")] = 0.0;
     applySensorConfig(pausedSensorConfig(), true);
@@ -1358,21 +1361,14 @@ void WorkoutController::collectHeartRateMetric(
     m_lastHeartRateBackendGeneration = reading.backendGeneration;
     m_lastHeartRateSessionMarker = reading.sessionMarker;
     m_lastHeartRateSequence = reading.sequence;
-    addToHeartRateStats(reading.value,
-                        reading.sourceTimestampMs > 0
-                            ? reading.sourceTimestampMs : nowMs);
-    m_metrics[QStringLiteral("heart_rate")] = reading.value;
+    if (strapInUse(nowMs))
+        return;
 
-    HealthStore::Sample sample;
-    sample.ts = reading.sourceTimestampMs > 0
-        ? reading.sourceTimestampMs : nowMs;
-    sample.metric = QStringLiteral("hr");
-    sample.value = reading.value;
+    HealthStore::Sample sample = recordHeartRate(
+        reading.value,
+        reading.sourceTimestampMs > 0 ? reading.sourceTimestampMs : nowMs,
+        reading.source);
     sample.quality = reading.quality;
-    sample.source = reading.source;
-    sample.sourceTs = sample.ts;
-    sample.workoutSessionId = m_sessionId;
-    sample.metadata[QStringLiteral("workout_type")] = m_workoutType;
     sample.metadata[QStringLiteral("timestamp_origin")] =
         reading.timestampOrigin;
     sample.metadata[QStringLiteral("sequence")] =
@@ -1382,6 +1378,51 @@ void WorkoutController::collectHeartRateMetric(
     sample.metadata[QStringLiteral("session_marker")] =
         static_cast<qint64>(reading.sessionMarker);
     appendSample(sample);
+}
+
+HealthStore::Sample WorkoutController::recordHeartRate(
+    double bpm, qint64 timestampMs, const QString &source)
+{
+    addToHeartRateStats(bpm, timestampMs);
+    m_metrics[QStringLiteral("heart_rate")] = bpm;
+    HealthStore::Sample sample;
+    sample.ts = timestampMs;
+    sample.metric = QStringLiteral("hr");
+    sample.value = bpm;
+    sample.source = source;
+    sample.sourceTs = timestampMs;
+    sample.workoutSessionId = m_sessionId;
+    sample.metadata[QStringLiteral("workout_type")] = m_workoutType;
+    return sample;
+}
+
+WorkoutController::HeartRateUse
+WorkoutController::continuousHeartRate() const
+{
+    const QString status = m_state.value(QStringLiteral("status")).toString();
+    // Bluetooth takes ten seconds to switch, and the workout's own sensors
+    // would have to wait for it: not before they run, nor before they stop.
+    if (!m_active || !m_policy.heartRateRequired ||
+        m_policy.heartRateMovingMs > 1000 ||
+        status == QLatin1String("starting")) {
+        return HeartRateUse::None;
+    }
+    return m_paused || status == QLatin1String("stopping")
+        ? HeartRateUse::Paused : HeartRateUse::Running;
+}
+
+void WorkoutController::addStrapHeartRate(int bpm, qint64 timestampMs)
+{
+    if (continuousHeartRate() != HeartRateUse::Running)
+        return;
+    m_lastStrapHeartRateMs = timestampMs;
+    appendSample(recordHeartRate(bpm, timestampMs, QStringLiteral("strap")));
+}
+
+bool WorkoutController::strapInUse(qint64 nowMs) const
+{
+    return m_lastStrapHeartRateMs > 0 &&
+        qAbs(nowMs - m_lastStrapHeartRateMs) < STRAP_HEART_RATE_VALID_MS;
 }
 
 // Weights by time, so the average stays right when the sampling interval
@@ -1860,6 +1901,7 @@ bool WorkoutController::restoreRecoveryState(
     m_lastHeartRateSessionMarker = 0;
     m_lastHeartRateSequence = 0;
     m_lastHeartRateMs = 0;
+    m_lastStrapHeartRateMs = 0;
     m_gpsCursor = SourceCursor();
     m_barometerCursor = SourceCursor();
     const QJsonObject sourceSequences =
@@ -2260,6 +2302,12 @@ QJsonObject WorkoutController::stateForClient(bool withLists) const
         m_sessionId.isEmpty()
         ? true
         : state.value(QStringLiteral("persistence_authoritative")).toBool(false);
+    if (m_active)
+        state[QStringLiteral("heart_rate_source")] =
+            strapInUse(nowMs) ? QStringLiteral("strap")
+                              : QStringLiteral("watch");
+    else
+        state.remove(QStringLiteral("heart_rate_source"));
     state[QStringLiteral("metrics")] = m_metrics;
     state[QStringLiteral("faults")] = m_faults;
     state[QStringLiteral("hr_history")] = heartRateHistory();

@@ -1289,6 +1289,42 @@ checksum, unknown range or DB write failure leaves the prior watermark intact.
 Workout history is exported from the same `workout_state` table as recent
 authoritative daemon-owned and imported sessions.
 
+## Bluetooth heart rate strap
+
+One Bluetooth LE strap (any that offers the standard Heart Rate service,
+0x180D) can be saved. `HeartRateStrap` then connects it over BlueZ in workouts
+whose profile reads heart rate every second, and its readings replace the
+watch's own. Workouts that sample less often (hikes) and everyday heart rate
+never use it, because the connection would keep Bluetooth on all day. Straps
+need no pairing.
+
+```json
+{
+  "address": "AA:BB:CC:DD:EE:FF",
+  "name": "HRM 600",
+  "state": "connected",
+  "bpm": 72,
+  "last_check": "ok"
+}
+```
+
+- `state`: `none` (no strap saved), `idle`, `starting` (waiting for
+  Bluetooth), `searching`, `connecting`, `connected` or `unavailable`.
+- `bpm`: the reading of the last 10 seconds, else 0.
+- `last_check`: `""` during a check or when there was none since powerd
+  started, `ok` once a reading came, `failed` when the check ended without one.
+
+Bluetooth is requested (requirement owner `heart-rate-strap`) only during such
+a workout or a check. A paused workout keeps the connection for two minutes.
+A strap that is out of range is looked for again after 5 s, then less often,
+up to every two minutes. In airplane mode it is unavailable.
+
+The watch's own sensor keeps running and takes over as soon as the strap has
+been silent for 10 seconds. The live workout state says which one is in use:
+`heart_rate_source` is `strap` or `watch`, and stored samples from the strap
+have the source `strap`. The choice is kept in `heart-rate-strap.json` in the
+configuration directory.
+
 ## User-manager lifecycle handoff
 
 Powerd never stops `user@1000` directly. It owns root-written lifecycle state
@@ -1497,6 +1533,9 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `SetBandSchedule` | `json: string` | bool | Partial update of `enabled`, `bedtime_minute`, `wake_minute`, `min_battery_percent`, `heart_rate`; anything unknown or out of range returns false and changes nothing |
 | `EnterBand` | `reason: string` | JSON string | Manual entry (`"manual"` or `"manual:<seconds>"`); runs the same vetoes, works while the schedule is disabled, never bypasses a veto. `"idle[:<seconds>]"` is for a button on a lit screen (Settings' **Start now**): when `display_on` is the only veto, it turns the panel off and enters once it reports off, dropping the request after 10 s; the reply detail is then `waiting_display_off`. Returns `{"ok":bool,"detail":"..."}` |
 | `CancelBand` | none | bool | Remove a pending request file and stop an entry that is not committed yet; false when there was nothing to cancel |
+| `GetHeartRateStrap` | none | JSON string | The saved Bluetooth heart rate strap and its state; `{}` without the feature; see [Bluetooth heart rate strap](#bluetooth-heart-rate-strap) |
+| `SetHeartRateStrap` | `address: string, name: string` | bool | Save the strap to use in workouts and check it. An empty address forgets it. An invalid address returns false and changes nothing |
+| `CheckHeartRateStrap` | none | bool | Look for the saved strap for up to a minute and show its reading; false without a saved strap |
 | `GetDisplayTimeoutMs` | none | int | Current persisted screen-inactivity timeout in milliseconds (default 7000, i.e. today's behaviour) |
 | `SetDisplayTimeoutMs` | `ms: int` | bool | Persist a new inactivity timeout; must be one of `GetDisplayTimeoutChoicesMs()`. Read by both the inactivity timer and the lifecycle arm, so it takes effect immediately with no restart |
 | `GetDisplayTimeoutChoicesMs` | none | JSON string | Allowed timeout values in ms: `[5000, 7000, 15000, 30000, 60000, 120000, 300000]` (5 s, 7 s, 15 s, 30 s, 1 min, 2 min, 5 min) |
@@ -1787,6 +1826,7 @@ capacity remains unavailable.
 | `WorkoutStateChanged` | `stateJson: string` | Confirmed transition or five-second metric update. The five-second update has no `samples` or `recent_workouts` |
 | `BatteryLevelChanged` | `level, charging` | Battery level changes |
 | `BandScheduleChanged` | none | The BAND policy, or the state it publishes, changed (see below) |
+| `HeartRateStrapChanged` | none | The saved strap, its state, its reading or the outcome of a check changed |
 
 ## Building
 

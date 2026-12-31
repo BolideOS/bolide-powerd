@@ -95,6 +95,14 @@ else()
     add_test(NAME tst_bandcontroller COMMAND tst_bandcontroller)
 endif()
 
+add_executable(tst_heartratestrap tst_heartratestrap.cpp)
+target_link_libraries(tst_heartratestrap Qt5::Test Qt5::DBus powerd-core)
+if(DBUS_RUN_SESSION)
+    add_test(NAME tst_heartratestrap
+        COMMAND ${DBUS_RUN_SESSION} -- ${CMAKE_CROSSCOMPILING_EMULATOR}
+            $<TARGET_FILE:tst_heartratestrap>)
+endif()
+
 add_executable(tst_wakelease tst_wakelease.cpp)
 target_link_libraries(tst_wakelease Qt5::Test Qt5::DBus powerd-core)
 if(DBUS_RUN_SESSION)

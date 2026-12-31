@@ -35,6 +35,7 @@
 #include "healthmonitor.h"
 #include "bandstepsimport.h"
 #include "mcuhistorysync.h"
+#include "heartratestrap.h"
 #include "workoutcontroller.h"
 #include "userlifecyclecontroller.h"
 #include "microcoresync.h"
@@ -720,6 +721,25 @@ int main(int argc, char *argv[])
             mcuHistory.abort();
     });
     dbusIface.setMcuHistorySync(&mcuHistory);
+
+    HeartRateStrap strap(&subsystems,
+                         configDir + QStringLiteral("/heart-rate-strap.json"),
+                         bus);
+    QObject::connect(&strap, &HeartRateStrap::reading,
+                     &workoutController, &WorkoutController::addStrapHeartRate);
+    const auto updateStrap = [&strap, &workoutController] {
+        using Use = WorkoutController::HeartRateUse;
+        const Use use = workoutController.continuousHeartRate();
+        strap.setWorkout(use == Use::Running ? HeartRateStrap::Workout::Running
+                         : use == Use::Paused ? HeartRateStrap::Workout::Paused
+                                              : HeartRateStrap::Workout::None);
+    };
+    QObject::connect(&workoutController,
+                     &WorkoutController::workoutStateChanged,
+                     &strap, updateStrap);
+    updateStrap();
+    dbusIface.setHeartRateStrap(&strap);
+
     QObject::connect(&displayController, &DisplayController::displayStateChanged,
                      &mcuHistory, [&mcuHistory](const QString &state) {
         if (state != QLatin1String("off"))

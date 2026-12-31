@@ -313,6 +313,18 @@
     <method name="CancelBand">
       <arg name="cancelled" type="b" direction="out"/>
     </method>
+    <!-- Bluetooth chest strap for workouts. The JSON is in the README. -->
+    <method name="GetHeartRateStrap">
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="SetHeartRateStrap">
+      <arg name="address" type="s" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+      <arg name="accepted" type="b" direction="out"/>
+    </method>
+    <method name="CheckHeartRateStrap">
+      <arg name="started" type="b" direction="out"/>
+    </method>
 
     <!-- Signals -->
     <signal name="ActiveProfileChanged">
@@ -325,6 +337,8 @@
     <signal name="RadioSyncScheduleChanged"/>
 
     <signal name="BandScheduleChanged"/>
+
+    <signal name="HeartRateStrapChanged"/>
 
     <signal name="WorkoutStarted">
       <arg name="workoutType" type="s"/>

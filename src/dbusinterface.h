@@ -24,6 +24,7 @@ class DisplayController;
 class SystemController;
 class RadioSyncScheduler;
 class BandController;
+class HeartRateStrap;
 class McuHistorySync;
 
 class DBusInterface : public QDBusAbstractAdaptor
@@ -49,6 +50,7 @@ public:
     // Lets a health summary request start a rate-limited pull of the MCU
     // history, and relays its imports as HealthDataUpdated.
     void setMcuHistorySync(McuHistorySync *sync);
+    void setHeartRateStrap(HeartRateStrap *strap);
 
 public Q_SLOTS:
     // Profile management
@@ -171,6 +173,15 @@ public Q_SLOTS:
     // Withdraws a pending request or an entry that has not been committed.
     bool CancelBand();
 
+    // The user's Bluetooth chest strap: {address, name, state, bpm,
+    // last_check}, as in HeartRateStrap::state(). {} without one.
+    QString GetHeartRateStrap();
+    // Uses this strap in workouts and tries it now. An empty address forgets
+    // it. False when the address is wrong or could not be saved.
+    bool SetHeartRateStrap(const QString &address, const QString &name);
+    // Connects for a minute. False without a strap.
+    bool CheckHeartRateStrap();
+
     // Screen inactivity timeout, in milliseconds, before the panel blanks
     // with no interaction leases held. See
     // DisplayController::inactivityTimeoutChoicesMs() for the allowed values.
@@ -195,6 +206,7 @@ Q_SIGNALS:
     void RadioSyncScheduleChanged();
     void RadioOffScheduleChanged();
     void BandScheduleChanged();
+    void HeartRateStrapChanged();
     void DisplayTimeoutChanged(int ms);
 
 private Q_SLOTS:
@@ -238,6 +250,7 @@ private:
     RadioSyncScheduler *m_radioOffSchedule;
     BandController *m_band;
     McuHistorySync *m_mcuSync = nullptr;
+    HeartRateStrap *m_strap = nullptr;
     QHash<quint64, PendingDisplayReply> m_pendingDisplayReplies;
     QString m_cachedProfilesJson;  // Invalidated on ProfilesChanged
 

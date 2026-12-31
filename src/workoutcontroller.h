@@ -61,6 +61,14 @@ public:
         m_wakeLockDirectory = directory;
     }
 
+    enum class HeartRateUse { None, Paused, Running };
+    // Whether the workout records heart rate all the time, as a chest strap
+    // does. Changes with workoutStateChanged.
+    HeartRateUse continuousHeartRate() const;
+    // A reading of the chest strap. It counts instead of the watch's own
+    // sensor until none has come for a while.
+    void addStrapHeartRate(int bpm, qint64 timestampMs);
+
     bool active() const { return m_active; }
     bool paused() const { return m_paused; }
     QString stateJson(bool withLists = true) const;
@@ -133,6 +141,9 @@ private:
     void collectHeartRateMetric(
         const SensorController::SensorReading &reading, qint64 nowMs);
     void addToHeartRateStats(double bpm, qint64 timestampMs);
+    HealthStore::Sample recordHeartRate(
+        double bpm, qint64 timestampMs, const QString &source);
+    bool strapInUse(qint64 nowMs) const;
     void collectGpsMetric(
         const SensorController::SensorReading &reading, qint64 nowMs);
     void collectBarometerMetric(
@@ -194,6 +205,7 @@ private:
     quint64 m_lastHeartRateSessionMarker;
     quint64 m_lastHeartRateSequence;
     qint64 m_lastHeartRateMs;
+    qint64 m_lastStrapHeartRateMs = 0;
     WorkoutTrack m_track;
     SourceCursor m_gpsCursor;
     SourceCursor m_barometerCursor;

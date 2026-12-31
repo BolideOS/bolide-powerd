@@ -10,6 +10,7 @@
 #include "userlifecyclecontroller.h"
 #include "displaycontroller.h"
 #include "systemcontroller.h"
+#include "heartratestrap.h"
 #include "mcuhistorysync.h"
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -673,6 +674,14 @@ void DBusInterface::setMcuHistorySync(McuHistorySync *sync)
         });
 }
 
+void DBusInterface::setHeartRateStrap(HeartRateStrap *strap)
+{
+    m_strap = strap;
+    if (m_strap)
+        connect(m_strap, &HeartRateStrap::changed,
+                this, &DBusInterface::HeartRateStrapChanged);
+}
+
 void DBusInterface::onProfileManagerActiveProfileChanged(const QString &id, const QString &name)
 {
     emit ActiveProfileChanged(id, name);
@@ -1197,6 +1206,27 @@ QString DBusInterface::EnterBand(const QString &reason)
 bool DBusInterface::CancelBand()
 {
     return m_band && m_band->cancel();
+}
+
+QString DBusInterface::GetHeartRateStrap()
+{
+    return compactJson(m_strap ? m_strap->state() : QJsonObject());
+}
+
+bool DBusInterface::SetHeartRateStrap(const QString &address,
+                                      const QString &name)
+{
+    if (!m_strap)
+        return false;
+    if (m_lifecycleController)
+        m_lifecycleController->setDemand(
+            QStringLiteral("settings"), true, 30);
+    return m_strap->setStrap(address, name);
+}
+
+bool DBusInterface::CheckHeartRateStrap()
+{
+    return m_strap && m_strap->check();
 }
 
 int DBusInterface::GetDisplayTimeoutMs()

@@ -26,6 +26,7 @@
 #include "audioleasemanager.h"
 #include "wakeleasemanager.h"
 #include "bandcontroller.h"
+#include "heartratestrap.h"
 #include "subsystemcontroller.h"
 
 namespace {
@@ -146,6 +147,7 @@ private slots:
     void testExplicitSensorLeaseApi();
     void testAudioLeaseApi();
     void testWakeLeaseApi();
+    void testHeartRateStrapApi();
     void testBandApi();
     void testGetHealthSummary();
     void testHealthSettingsDbusAndFileShareValidationAndSignal();
@@ -1062,6 +1064,12 @@ void TestDBusInterface::testDisplayDbusContract()
         {QStringLiteral("EnterBand"),
          QStringLiteral("s->s")},
         {QStringLiteral("CancelBand"),
+         QStringLiteral("->b")},
+        {QStringLiteral("GetHeartRateStrap"),
+         QStringLiteral("->s")},
+        {QStringLiteral("SetHeartRateStrap"),
+         QStringLiteral("ss->b")},
+        {QStringLiteral("CheckHeartRateStrap"),
          QStringLiteral("->b")}};
     for (auto it = expected.constBegin();
          it != expected.constEnd(); ++it) {
@@ -1079,6 +1087,8 @@ void TestDBusInterface::testDisplayDbusContract()
     QCOMPARE(signalSignatures.value(
         QStringLiteral("BandScheduleChanged")),
         QString());
+    QVERIFY(signalSignatures.contains(
+        QStringLiteral("HeartRateStrapChanged")));
 }
 
 void TestDBusInterface::testGetHealthSummary()
@@ -2703,6 +2713,35 @@ void TestDBusInterface::testAudioLeaseApi()
                              !subsystems.isActive(QStringLiteral("audio")),
                              5000);
     delete interface;
+}
+
+void TestDBusInterface::testHeartRateStrapApi()
+{
+    QCOMPARE(m_interface->GetHeartRateStrap(), QStringLiteral("{}"));
+    QVERIFY(!m_interface->SetHeartRateStrap(QString(), QString()));
+    QVERIFY(!m_interface->CheckHeartRateStrap());
+
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    HeartRateStrap strap(nullptr,
+                         root.filePath(QStringLiteral("strap.json")),
+                         QDBusConnection(QStringLiteral("not connected")));
+    m_interface->setHeartRateStrap(&strap);
+    QSignalSpy changed(m_interface, &DBusInterface::HeartRateStrapChanged);
+    QVERIFY(!m_interface->CheckHeartRateStrap());
+    QVERIFY(!m_interface->SetHeartRateStrap(QStringLiteral("strap"),
+                                            QString()));
+    QCOMPARE(changed.count(), 0);
+    QVERIFY(m_interface->SetHeartRateStrap(
+        QStringLiteral("00:22:D0:00:00:01"), QStringLiteral("HRM")));
+    QVERIFY(changed.count() > 0);
+    const QJsonObject state = QJsonDocument::fromJson(
+        m_interface->GetHeartRateStrap().toUtf8()).object();
+    QCOMPARE(state.value(QStringLiteral("name")).toString(),
+             QStringLiteral("HRM"));
+    QCOMPARE(state.value(QStringLiteral("bpm")).toInt(-1), 0);
+    QVERIFY(m_interface->CheckHeartRateStrap());
+    m_interface->setHeartRateStrap(nullptr);
 }
 
 void TestDBusInterface::testBandApi()

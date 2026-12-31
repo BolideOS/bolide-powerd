@@ -150,6 +150,8 @@ private slots:
     void testExactHikeProfileMapping();
     void testStartAndStopRestoreProfile();
     void testHighHeartRateWorkoutRecordsContinuously();
+    void testStrapReplacesTheWatchSensor();
+    void testStrapIsForContinuousHeartRate();
     void testNormalWorkoutKeepsEverydayHeartRate();
     void testProfileChoicesDescribeTheirSensors();
     void testRequestsAreAcceptedDuringATransition();
@@ -241,6 +243,104 @@ void TestWorkoutController::testHighHeartRateWorkoutRecordsContinuously()
     QVERIFY(fixture.store.open());
     QCOMPARE(fixture.store.querySamples(
         QStringLiteral("hr"), 0, nowMs + 60000).size(), 3);
+}
+
+void TestWorkoutController::testStrapReplacesTheWatchSensor()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    WorkoutFixture fixture(dir.path());
+    using Use = WorkoutController::HeartRateUse;
+    QCOMPARE(fixture.workout.continuousHeartRate(), Use::None);
+    fixture.workout.addStrapHeartRate(
+        90, QDateTime::currentMSecsSinceEpoch());
+
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("yoga")));
+    QTRY_COMPARE(fixture.workout.continuousHeartRate(), Use::Running);
+    const auto shown = [&] {
+        return fixture.workout.state().value(QStringLiteral("metrics"))
+            .toObject().value(QStringLiteral("heart_rate")).toInt();
+    };
+    const auto source = [&] {
+        return QJsonDocument::fromJson(fixture.workout.stateJson().toUtf8())
+            .object().value(QStringLiteral("heart_rate_source")).toString();
+    };
+    SensorController::SensorReading hr;
+    hr.valid = true;
+    hr.fresh = true;
+    hr.source = QStringLiteral("sensorfw");
+    hr.backendGeneration = 1;
+    hr.sessionMarker = 1;
+    const auto watchReads = [&](int bpm) {
+        ++hr.sequence;
+        hr.value = bpm;
+        hr.sourceTimestampMs = QDateTime::currentMSecsSinceEpoch();
+        fixture.sensors.heartRateReadingAvailable(hr);
+    };
+
+    watchReads(101);
+    QCOMPARE(shown(), 101);
+    QCOMPARE(source(), QStringLiteral("watch"));
+    // The watch takes over once the strap has been silent for a while.
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    fixture.workout.addStrapHeartRate(119, nowMs - 11000);
+    QCOMPARE(source(), QStringLiteral("watch"));
+    watchReads(102);
+    QCOMPARE(shown(), 102);
+
+    fixture.workout.addStrapHeartRate(120, nowMs);
+    QCOMPARE(source(), QStringLiteral("strap"));
+    watchReads(103);
+    QCOMPARE(shown(), 120);
+
+    QVERIFY(fixture.workout.flushSamples());
+    QVERIFY(fixture.store.open());
+    QStringList saved;
+    for (const QJsonValue &value : fixture.store.querySamples(
+             QStringLiteral("hr"), 0, nowMs + 60000)) {
+        const QJsonObject sample = value.toObject();
+        saved << QStringLiteral("%1 %2")
+                     .arg(sample.value(QStringLiteral("source")).toString())
+                     .arg(sample.value(QStringLiteral("value")).toInt());
+    }
+    saved.sort();
+    QCOMPARE(saved, (QStringList{
+        QStringLiteral("sensorfw 101"), QStringLiteral("sensorfw 102"),
+        QStringLiteral("strap 119"), QStringLiteral("strap 120")}));
+
+    QVERIFY(fixture.workout.pauseWorkout());
+    QCOMPARE(fixture.workout.continuousHeartRate(), Use::Paused);
+    fixture.workout.addStrapHeartRate(130, nowMs + 1000);
+    QCOMPARE(shown(), 120);
+    QVERIFY(fixture.workout.resumeWorkout());
+    QTRY_COMPARE(fixture.workout.continuousHeartRate(), Use::Running);
+    QCOMPARE(source(), QStringLiteral("watch"));
+
+    QVERIFY(fixture.workout.stopWorkout());
+    QTRY_COMPARE(fixture.workout.continuousHeartRate(), Use::None);
+    QVERIFY(source().isEmpty());
+}
+
+// Profiles that measure now and then do it to save the battery.
+void TestWorkoutController::testStrapIsForContinuousHeartRate()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    WorkoutFixture fixture(dir.path());
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("hike")));
+    QTRY_COMPARE(fixture.workout.state().value(
+        QStringLiteral("status")).toString(), QStringLiteral("active"));
+    QCOMPARE(fixture.workout.continuousHeartRate(),
+             WorkoutController::HeartRateUse::None);
+    QVERIFY(fixture.workout.stopWorkout());
+
+    QVERIFY(fixture.profiles.setWorkoutProfile(
+        QStringLiteral("other"), QStringLiteral("week")));
+    QVERIFY(fixture.workout.startWorkout(QStringLiteral("other")));
+    QTRY_COMPARE(fixture.workout.state().value(
+        QStringLiteral("status")).toString(), QStringLiteral("active"));
+    QCOMPARE(fixture.workout.continuousHeartRate(),
+             WorkoutController::HeartRateUse::None);
 }
 
 void TestWorkoutController::testNormalWorkoutKeepsEverydayHeartRate()
