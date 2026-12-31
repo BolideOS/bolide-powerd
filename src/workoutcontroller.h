@@ -60,7 +60,7 @@ public:
 
     bool active() const { return m_active; }
     bool paused() const { return m_paused; }
-    QString stateJson() const;
+    QString stateJson(bool withLists = true) const;
     QJsonObject state() const;
     // The power profiles worth offering for a workout, best known first, with
     // the sensors each one runs: {id, name, description, heart_rate_ms, gps_ms}.

@@ -63,6 +63,11 @@
       <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QString"/>
     </method>
 
+    <method name="GetWorkoutLiveState">
+      <arg name="state" type="s" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QString"/>
+    </method>
+
     <method name="GetRecentWorkouts">
       <arg name="limit" type="i" direction="in"/>
       <arg name="workouts" type="s" direction="out"/>

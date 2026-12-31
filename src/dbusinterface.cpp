@@ -354,6 +354,12 @@ QString DBusInterface::GetWorkoutState()
             "\"source\":\"powerd\",\"persistence_authoritative\":true}");
 }
 
+QString DBusInterface::GetWorkoutLiveState()
+{
+    return m_workoutController ? m_workoutController->stateJson(false)
+                               : GetWorkoutState();
+}
+
 QString DBusInterface::GetRecentWorkouts(int limit)
 {
     QJsonArray workouts;

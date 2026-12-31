@@ -657,15 +657,36 @@ void TestWorkoutController::testRecentRecoveryReopensSession()
 {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const auto setFix = [](WorkoutFixture &fixture, double latitude,
+                           qint64 timestampMs) {
+        auto &gps = fixture.sensors.gps;
+        gps.valid = true;
+        gps.fresh = true;
+        gps.latitude = latitude;
+        gps.longitude = 7.0;
+        gps.accuracy = 5.0;
+        gps.sequence = 1;
+        gps.backendGeneration = 1;
+        gps.sessionMarker = 1;
+        gps.source = QStringLiteral("gnss_hal");
+        gps.sourceTimestampMs = timestampMs;
+        gps.observedAtMs = timestampMs;
+    };
     QString sessionId;
     {
         WorkoutFixture first(dir.path());
-        QVERIFY(first.workout.startWorkout(QStringLiteral("hike")));
+        setFix(first, 46.0, nowMs - 10000);
+        QVERIFY(first.workout.startWorkout(QStringLiteral("cycling")));
+        first.workout.onHeartbeat();
+        QVERIFY(first.workout.persistState());
         sessionId = first.workout.state()
             .value(QStringLiteral("session_id")).toString();
     }
 
     WorkoutFixture second(dir.path(), true);
+    // About 222 m in 10 s: too fast for a runner, not for a bike.
+    setFix(second, 46.002, nowMs);
     QVERIFY(second.workout.recover(
         QDateTime::currentMSecsSinceEpoch()));
     QCOMPARE(second.workout.state()
@@ -673,6 +694,11 @@ void TestWorkoutController::testRecentRecoveryReopensSession()
     QVERIFY(second.workout.active());
     QCOMPARE(second.leases.leaseCount(QStringLiteral("step_count")), 1);
     QCOMPARE(second.leases.leaseCount(QStringLiteral("gps")), 1);
+    second.workout.onHeartbeat();
+    const double distance = second.workout.state()
+        .value(QStringLiteral("metrics")).toObject()
+        .value(QStringLiteral("distance_m")).toDouble();
+    QVERIFY2(qAbs(distance - 222) < 5, qPrintable(QString::number(distance)));
     QVERIFY(second.workout.stopWorkout());
 }
 

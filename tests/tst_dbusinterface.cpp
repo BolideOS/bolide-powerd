@@ -2143,6 +2143,14 @@ void TestDBusInterface::testWorkoutStatePauseResume()
     QCOMPARE(state.value(QStringLiteral("workout_type")).toString(),
              QStringLiteral("hike"));
     QVERIFY(state.value(QStringLiteral("persistence_authoritative")).toBool());
+    const QJsonObject live = QJsonDocument::fromJson(
+        m_interface->GetWorkoutLiveState().toUtf8()).object();
+    QCOMPARE(live.value(QStringLiteral("session_id")),
+             state.value(QStringLiteral("session_id")));
+    QVERIFY(live.contains(QStringLiteral("metrics")));
+    QVERIFY(state.contains(QStringLiteral("recent_workouts")));
+    QVERIFY(!live.contains(QStringLiteral("recent_workouts")));
+    QVERIFY(!live.contains(QStringLiteral("samples")));
     const QJsonObject readWhileActive = QJsonDocument::fromJson(
         m_interface->GetWorkout(
             state.value(QStringLiteral("session_id")).toString()).toUtf8())

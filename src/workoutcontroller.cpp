@@ -272,8 +272,8 @@ QJsonArray WorkoutController::profileChoices() const
          "GPS every minute, heart rate every 15 seconds. Saves battery."},
         {"ultra_saver_outdoor", "Ultra hike",
          "GPS every minute, heart rate every 30 minutes. Lasts longest."},
-        {"performance_outdoor", "Outdoor, screen on",
-         "Like Outdoor, and the screen stays on. Uses the most battery."},
+        {"performance_outdoor", "Outdoor, phone linked",
+         "Like Outdoor, and Bluetooth stays on. Uses the most battery."},
     };
     QJsonArray choices;
     if (!m_profiles)
@@ -1777,12 +1777,6 @@ bool WorkoutController::finalizeStale(
     m_metrics = state.value(QStringLiteral("metrics")).toObject();
     if (m_metrics.isEmpty())
         m_metrics = idleMetrics();
-    m_track.start(WorkoutTrack::maxSpeedFor(m_workoutType));
-    if (!m_paused && m_gpsCursor.accepted)
-        m_track.resumeFrom(
-            m_gpsCursor.sourceTimestampMs,
-            m_metrics.value(QStringLiteral("latitude")).toDouble(),
-            m_metrics.value(QStringLiteral("longitude")).toDouble());
     m_active = false;
     m_paused = false;
     m_state[QStringLiteral("end_timestamp_ms")] =
@@ -1910,6 +1904,12 @@ bool WorkoutController::restoreRecoveryState(
     m_pendingSamples.clear();
     m_active = false;
     m_paused = state.value(QStringLiteral("paused")).toBool();
+    m_track.start(WorkoutTrack::maxSpeedFor(m_workoutType));
+    if (!m_paused && m_gpsCursor.accepted)
+        m_track.resumeFrom(
+            m_gpsCursor.sourceTimestampMs,
+            m_metrics.value(QStringLiteral("latitude")).toDouble(),
+            m_metrics.value(QStringLiteral("longitude")).toDouble());
     m_startPhase = StartPhase::Idle;
     m_profileRequirementsVerified = false;
     m_startVerificationDeadlineMs =
@@ -2213,10 +2213,11 @@ QJsonObject WorkoutController::state() const
     return stateForClient();
 }
 
-QString WorkoutController::stateJson() const
+QString WorkoutController::stateJson(bool withLists) const
 {
     return QString::fromUtf8(
-        QJsonDocument(stateForClient()).toJson(QJsonDocument::Compact));
+        QJsonDocument(stateForClient(withLists))
+            .toJson(QJsonDocument::Compact));
 }
 
 void WorkoutController::publishState(bool force)
@@ -2227,6 +2228,5 @@ void WorkoutController::publishState(bool force)
     m_lastPublishedMs = nowMs;
     // The five-second update leaves out the lists, which cost several
     // database queries and most of the message.
-    emit workoutStateChanged(QString::fromUtf8(
-        QJsonDocument(stateForClient(force)).toJson(QJsonDocument::Compact)));
+    emit workoutStateChanged(stateJson(force));
 }

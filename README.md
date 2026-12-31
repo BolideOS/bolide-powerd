@@ -1456,6 +1456,7 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `ResumeWorkout` | none | `bool` | Reacquire and verify workout leases before resuming |
 | `StopWorkout` | none | `bool` | End workout, go back to previous profile. True once the end is saved; the state reads `stopping` until the sensors are off |
 | `GetWorkoutState` | none | JSON string | Authoritative state, metrics, samples, faults and history |
+| `GetWorkoutLiveState` | none | JSON string | `GetWorkoutState` without `samples` and `recent_workouts`, for a screen that reads it every few seconds |
 | `GetRecentWorkouts` | `limit: int` | JSON array string | Completed workouts, with the limit clamped to 1..500 |
 | `GetWorkout` | `sessionId: string` | JSON string | One persisted workout plus bounded grouped samples |
 | `GetWorkoutSummary` | `sessionId: string` | JSON string | Figures and short series of one workout for a watch screen, a few kilobytes; see below |

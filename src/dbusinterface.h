@@ -66,6 +66,7 @@ public Q_SLOTS:
     bool ResumeWorkout();
     bool StopWorkout();
     QString GetWorkoutState();
+    QString GetWorkoutLiveState();
     QString GetRecentWorkouts(int limit);
     QString GetWorkout(const QString &sessionId);
     QString GetWorkoutSummary(const QString &sessionId);
