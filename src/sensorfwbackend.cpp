@@ -1282,7 +1282,11 @@ bool SensorFwBackend::setHrvMode(HrvMode mode)
         return true;
 
     if (!isAvailable(QStringLiteral("hrv"))) {
-        qWarning() << "HRV sensor not available on this device";
+        // Asked for with every profile change, and the answer never changes.
+        static bool reported = false;
+        if (!reported)
+            qWarning() << "HRV sensor not available on this device";
+        reported = true;
         emit sensorError(QStringLiteral("hrv"),
                          QStringLiteral("Unsupported by current sensor backend"));
         return false;

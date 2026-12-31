@@ -217,13 +217,13 @@ quint64 DisplayController::applyProfilePolicy(
     }
     PolicyPatch patch;
     QString error;
-    if (!policyPatchValid(policy, &patch, &error) || !policySupported(patch)) {
-        if (error.isEmpty())
-            error = QStringLiteral("display-policy-unsupported");
+    if (!policyPatchValid(policy, &patch, &error)) {
         qWarning() << "DisplayController: invalid profile policy"
                    << error;
         return 0;
     }
+    if (!policySupported(patch))
+        return 0;
     Operation profileOperation;
     profileOperation.type = OperationType::Policy;
     profileOperation.policy = patch;
