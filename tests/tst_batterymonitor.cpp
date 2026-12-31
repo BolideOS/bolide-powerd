@@ -343,6 +343,11 @@ void TestBatteryMonitor::testPredictionCharging()
 
     double hoursToFull = prediction["hours_to_full"].toDouble();
     QVERIFY(hoursToFull > 3.0 && hoursToFull < 5.0);
+
+    // Charging ends at the limit: 20 percent to go instead of 40.
+    monitor.m_chargeLimitEnabled = true;
+    monitor.m_chargeLimitPercent = 80;
+    QCOMPARE(monitor.prediction()["hours_to_full"].toDouble(), hoursToFull / 2);
 }
 
 void TestBatteryMonitor::testPredictionInsufficientData()

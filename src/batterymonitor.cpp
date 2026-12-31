@@ -355,7 +355,9 @@ QJsonObject BatteryMonitor::prediction() const
 
         if (chargingSamples > 0 && timeSpan > 0 && chargeGain > 0) {
             double chargeRatePerHour = (chargeGain * 3600.0) / timeSpan;
-            int remaining = 100 - m_level;
+            // Charging stops at the limit, so that is as full as it gets.
+            const int target = m_chargeLimitEnabled ? m_chargeLimitPercent : 100;
+            const int remaining = qMax(0, target - m_level);
             double hoursToFull = remaining / chargeRatePerHour;
             result["charging"] = true;
             result["hours_to_full"] = qRound(hoursToFull * 10.0) / 10.0;
