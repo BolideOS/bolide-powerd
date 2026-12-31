@@ -10,15 +10,15 @@
 // The Beluga MDSS driver restores the last level written to the LED class
 // device on every unblank, and the first frame after boot bypasses that
 // bookkeeping. With no writer the saved level stays 0 and the panel is black
-// while powerd reports it on. Levels use the mce scale (1..100); the raw
-// value written to the kernel is never 0.
+// while powerd reports it on. Levels use the mce scale, from a floor that can
+// still be read indoors; the raw value written to the kernel is never 0.
 class DisplayBrightness final : public QObject
 {
     Q_OBJECT
 
 public:
     enum : int {
-        kMinPercent = 1,
+        kMinPercent = 10,
         kMaxPercent = 100,
         kDefaultPercent = 100,
     };

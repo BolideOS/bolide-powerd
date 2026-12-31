@@ -59,6 +59,9 @@ const auto kLockBlank =
     QStringLiteral("/system/osso/dsm/locks/tklock_blank_disable");
 const auto kBrightness =
     QStringLiteral("/system/osso/dsm/display/display_brightness");
+// Read only. Without it clients take the maximum to be 0.
+const auto kMaxBrightness = QStringLiteral(
+    "/system/osso/dsm/display/max_display_brightness_levels");
 
 constexpr quint32 kMaster = 1U << 0;
 constexpr quint32 kCellular = 1U << 1;
@@ -183,6 +186,7 @@ MceCompatibilityBridge::MceCompatibilityBridge(
     m_config.insert(kTap, QString());
     m_config.insert(kBlank, 0);
     m_config.insert(kLockBlank, 0);
+    m_config.insert(kMaxBrightness, int(DisplayBrightness::kMaxPercent));
 
     if (m_display) {
         connect(m_display, &DisplayController::displayStateChanged,
@@ -641,7 +645,7 @@ bool MceCompatibilityBridge::handleRequest(
         const QString keyish = arguments.first().toString();
         int count = 0;
         for (auto it = m_config.begin(); it != m_config.end(); ++it) {
-            if (!it.key().contains(keyish))
+            if (!it.key().contains(keyish) || it.key() == kMaxBrightness)
                 continue;
             const QVariant reset =
                 it.key() == kAod ? QVariant(false)
@@ -788,15 +792,28 @@ QVariant MceCompatibilityBridge::configValue(const QString &key) const
 bool MceCompatibilityBridge::setConfigValue(
     const QString &key, const QVariant &value, const QString &sender)
 {
-    if (!m_config.contains(key))
+    if (!m_config.contains(key) || key == kMaxBrightness)
         return false;
     QVariant normalized = value;
     if (key == kAod || key == kTilt)
         normalized = value.toBool();
     else if (key == kTap)
         normalized = value.toString();
-    else if (key == kBrightness)
-        normalized = DisplayBrightness::clampPercent(value.toInt());
+    else if (key == kBrightness) {
+        // Clients pass -1 for "level unknown". Taking that as the darkest
+        // level would leave a screen nobody can read.
+        bool ok = false;
+        const int percent = value.toInt(&ok);
+        if (!ok || percent <= 0) {
+            qWarning() << "MCE compatibility bridge: refused brightness"
+                       << value << "from" << sender;
+            emitSignal(
+                QStringLiteral("config_change_ind"),
+                {key, QVariant::fromValue(QDBusVariant(m_config.value(key)))});
+            return false;
+        }
+        normalized = DisplayBrightness::clampPercent(percent);
+    }
     else
         normalized = value.toInt();
     if (key == kBrightness && m_brightness)

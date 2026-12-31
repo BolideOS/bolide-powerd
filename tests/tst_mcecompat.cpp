@@ -590,6 +590,15 @@ void TestMceCompatibilityBridge::backlightIsServedPersistedAndRestoredOnUnblank(
                      .arguments().value(0).value<QDBusVariant>()
                      .variant().toInt(), 100);
 
+        const auto maximumKey = QStringLiteral(
+            "/system/osso/dsm/display/max_display_brightness_levels");
+        call(QStringLiteral("set_config"),
+             {maximumKey, QVariant::fromValue(QDBusVariant(0))});
+        call(QStringLiteral("reset_config"), {maximumKey});
+        QCOMPARE(call(QStringLiteral("get_config"), {maximumKey})
+                     .arguments().value(0).value<QDBusVariant>()
+                     .variant().toInt(), 100);
+
         // The kernel loses the level on a blank; the next unblank must
         // put it back instead of leaving the panel black.
         QVERIFY(setBrightness(50));
@@ -599,8 +608,14 @@ void TestMceCompatibilityBridge::backlightIsServedPersistedAndRestoredOnUnblank(
                 QDBusMessage::ReplyMessage);
         QTRY_COMPARE(ledValue(), 128);
 
-        QVERIFY(setBrightness(0));
-        QCOMPARE(ledValue(), 3);
+        QVERIFY(!setBrightness(-1));
+        QVERIFY(!setBrightness(0));
+        QCOMPARE(ledValue(), 128);
+        QCOMPARE(call(QStringLiteral("get_config"), {brightnessKey})
+                     .arguments().value(0).value<QDBusVariant>()
+                     .variant().toInt(), 50);
+        QVERIFY(setBrightness(1));
+        QCOMPARE(ledValue(), 26);
         QCOMPARE(call(QStringLiteral("reset_config"), {brightnessKey})
                      .arguments().value(0).toInt(), 1);
         QCOMPARE(ledValue(), 255);
@@ -611,10 +626,14 @@ void TestMceCompatibilityBridge::backlightIsServedPersistedAndRestoredOnUnblank(
     // The destructor flushed the last value; a new instance resumes it.
     DisplayBrightness restored(led, state);
     QCOMPARE(restored.percent(), 40);
-    QCOMPARE(DisplayBrightness::rawLevel(1, 255), 3);
+    QCOMPARE(DisplayBrightness::rawLevel(1, 255), 26);
     QCOMPARE(DisplayBrightness::rawLevel(1, 10), 1);
-    QCOMPARE(DisplayBrightness::rawLevel(-5, 255), 3);
+    QCOMPARE(DisplayBrightness::rawLevel(-5, 255), 26);
     QCOMPARE(DisplayBrightness::rawLevel(1000, 255), 255);
+
+    // A level stored below the floor by an older version is not resumed.
+    QVERIFY(writeFile(state, "1\n"));
+    QCOMPARE(DisplayBrightness(led, state).percent(), 100);
 }
 
 void TestMceCompatibilityBridge::bridgeStartAnnouncesTheCurrentBrightness()
