@@ -162,6 +162,10 @@ private slots:
     void testStopNeverHangs();
     void testRecentRecoveryReopensSession();
     void testStopBeforeRecoveryKeepsTheWorkout();
+    void testRestartBeforeRecoveryKeepsTheSensors();
+    void testUnsavedStopBeforeRecoveryIsRefused();
+    void testRecoveryWithAnUnreadableDatabaseIsNotStuck();
+    void testLateRecoveryKeepsTheEndOfAStoppedWorkout();
     void testStaleSessionFinalizesWithoutActivation();
     void testUnavailableSensorAndGnssFaults();
     void testAsyncStartWaitsForVerifiedRequirementsAndLeases();
@@ -751,6 +755,108 @@ void TestWorkoutController::testStopBeforeRecoveryKeepsTheWorkout()
     QVERIFY(second.workout.stopWorkout());
 }
 
+void TestWorkoutController::testRestartBeforeRecoveryKeepsTheSensors()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    {
+        WorkoutFixture first(dir.path());
+        QVERIFY(first.workout.startWorkout(QStringLiteral("cycling")));
+    }
+    {
+        WorkoutFixture second(dir.path(), true);
+        second.workout.expectRecovery();
+    }
+    WorkoutFixture third(dir.path(), true);
+    third.workout.expectRecovery();
+    QVERIFY(third.workout.recover());
+    QVERIFY(third.workout.active());
+    QCOMPARE(third.leases.leaseCount(QStringLiteral("gps")), 1);
+    QCOMPARE(third.leases.leaseCount(QStringLiteral("heart_rate")), 1);
+    QVERIFY(third.workout.stopWorkout());
+}
+
+void TestWorkoutController::testUnsavedStopBeforeRecoveryIsRefused()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString database = dir.path() + QStringLiteral("/health.db");
+    {
+        WorkoutFixture first(dir.path());
+        QVERIFY(first.workout.startWorkout(QStringLiteral("yoga")));
+    }
+    WorkoutFixture second(dir.path(), true);
+    second.workout.expectRecovery();
+    const auto status = [&second]() {
+        return second.workout.state()
+            .value(QStringLiteral("status")).toString();
+    };
+    second.store.close();
+    const QFileDevice::Permissions mode = QFile::permissions(database);
+    QVERIFY(QFile::setPermissions(database, QFileDevice::Permissions()));
+    QVERIFY(!second.workout.stopWorkout());
+    QCOMPARE(status(), QStringLiteral("resuming"));
+    QVERIFY(QFile::setPermissions(database, mode));
+    QVERIFY(!second.workout.stopWorkout());
+    QCOMPARE(status(), QStringLiteral("stopping"));
+    QVERIFY(second.workout.recover());
+    QCOMPARE(status(), QStringLiteral("completed"));
+}
+
+void TestWorkoutController::testRecoveryWithAnUnreadableDatabaseIsNotStuck()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString database = dir.path() + QStringLiteral("/health.db");
+    {
+        WorkoutFixture first(dir.path());
+        QVERIFY(first.workout.startWorkout(QStringLiteral("yoga")));
+    }
+    WorkoutFixture second(dir.path(), true);
+    second.workout.expectRecovery();
+    second.store.close();
+    const QFileDevice::Permissions mode = QFile::permissions(database);
+    QVERIFY(QFile::setPermissions(database, QFileDevice::Permissions()));
+    second.workout.recover();
+    QVERIFY(QFile::setPermissions(database, mode));
+    if (second.workout.active())
+        QVERIFY(second.workout.stopWorkout());
+    QVERIFY2(second.workout.startWorkout(QStringLiteral("yoga")),
+             qPrintable(second.workout.stateJson()));
+    QVERIFY(second.workout.stopWorkout());
+}
+
+void TestWorkoutController::testLateRecoveryKeepsTheEndOfAStoppedWorkout()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QJsonObject persisted;
+    {
+        WorkoutFixture first(dir.path());
+        QVERIFY(first.workout.startWorkout(QStringLiteral("yoga")));
+        persisted = first.workout.state();
+    }
+    const double end =
+        QDateTime::currentMSecsSinceEpoch() - 3 * 60 * 60 * 1000;
+    persisted[QStringLiteral("status")] = QStringLiteral("stopping");
+    persisted[QStringLiteral("pending_final_status")] =
+        QStringLiteral("completed");
+    persisted[QStringLiteral("end_timestamp_ms")] = end;
+    persisted[QStringLiteral("last_heartbeat")] = end;
+    HealthStore store(dir.path() + QStringLiteral("/health.db"));
+    QVERIFY(store.open());
+    QVERIFY(store.saveWorkoutState(persisted));
+    store.close();
+
+    WorkoutFixture second(dir.path(), true);
+    second.workout.expectRecovery();
+    QVERIFY(second.workout.recover());
+    const QJsonObject done = second.workout.state();
+    QCOMPARE(done.value(QStringLiteral("status")).toString(),
+             QStringLiteral("completed"));
+    QCOMPARE(done.value(QStringLiteral("end_timestamp_ms")).toDouble(), end);
+}
+
 void TestWorkoutController::testStaleSessionFinalizesWithoutActivation()
 {
     QTemporaryDir dir;
@@ -768,9 +874,9 @@ void TestWorkoutController::testStaleSessionFinalizesWithoutActivation()
         QVERIFY(first.workout.startWorkout(QStringLiteral("hike")));
         persisted = first.workout.state();
     }
-    persisted[QStringLiteral("last_heartbeat")] =
-        static_cast<double>(
-            QDateTime::currentMSecsSinceEpoch() - 2 * 60 * 60 * 1000);
+    const double heartbeat =
+        QDateTime::currentMSecsSinceEpoch() - 2 * 60 * 60 * 1000;
+    persisted[QStringLiteral("last_heartbeat")] = heartbeat;
     HealthStore store(dir.path() + QStringLiteral("/health.db"));
     QVERIFY(store.open());
     QVERIFY(store.saveWorkoutState(persisted));
@@ -792,6 +898,9 @@ void TestWorkoutController::testStaleSessionFinalizesWithoutActivation()
     QCOMPARE(second.workout.state()
                  .value(QStringLiteral("status")).toString(),
              QStringLiteral("stale_finalized"));
+    QCOMPARE(second.workout.state()
+                 .value(QStringLiteral("end_timestamp_ms")).toDouble(),
+             heartbeat);
     QCOMPARE(second.profiles.activeProfileId(),
              QStringLiteral("smartwatch_indoor"));
     QCOMPARE(second.leases.leaseCount(), 0);

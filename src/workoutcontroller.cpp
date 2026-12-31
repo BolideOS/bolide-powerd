@@ -189,6 +189,9 @@ WorkoutController::WorkoutController(
 WorkoutController::~WorkoutController()
 {
     releaseWakeLock();
+    // Until recover() has run, only the saved state is complete.
+    if (m_recoveryPending)
+        return;
     const QString status =
         m_state.value(QStringLiteral("status")).toString();
     if (!m_active && status != QLatin1String("starting") &&
@@ -943,6 +946,7 @@ bool WorkoutController::stopWorkout()
         // recover() finish it.
         if (m_state.value(QStringLiteral("status")).toString() !=
             QLatin1String("stopping")) {
+            const QJsonObject unsaved = m_state;
             const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
             const bool paused =
                 m_state.value(QStringLiteral("paused")).toBool();
@@ -953,7 +957,10 @@ bool WorkoutController::stopWorkout()
                 static_cast<double>(nowMs);
             m_state[QStringLiteral("pending_final_status")] =
                 QStringLiteral("completed");
-            persistTransition(QStringLiteral("stopping"), false, paused);
+            // An end that is not saved would be forgotten by recover().
+            if (!persistTransition(
+                    QStringLiteral("stopping"), false, paused))
+                m_state = unsaved;
             publishState(true);
         }
         return false;
@@ -1800,8 +1807,11 @@ bool WorkoutController::finalizeStale(
         m_metrics = idleMetrics();
     m_active = false;
     m_paused = false;
+    // It ended when the watch went down, not when it came back.
+    const double heartbeat =
+        state.value(QStringLiteral("last_heartbeat")).toDouble();
     m_state[QStringLiteral("end_timestamp_ms")] =
-        static_cast<double>(nowMs);
+        heartbeat > 0 ? heartbeat : static_cast<double>(nowMs);
     recordFault(QStringLiteral("recovery"), QStringLiteral("stale_session"));
     m_state[QStringLiteral("pending_final_status")] =
         QStringLiteral("stale_finalized");
@@ -2017,19 +2027,26 @@ void WorkoutController::expectRecovery()
 
 bool WorkoutController::recover(qint64 nowMs)
 {
-    m_recoveryPending = false;
     if (nowMs <= 0)
         nowMs = QDateTime::currentMSecsSinceEpoch();
-    const QJsonObject state = unfinishedState();
+    QJsonObject state = unfinishedState();
+    // The database may be unreadable for a moment; expectRecovery() read it.
+    if (state.isEmpty() && m_recoveryPending)
+        state = m_state;
+    m_recoveryPending = false;
     if (state.isEmpty())
         return false;
 
     const qint64 heartbeat =
         state.value(QStringLiteral("last_heartbeat")).toVariant().toLongLong();
-    if (heartbeat <= 0 || nowMs - heartbeat > m_recoveryMaxAgeMs)
+    // A stop has its own end time, however long ago that was.
+    const bool stopping =
+        state.value(QStringLiteral("status")).toString() ==
+        QLatin1String("stopping");
+    if (!stopping &&
+        (heartbeat <= 0 || nowMs - heartbeat > m_recoveryMaxAgeMs))
         return finalizeStale(state, nowMs);
-    if (state.value(QStringLiteral("status")).toString() ==
-        QLatin1String("stopping")) {
+    if (stopping) {
         m_state = state;
         m_sessionId = state.value(QStringLiteral("session_id")).toString();
         m_workoutType = state.value(QStringLiteral("workout_type")).toString();
