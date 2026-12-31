@@ -5,6 +5,10 @@ After=dbus.service
 [Service]
 Type=dbus
 BusName=org.bolideos.powerd
+# The 4.9 kernel ignores the umask for the unnamed temporary files QSaveFile
+# makes, so a state file starts out writable by everyone. Rewriting keeps the
+# mode, so taking the write bits away once is enough.
+ExecStartPre=-/bin/sh -c 'chmod go-w /home/ceres/.config/bolide-powerd/* /var/lib/bolide/display-brightness'
 ExecStart=/usr/bin/bolide-powerd
 # Qt writes plain stderr lines, which journald files as info and its
 # MaxLevelStore=warning then drops, so every powerd warning (a radio idle
