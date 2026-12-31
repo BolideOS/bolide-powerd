@@ -934,7 +934,8 @@ Map workout types to profiles so you can switch with one tap:
   "treadmill": "health_indoor",
   "indoor_run": "health_indoor",
   "outdoor_run": "health_outdoor",
-  "cycling": "performance_outdoor",
+  "outdoor_walk": "health_indoor",
+  "cycling": "health_outdoor",
   "hike": "hike_balanced",
   "ultra_hike": "ultra_saver_outdoor",
   "swimming": "health_indoor",
@@ -944,11 +945,14 @@ Map workout types to profiles so you can switch with one tap:
 }
 ```
 
+Runs, rides and hikes use GPS. A walk counts steps and heart rate without it,
+like the indoor sports.
+
 Settings and the fitness app let the user pick a profile per workout type
-(`SetWorkoutProfile`) from `GetWorkoutProfileChoices`: a short list from Normal
-to Outdoor with the heart-rate and GPS interval each one runs, followed by any
-other profile already in use and any the user made. A saved choice is never replaced; the canonical mapping
-only fills types that have none.
+(`SetWorkoutProfile`) from `GetWorkoutProfileChoices`: a short list, named by
+whether GPS is on, with the heart-rate and GPS interval each one runs, followed
+by any other profile already in use and any the user made. A saved choice is
+never replaced; the canonical mapping only fills types that have none.
 
 A workout whose profile has heart rate off (Normal) keeps the everyday
 measurements running. Any other workout replaces them with its own.

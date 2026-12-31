@@ -264,16 +264,16 @@ QJsonArray WorkoutController::profileChoices() const
     static const struct { const char *id, *name, *description; } kChoices[] = {
         {"week", "Normal",
          "Steps, and heart rate every 10 minutes. Same as every day."},
-        {"health_indoor", "Indoor",
-         "Steps, and heart rate every second."},
-        {"health_outdoor", "Outdoor",
+        {"health_indoor", "GPS off",
+         "Steps, and heart rate every second. For walks and indoors."},
+        {"health_outdoor", "GPS on",
          "Steps, heart rate every second and GPS."},
-        {"hike_balanced", "Long hike",
+        {"hike_balanced", "GPS on, long hike",
          "GPS every minute, heart rate every 15 seconds. Saves battery."},
-        {"ultra_saver_outdoor", "Ultra hike",
+        {"ultra_saver_outdoor", "GPS on, ultra hike",
          "GPS every minute, heart rate every 30 minutes. Lasts longest."},
-        {"performance_outdoor", "Outdoor, phone linked",
-         "Like Outdoor, and Bluetooth stays on. Uses the most battery."},
+        {"performance_outdoor", "GPS on, phone linked",
+         "Like GPS on, and Bluetooth stays on. Uses the most battery."},
     };
     QJsonArray choices;
     if (!m_profiles)

@@ -295,7 +295,8 @@ void TestProfileManager::testDefaultWorkoutProfiles()
     
     QCOMPARE(workouts.value(QStringLiteral("treadmill")), QStringLiteral("health_indoor"));
     QCOMPARE(workouts.value(QStringLiteral("outdoor_run")), QStringLiteral("health_outdoor"));
-    QCOMPARE(workouts.value(QStringLiteral("cycling")), QStringLiteral("performance_outdoor"));
+    QCOMPARE(workouts.value(QStringLiteral("outdoor_walk")), QStringLiteral("health_indoor"));
+    QCOMPARE(workouts.value(QStringLiteral("cycling")), QStringLiteral("health_outdoor"));
     QCOMPARE(workouts.value(QStringLiteral("hike")),
              QStringLiteral("hike_balanced"));
     QVERIFY(workouts.value(QStringLiteral("hiking")).isEmpty());
