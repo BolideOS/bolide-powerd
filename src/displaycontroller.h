@@ -287,6 +287,7 @@ private:
     void scheduleNativeInactivity();
     bool cancelPendingInactivityBlank();
     void setBlankOwed(bool owed);
+    void timePanelAfterLease();
     void armBlankWatchdog(int delayMs = 0);
     void markStateUnknown(const QString &reason);
     void markStateFault(const QString &reason, bool retryable);

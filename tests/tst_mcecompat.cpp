@@ -100,6 +100,9 @@ private slots:
     void cpuKeepaliveReleaseFailureIsExplicit();
     void genericDisplayOnUsesNativeInactivity();
     void blanksAfterSevenSecondsWithoutALease();
+    void plugNoticeCanBeTurnedOffAtOnce();
+    void offRefusedForALeaseStillEndsDark();
+    void offRefusedForALeaseDoesNotHitALaterTouch();
     void powerKeyThatBlanksALitDisplayAnswersTheAlarm();
     void introspectionIsWellFormedForQmlClients();
     void backlightIsServedPersistedAndRestoredOnUnblank();
@@ -515,6 +518,46 @@ void TestMceCompatibilityBridge::blanksAfterSevenSecondsWithoutALease()
     QCOMPARE(m_display->displayState(), QStringLiteral("on"));
     QTRY_COMPARE_WITH_TIMEOUT(
         m_display->displayState(), QStringLiteral("off"), 2000);
+}
+
+void TestMceCompatibilityBridge::plugNoticeCanBeTurnedOffAtOnce()
+{
+    emit m_battery->chargerConnectedChanged(true);
+    QTRY_COMPARE(m_display->displayState(), QStringLiteral("on"));
+    QVERIFY(m_display->requestDisplayState(false) != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(
+        m_display->displayState(), QStringLiteral("off"), 1000);
+}
+
+void TestMceCompatibilityBridge::offRefusedForALeaseStillEndsDark()
+{
+    QVERIFY(call(QStringLiteral("req_display_blanking_pause")).type() ==
+            QDBusMessage::ReplyMessage);
+    QTRY_COMPARE(m_display->state().value(
+                     QStringLiteral("lease_count")).toInt(), 1);
+    QCOMPARE(m_display->displayState(), QStringLiteral("on"));
+    QVERIFY(m_display->requestDisplayState(false) != 0);
+    // Outlast the blank watchdog, which looks after 3 s.
+    QTest::qWait(3600);
+    QCOMPARE(m_display->displayState(), QStringLiteral("on"));
+    QVERIFY(call(QStringLiteral("req_display_cancel_blanking_pause")).type() ==
+            QDBusMessage::ReplyMessage);
+    QTRY_COMPARE_WITH_TIMEOUT(
+        m_display->displayState(), QStringLiteral("off"), 8500);
+}
+
+void TestMceCompatibilityBridge::offRefusedForALeaseDoesNotHitALaterTouch()
+{
+    QVERIFY(call(QStringLiteral("req_display_blanking_pause")).type() ==
+            QDBusMessage::ReplyMessage);
+    QTRY_COMPARE(m_display->displayState(), QStringLiteral("on"));
+    QVERIFY(m_display->requestDisplayState(false) != 0);
+    QVERIFY(call(QStringLiteral("req_display_cancel_blanking_pause")).type() ==
+            QDBusMessage::ReplyMessage);
+    QTest::qWait(1000);
+    m_display->noteUserInteraction();
+    QTest::qWait(4000);
+    QCOMPARE(m_display->displayState(), QStringLiteral("on"));
 }
 
 void TestMceCompatibilityBridge::powerKeyThatBlanksALitDisplayAnswersTheAlarm()

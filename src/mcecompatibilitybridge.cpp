@@ -43,7 +43,6 @@ const auto kMceRequestInterface = QStringLiteral("com.nokia.mce.request");
 const auto kMceSignalInterface = QStringLiteral("com.nokia.mce.signal");
 constexpr int kVisualLeaseMs = 60000;
 constexpr int kRtcWakeHandoffMs = 5000;
-constexpr int kChargerLeaseMs = 7000;
 constexpr int kMinBlankingLeaseMs = 1000;
 constexpr int kMaxBlankingLeaseMs = 300000;
 
@@ -295,11 +294,8 @@ bool MceCompatibilityBridge::start()
     }
     onDisplayStateChanged();
     publishBatteryState();
-    if (m_battery && m_battery->chargerConnected()) {
-        beginDisplayLease(
-            QStringLiteral("mce-charger"),
-            QStringLiteral("charger"), kChargerLeaseMs);
-    }
+    if (m_battery && m_battery->chargerConnected())
+        showChargerNotice();
     qInfo() << "MCE compatibility bridge owns" << kMceService;
     return true;
 }
@@ -909,13 +905,17 @@ void MceCompatibilityBridge::onBatteryChanged()
 void MceCompatibilityBridge::onChargerConnectedChanged(bool connected)
 {
     publishBatteryState();
-    if (connected) {
-        beginDisplayLease(
-            QStringLiteral("mce-charger"),
-            QStringLiteral("charger"), kChargerLeaseMs);
-    } else {
-        endDisplayLease(QStringLiteral("mce-charger"));
-    }
+    if (connected)
+        showChargerNotice();
+}
+
+// Not a lease: one would refuse the screen-off tile while it lasts.
+void MceCompatibilityBridge::showChargerNotice()
+{
+    if (!m_display || !m_active)
+        return;
+    m_display->requestDisplayState(true);
+    m_display->noteUserInteraction();
 }
 
 void MceCompatibilityBridge::publishBatteryState()

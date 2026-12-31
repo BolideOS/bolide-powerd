@@ -1033,6 +1033,7 @@ void DisplayController::continueOperation(const Operation &operation)
         }
         if (!operation.displayOn &&
             !m_leases.isEmpty()) {
+            timePanelAfterLease();
             failCurrentOperation(
                 QStringLiteral("display-input-lease-active"),
                 false, true);
@@ -2488,6 +2489,16 @@ void DisplayController::setBlankOwed(bool owed)
     armBlankWatchdog();
 }
 
+// A blank refused for a lease has already disarmed the inactivity timer. Arm
+// it again, or nothing turns the panel off once the lease is gone.
+void DisplayController::timePanelAfterLease()
+{
+    if (supportsInputPolicy() || !supportsDisplayLeases())
+        return;
+    m_nativeInactivityArmed = true;
+    setBlankOwed(false);
+}
+
 void DisplayController::armBlankWatchdog(int delayMs)
 {
     if (supportsInputPolicy() || !supportsDisplayLeases())
@@ -2511,7 +2522,7 @@ void DisplayController::onBlankWatchdog()
         return;
     }
     if (!m_leases.isEmpty()) {
-        setBlankOwed(false);
+        timePanelAfterLease();
         armBlankWatchdog(kBlankWatchdogBackendDownMs);
         return;
     }

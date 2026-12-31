@@ -86,6 +86,7 @@ private:
     void emitSignal(
         const QString &name, const QVariantList &arguments);
     void publishBatteryState();
+    void showChargerNotice();
     void beginDisplayLease(
         const QString &owner, const QString &purpose, int ttlMs);
     void endDisplayLease(const QString &owner);
