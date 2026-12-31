@@ -1,5 +1,6 @@
 #include "profilemanager.h"
 #include "common.h"
+#include "statefile.h"
 #include <QDir>
 #include <QFile>
 #include <QSaveFile>
@@ -377,7 +378,7 @@ bool ProfileManager::saveProfiles()
     QString filePath = profilesFilePath();
     QSaveFile file(filePath);
     
-    if (!file.open(QIODevice::WriteOnly)) {
+    if (!openStateFile(file)) {
         qWarning() << "Failed to open profiles file for writing:" << filePath;
         return false;
     }

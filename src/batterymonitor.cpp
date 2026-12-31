@@ -1,6 +1,7 @@
 #include "batterymonitor.h"
 #include "powersupplyobserver.h"
 #include "common.h"
+#include "statefile.h"
 #include <QFile>
 #include <QSaveFile>
 #include <QDir>
@@ -1039,7 +1040,7 @@ void BatteryMonitor::saveHealthData()
 
     QString path = m_configDir + "/" + QString::fromLatin1(POWERD_HEALTH_FILE);
     QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly)) {
+    if (!openStateFile(file)) {
         qWarning() << "Failed to save battery health data to:" << path;
         return;
     }
@@ -1174,7 +1175,7 @@ void BatteryMonitor::saveHistory()
     QString historyPath = m_configDir + "/" + QString::fromLatin1(POWERD_BATTERY_FILE);
     QSaveFile file(historyPath);
 
-    if (!file.open(QIODevice::WriteOnly)) {
+    if (!openStateFile(file)) {
         qWarning() << "Failed to save battery history to:" << historyPath;
         return;
     }
@@ -1704,7 +1705,7 @@ void BatteryMonitor::saveSettings()
     obj[QStringLiteral("charge_limit")] = cl;
 
     QSaveFile f(path);
-    if (!f.open(QIODevice::WriteOnly)) {
+    if (!openStateFile(f)) {
         qWarning() << "BatteryMonitor: Cannot save settings to" << path;
         return;
     }

@@ -1,6 +1,7 @@
 #include "bandcontroller.h"
 
 #include "kernelwakelock.h"
+#include "statefile.h"
 
 #include <QDBusArgument>
 #include <QDBusMessage>
@@ -709,7 +710,7 @@ bool BandController::saveState() const
 
     QDir().mkpath(QFileInfo(m_paths.statePath).absolutePath());
     QSaveFile file(m_paths.statePath);
-    if (!file.open(QIODevice::WriteOnly)) {
+    if (!openStateFile(file)) {
         qWarning() << "BAND: cannot save" << m_paths.statePath
                    << file.errorString();
         return false;

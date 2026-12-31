@@ -7,6 +7,8 @@
 #include <QJsonArray>
 #include <QSet>
 
+#include <sys/stat.h>
+
 class TestProfileManager : public QObject
 {
     Q_OBJECT
@@ -22,6 +24,7 @@ private slots:
     void testDefaultProfileIds();
     void testPowerModeProfiles();
     void testSavedWeekNameAndDescriptionMigrate();
+    void testNewStateFileIsNotWritableByOthers();
     void testDefaultActiveProfile();
     void testDefaultWorkoutProfiles();
     
@@ -201,6 +204,31 @@ void TestProfileManager::testPowerModeProfiles()
     QCOMPARE(workout.sensors.heart_rate, SensorMode::High);
     QVERIFY(workout.sampling.heart_rate.mode !=
             ProfileSamplingMode::Off);
+}
+
+void TestProfileManager::testNewStateFileIsNotWritableByOthers()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("profiles.json"));
+    ProfileManager defaults(dir.path());
+    defaults.loadDefaultProfiles();
+
+    // The watch's kernel ignores the umask for QSaveFile's temporary files.
+    const mode_t mask = umask(0);
+    const bool saved = defaults.saveProfiles();
+    umask(mask);
+    QVERIFY(saved);
+
+    struct stat info;
+    QCOMPARE(stat(QFile::encodeName(path).constData(), &info), 0);
+    QCOMPARE(int(info.st_mode & 0777), 0644);
+
+    QVERIFY(QFile::setPermissions(
+        path, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+    QVERIFY(defaults.saveProfiles());
+    QCOMPARE(stat(QFile::encodeName(path).constData(), &info), 0);
+    QCOMPARE(int(info.st_mode & 0777), 0600);
 }
 
 void TestProfileManager::testSavedWeekNameAndDescriptionMigrate()

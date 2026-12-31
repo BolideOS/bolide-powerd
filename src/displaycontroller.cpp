@@ -3,6 +3,7 @@
 #include "batterymonitor.h"
 #include "displaybackend.h"
 #include "monotonic.h"
+#include "statefile.h"
 #include "subsystemcontroller.h"
 #include "touchquiesce.h"
 
@@ -2432,7 +2433,7 @@ bool DisplayController::setInactivityTimeoutMs(int ms)
     if (!m_inactivityTimeoutStatePath.isEmpty()) {
         QDir().mkpath(QFileInfo(m_inactivityTimeoutStatePath).absolutePath());
         QSaveFile file(m_inactivityTimeoutStatePath);
-        if (!file.open(QIODevice::WriteOnly)) {
+        if (!openStateFile(file)) {
             qWarning() << "Display: cannot save inactivity timeout,"
                        << file.errorString();
             return false;

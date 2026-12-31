@@ -1,4 +1,5 @@
 #include "displaybrightness.h"
+#include "statefile.h"
 
 #include <QDebug>
 #include <QDir>
@@ -118,7 +119,7 @@ bool DisplayBrightness::persist()
     m_dirty = false;
     QDir().mkpath(QFileInfo(m_statePath).absolutePath());
     QSaveFile file(m_statePath);
-    if (!file.open(QIODevice::WriteOnly)) {
+    if (!openStateFile(file)) {
         qWarning().noquote() << "Brightness state open failed for"
                              << m_statePath << ":" << file.errorString();
         return false;

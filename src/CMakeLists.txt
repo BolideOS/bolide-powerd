@@ -85,6 +85,7 @@ set(POWERD_CORE_HEADERS
     displaybrightness.h
     displaycontroller.h
     touchquiesce.h
+    statefile.h
     unixsignalnotifier.h
     physicalinputreader.h
 )

@@ -1,6 +1,7 @@
 #include "healthmonitor.h"
 #include "kernelwakelock.h"
 #include "batterymonitor.h"
+#include "statefile.h"
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -929,7 +930,7 @@ bool HealthMonitor::setSettings(const HealthSettings &settings)
     QSaveFile file(path);
     const QByteArray json = QJsonDocument(settings.toJson()).toJson(QJsonDocument::Compact);
     if (target.isSymLink() || (target.exists() && !target.isFile()) ||
-        !file.open(QIODevice::WriteOnly) ||
+        !openStateFile(file) ||
         file.write(json) != json.size() || !file.commit()) {
         qWarning() << "HealthMonitor: Could not atomically save health settings";
         return false;
@@ -3141,7 +3142,7 @@ bool HealthMonitor::writePendingJournal()
 
     const QByteArray json = QJsonDocument(root).toJson(QJsonDocument::Compact);
     QSaveFile file(newJournalPath());
-    if (!file.open(QIODevice::WriteOnly) ||
+    if (!openStateFile(file) ||
         file.write(json) != json.size() || !file.commit()) {
         m_persistenceFault = QStringLiteral("journal_write_failed");
         return false;

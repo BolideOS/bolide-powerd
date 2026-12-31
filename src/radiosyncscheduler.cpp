@@ -1,4 +1,5 @@
 #include "radiosyncscheduler.h"
+#include "statefile.h"
 
 #include <QDateTime>
 #include <QDebug>
@@ -220,7 +221,7 @@ bool RadioSyncScheduler::save() const
     }
     QDir().mkpath(QFileInfo(m_statePath).absolutePath());
     QSaveFile file(m_statePath);
-    if (!file.open(QIODevice::WriteOnly)) {
+    if (!openStateFile(file)) {
         qWarning() << "Radio sync: cannot save" << m_statePath
                    << file.errorString();
         return false;

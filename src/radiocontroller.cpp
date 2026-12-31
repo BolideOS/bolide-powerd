@@ -1,4 +1,5 @@
 #include "radiocontroller.h"
+#include "statefile.h"
 #include "subsystemcontroller.h"
 #include <QDBusConnection>
 #include <QDBusReply>
@@ -201,7 +202,7 @@ void RadioController::persistAirplaneMode() const
         return;
     QDir().mkpath(QFileInfo(m_airplaneStatePath).absolutePath());
     QSaveFile file(m_airplaneStatePath);
-    if (!file.open(QIODevice::WriteOnly)) {
+    if (!openStateFile(file)) {
         qWarning().noquote() << "Airplane mode state open failed for"
                              << m_airplaneStatePath << ":"
                              << file.errorString();
