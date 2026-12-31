@@ -461,6 +461,7 @@ void TestWorkoutController::testStartAndStopRestoreProfile()
     fixture.sensors.stepCount.sequence = 2;
     fixture.sensors.heartRate.value = 114;
     fixture.sensors.heartRate.sequence = 2;
+    fixture.sensors.heartRate.sourceTimestampMs += 10000;
     fixture.workout.onHeartbeat();
     fixture.workout.onHeartbeat();
     QCOMPARE(fixture.leases.effectiveInterval(
@@ -483,6 +484,10 @@ void TestWorkoutController::testStartAndStopRestoreProfile()
                  .value(QStringLiteral("steps")).toInt(), 10);
     QCOMPARE(active.value(QStringLiteral("metrics")).toObject()
                  .value(QStringLiteral("heart_rate")).toInt(), 114);
+    QCOMPARE(active.value(QStringLiteral("metrics")).toObject()
+                 .value(QStringLiteral("avg_hr")).toDouble(), 113.0);
+    QCOMPARE(active.value(QStringLiteral("metrics")).toObject()
+                 .value(QStringLiteral("max_hr")).toDouble(), 114.0);
     QCOMPARE(active.value(QStringLiteral("hr_history")).toArray().size(), 2);
     QVERIFY(active.value(QStringLiteral("samples")).toObject()
                 .value(QStringLiteral("steps")).isArray());

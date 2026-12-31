@@ -75,6 +75,11 @@
       <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QString"/>
     </method>
 
+    <method name="GetWorkoutSummary">
+      <arg name="sessionId" type="s" direction="in"/>
+      <arg name="summaryJson" type="s" direction="out"/>
+    </method>
+
     <method name="GetWorkoutSamples">
       <arg name="sessionId" type="s" direction="in"/>
       <arg name="offset" type="i" direction="in"/>

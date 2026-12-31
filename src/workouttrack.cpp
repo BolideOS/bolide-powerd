@@ -26,6 +26,16 @@ double distanceBetween(double latitude1, double longitude1,
 
 } // namespace
 
+double WorkoutTrack::maxSpeedFor(const QString &workoutType)
+{
+    return workoutType == QLatin1String("cycling") ? 30.0 : 12.0;
+}
+
+double WorkoutTrack::pressureAltitude(double pascal)
+{
+    return 44330.0 * (1.0 - std::pow(pascal / 101325.0, 0.190295));
+}
+
 void WorkoutTrack::start(double maxSpeedMps)
 {
     *this = WorkoutTrack();
@@ -106,8 +116,7 @@ double WorkoutTrack::addPressure(double pascal)
     }
     // Height above sea level in the standard atmosphere. Only differences
     // matter here, so today's sea level pressure does not.
-    return climb(44330.0 * (1.0 - std::pow(pascal / 101325.0, 0.190295)),
-                 0.5, 3.0);
+    return climb(pressureAltitude(pascal), 0.5, 3.0);
 }
 
 void WorkoutTrack::recordHeight(qint64 timestampMs)
@@ -129,9 +138,16 @@ double WorkoutTrack::climb(double altitudeM, double smoothing, double step)
         m_hasAltitude = true;
         m_altitude = altitudeM;
         m_lowPoint = altitudeM;
+        m_highPoint = altitudeM;
         return 0;
     }
     m_altitude += (altitudeM - m_altitude) * smoothing;
+    if (m_altitude > m_highPoint)
+        m_highPoint = m_altitude;
+    if (m_highPoint - m_altitude >= step) {
+        m_descent += m_highPoint - m_altitude;
+        m_highPoint = m_altitude;
+    }
     if (m_altitude < m_lowPoint)
         m_lowPoint = m_altitude;
     const double gained = m_altitude - m_lowPoint;

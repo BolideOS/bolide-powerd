@@ -1,6 +1,7 @@
 #ifndef WORKOUTTRACK_H
 #define WORKOUTTRACK_H
 
+#include <QString>
 #include <QVector>
 #include <QtGlobal>
 
@@ -12,6 +13,11 @@
 class WorkoutTrack
 {
 public:
+    // The fastest a workout of this type plausibly moves.
+    static double maxSpeedFor(const QString &workoutType);
+    // Height in the standard atmosphere, in metres.
+    static double pressureAltitude(double pascal);
+
     void start(double maxSpeedMps);
     // Forget where we were: the way covered while paused does not count.
     void interrupt();
@@ -27,6 +33,8 @@ public:
     // Heights in metres, evenly spread over the workout so far.
     void recordHeight(qint64 timestampMs);
     const QVector<double> &heights() const { return m_heights; }
+    // Total way down, filtered like the climb.
+    double descentM() const { return m_descent; }
 
     // Over the last half minute; 0 while standing still.
     double paceSecondsPerKm() const { return m_paceSecondsPerKm; }
@@ -54,6 +62,8 @@ private:
     bool m_hasAltitude = false;
     double m_altitude = 0;
     double m_lowPoint = 0;
+    double m_highPoint = 0;
+    double m_descent = 0;
     QVector<double> m_heights;
     qint64 m_heightStepMs = 5000;
     qint64 m_nextHeightMs = 0;

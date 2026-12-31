@@ -7,6 +7,7 @@ set(POWERD_CORE_SOURCES
     subsystempolicy.cpp
     workoutcontroller.cpp
     workouttrack.cpp
+    workoutsummary.cpp
     userlifecyclecontroller.cpp
     sensorcontroller.cpp
     sensorcontrollerrouter.cpp
@@ -52,6 +53,7 @@ set(POWERD_CORE_HEADERS
     subsystempolicy.h
     workoutcontroller.h
     workouttrack.h
+    workoutsummary.h
     userlifecyclecontroller.h
     sensorcontroller.h
     sensorcontrollerrouter.h

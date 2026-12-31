@@ -54,6 +54,10 @@ add_executable(tst_mcuhistorysync tst_mcuhistorysync.cpp)
 target_link_libraries(tst_mcuhistorysync Qt5::Test powerd-core)
 add_test(NAME tst_mcuhistorysync COMMAND tst_mcuhistorysync)
 
+add_executable(tst_workoutsummary tst_workoutsummary.cpp)
+target_link_libraries(tst_workoutsummary Qt5::Test powerd-core)
+add_test(NAME tst_workoutsummary COMMAND tst_workoutsummary)
+
 add_executable(tst_gnss tst_gnss.cpp)
 target_link_libraries(tst_gnss Qt5::Test powerd-core)
 add_test(NAME tst_gnss COMMAND tst_gnss)

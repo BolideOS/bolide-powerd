@@ -68,6 +68,7 @@ public Q_SLOTS:
     QString GetWorkoutState();
     QString GetRecentWorkouts(int limit);
     QString GetWorkout(const QString &sessionId);
+    QString GetWorkoutSummary(const QString &sessionId);
     QString GetWorkoutSamples(
         const QString &sessionId, int offset, int limit);
     QString ImportWorkout(const QString &envelopeJson);

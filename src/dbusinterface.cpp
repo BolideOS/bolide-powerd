@@ -403,6 +403,26 @@ QString DBusInterface::GetWorkout(const QString &sessionId)
         QJsonDocument(reply).toJson(QJsonDocument::Compact));
 }
 
+QString DBusInterface::GetWorkoutSummary(const QString &sessionId)
+{
+    QJsonObject reply;
+    reply[QStringLiteral("v")] = 1;
+    reply[QStringLiteral("found")] = false;
+    reply[QStringLiteral("session_id")] = sessionId;
+    reply[QStringLiteral("error")] =
+        QStringLiteral("health_store_unavailable");
+    if (m_healthStore) {
+        const bool wasOpen = m_healthStore->isOpen();
+        if (wasOpen || m_healthStore->open()) {
+            reply = m_healthStore->workoutSummary(sessionId);
+            if (!wasOpen)
+                m_healthStore->close();
+        }
+    }
+    return QString::fromUtf8(
+        QJsonDocument(reply).toJson(QJsonDocument::Compact));
+}
+
 QString DBusInterface::GetWorkoutSamples(
     const QString &sessionId, int offset, int limit)
 {

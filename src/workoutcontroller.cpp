@@ -37,12 +37,6 @@ int heartRateInterval(SensorMode mode)
     return 0;
 }
 
-// Faster than this between two fixes is a GPS error.
-double maxSpeedMps(const QString &workoutType)
-{
-    return workoutType == QLatin1String("cycling") ? 30.0 : 12.0;
-}
-
 int barometerInterval(BaroMode mode)
 {
     switch (mode) {
@@ -52,6 +46,8 @@ int barometerInterval(BaroMode mode)
     }
     return 0;
 }
+
+const qint64 MAX_HEART_RATE_COVER_MS = 300000;
 
 QJsonObject idleMetrics()
 {
@@ -116,6 +112,7 @@ WorkoutController::WorkoutController(
     , m_lastHeartRateBackendGeneration(0)
     , m_lastHeartRateSessionMarker(0)
     , m_lastHeartRateSequence(0)
+    , m_lastHeartRateMs(0)
     , m_gpsVerified(false)
     , m_barometerVerified(false)
     , m_moving(false)
@@ -369,6 +366,7 @@ bool WorkoutController::startWorkout(const QString &workoutType)
     m_lastHeartRateBackendGeneration = 0;
     m_lastHeartRateSessionMarker = 0;
     m_lastHeartRateSequence = 0;
+    m_lastHeartRateMs = 0;
     m_gpsCursor = SourceCursor();
     m_barometerCursor = SourceCursor();
     m_gpsVerified = false;
@@ -378,7 +376,7 @@ bool WorkoutController::startWorkout(const QString &workoutType)
     m_moving = false;
     m_faults = QJsonObject();
     m_metrics = idleMetrics();
-    m_track.start(maxSpeedMps(workoutType));
+    m_track.start(WorkoutTrack::maxSpeedFor(workoutType));
     m_pendingSamples.clear();
     m_leaseIds.clear();
 
@@ -844,6 +842,7 @@ bool WorkoutController::pauseWorkout()
     }
     syncWakeLock();
     m_track.interrupt();
+    m_lastHeartRateMs = 0;
     m_metrics[QStringLiteral("current_pace")] = 0.0;
     m_metrics[QStringLiteral("speed_mps")] = 0.0;
     applySensorConfig(pausedSensorConfig(), true);
@@ -1331,6 +1330,9 @@ void WorkoutController::collectHeartRateMetric(
     m_lastHeartRateBackendGeneration = reading.backendGeneration;
     m_lastHeartRateSessionMarker = reading.sessionMarker;
     m_lastHeartRateSequence = reading.sequence;
+    addToHeartRateStats(reading.value,
+                        reading.sourceTimestampMs > 0
+                            ? reading.sourceTimestampMs : nowMs);
     m_metrics[QStringLiteral("heart_rate")] = reading.value;
 
     HealthStore::Sample sample;
@@ -1352,6 +1354,35 @@ void WorkoutController::collectHeartRateMetric(
     sample.metadata[QStringLiteral("session_marker")] =
         static_cast<qint64>(reading.sessionMarker);
     appendSample(sample);
+}
+
+// Weights by time, so the average stays right when the sampling interval
+// changes. The totals live in the metrics, which are saved and restored with
+// the workout.
+void WorkoutController::addToHeartRateStats(double bpm, qint64 timestampMs)
+{
+    if (bpm < 30 || bpm > 240) {
+        m_lastHeartRateMs = 0;
+        return;
+    }
+    const double seconds = m_lastHeartRateMs > 0
+        ? qBound<qint64>(0, timestampMs - m_lastHeartRateMs,
+                         MAX_HEART_RATE_COVER_MS) / 1000.0
+        : 0;
+    const double previous =
+        m_metrics.value(QStringLiteral("heart_rate")).toDouble();
+    m_lastHeartRateMs = timestampMs;
+    const double before =
+        m_metrics.value(QStringLiteral("hr_seconds")).toDouble();
+    const double average =
+        m_metrics.value(QStringLiteral("avg_hr")).toDouble();
+    const double total = before + seconds;
+    m_metrics[QStringLiteral("avg_hr")] = total > 0
+        ? (average * before + (previous + bpm) / 2 * seconds) / total
+        : bpm;
+    m_metrics[QStringLiteral("hr_seconds")] = total;
+    m_metrics[QStringLiteral("max_hr")] =
+        qMax(bpm, m_metrics.value(QStringLiteral("max_hr")).toDouble());
 }
 
 bool WorkoutController::acceptFreshReading(
@@ -1746,7 +1777,7 @@ bool WorkoutController::finalizeStale(
     m_metrics = state.value(QStringLiteral("metrics")).toObject();
     if (m_metrics.isEmpty())
         m_metrics = idleMetrics();
-    m_track.start(maxSpeedMps(m_workoutType));
+    m_track.start(WorkoutTrack::maxSpeedFor(m_workoutType));
     if (!m_paused && m_gpsCursor.accepted)
         m_track.resumeFrom(
             m_gpsCursor.sourceTimestampMs,
@@ -1803,6 +1834,7 @@ bool WorkoutController::restoreRecoveryState(
     m_lastHeartRateBackendGeneration = 0;
     m_lastHeartRateSessionMarker = 0;
     m_lastHeartRateSequence = 0;
+    m_lastHeartRateMs = 0;
     m_gpsCursor = SourceCursor();
     m_barometerCursor = SourceCursor();
     const QJsonObject sourceSequences =

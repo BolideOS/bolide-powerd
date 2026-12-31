@@ -91,6 +91,8 @@ public:
     QJsonArray queryWorkoutSamples(const QString &sessionId,
                                    const QString &metric,
                                    int maxResults = 120) const;
+    // A few kilobytes of figures and short series for one workout.
+    QJsonObject workoutSummary(const QString &sessionId) const;
     QJsonObject importWorkoutEnvelope(const QString &payloadJson);
     QJsonObject workoutSamplesPage(
         const QString &sessionId, int offset, int limit) const;

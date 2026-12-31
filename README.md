@@ -1164,6 +1164,9 @@ fitness UI and its process lifetime are not consulted for liveness.
   },
   "metrics": {
     "heart_rate": 120,
+    "avg_hr": 118.5,
+    "max_hr": 126,
+    "hr_seconds": 55,
     "distance_m": 0,
     "elevation_gain_m": 0,
     "altitude_m": 0,
@@ -1232,7 +1235,9 @@ activated. The same database stores session-tagged HR, `workout_steps`, `gps` an
 session checkpoint and recent summaries. GPS samples include the real
 latitude/longitude/altitude/accuracy, and barometer samples preserve the
 SensorFW pressure plus timestamp origin. Source generation, sensor session and
-bounded sequence are persisted to reject duplicates after restart. Recent active
+bounded sequence are persisted to reject duplicates after restart. `avg_hr` and
+`max_hr` appear in the metrics after the first heart rate reading; `avg_hr` is
+weighted by time over `hr_seconds`, and paused time is left out. Recent active
 sessions are recovered after a daemon restart; a heartbeat older than 30 minutes
 is finalized as stale.
 Workout start and resume remain `starting` or `resuming` until asynchronous
@@ -1453,6 +1458,7 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `GetWorkoutState` | none | JSON string | Authoritative state, metrics, samples, faults and history |
 | `GetRecentWorkouts` | `limit: int` | JSON array string | Completed workouts, with the limit clamped to 1..500 |
 | `GetWorkout` | `sessionId: string` | JSON string | One persisted workout plus bounded grouped samples |
+| `GetWorkoutSummary` | `sessionId: string` | JSON string | Figures and short series of one workout for a watch screen, a few kilobytes; see below |
 | `ImportWorkout` | `envelopeJson: string` | JSON string | Idempotently persist a completed companion workout, including schema-v2 manifest/append chunks |
 | `GetWorkoutSamples` | `sessionId, offset, limit` | JSON string | Page exact imported samples in source order, at most 500 per reply |
 | `GetWorkoutProfiles` | none | JSON string | Get workout-to-profile mapping |
@@ -1575,6 +1581,39 @@ The persisted `workout` object is returned unchanged. Missing sessions return
 `{"found":false,"error":"not_found","retryable":false,"truncated":false,"max_results":1000}`.
 An unavailable/corrupt store returns the same envelope with `retryable:true`
 and a distinct `error`; it never returns a success-shaped empty workout.
+
+`GetWorkoutSummary` is what screens use: it condenses the same samples without
+returning them. A figure that is unknown is left out.
+
+```json
+{"v":1,"found":true,"session_id":"workout-...","type":"hike",
+ "start_ms":1765000000000,"end_ms":1765003600000,
+ "elapsed_s":3500,"moving_s":3200,"distance_m":4800,"steps":6100,
+ "cadence_spm":114,"avg_hr":128,"max_hr":163,"min_hr":84,
+ "hr_zone_s":[300,900,1500,700,100],"effort":{"load":105,"label":"Hard"},
+ "avg_speed_mps":1.5,"max_speed_mps":2.1,"avg_pace_s_per_km":667,
+ "ascent_m":120,"descent_m":115,
+ "hr":[96,118,null,131],"elevation":[212.5,215.0],
+ "track":[[47.6,-122.3],[47.601,-122.301]],
+ "bounds":[47.6,-122.301,47.601,-122.3]}
+```
+
+- `name` and `calories` appear only when the stored workout has them;
+  powerd does not estimate calories.
+- `moving_s` counts time above 0.5 m/s and `max_speed_mps` is the highest
+  5-value running median, from recorded speeds or else from GPS positions.
+  `avg_speed_mps` and pace are over moving time, or elapsed time without it.
+- `hr_zone_s` splits at 100/120/140/160 bpm; a reading stands for the time to
+  the next one, at most 5 minutes.
+- `effort.load` is minutes in zone times the zone number (0 to 4): below 40
+  `Easy`, below 100 `Moderate`, below 200 `Hard`, else `Very hard`. It is left
+  out when readings cover less than half of the workout.
+- `hr` and `elevation` are at most 60 equal time slices, `null` without data.
+- `track` is at most 150 `[lat, lon]` points, simplified so turns survive, and
+  `bounds` is `[south, west, north, east]`.
+
+A missing session returns
+`{"v":1,"found":false,"session_id":"...","error":"not_found"}`.
 
 Workout migration may use the same `ImportWorkout` method with
 `schema_version: 2`. A manifest identifies the operation, stable migration and

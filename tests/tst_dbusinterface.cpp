@@ -136,6 +136,7 @@ private slots:
     void testGetWorkoutReturnsNativeSession();
     void testGetWorkoutBoundsAndTruncatesSamples();
     void testGetWorkoutReportsMissingAndStorageErrors();
+    void testGetWorkoutSummary();
     void testGetWorkoutProfiles();
     void testSetWorkoutProfile();
     void testSensorAccessLeaseIntegration();
@@ -1049,6 +1050,8 @@ void TestDBusInterface::testDisplayDbusContract()
          QStringLiteral("->s")},
         {QStringLiteral("GetWorkoutSamples"),
          QStringLiteral("sii->s")},
+        {QStringLiteral("GetWorkoutSummary"),
+         QStringLiteral("s->s")},
         {QStringLiteral("GetBandSchedule"),
          QStringLiteral("->s")},
         {QStringLiteral("SetBandSchedule"),
@@ -2468,6 +2471,58 @@ void TestDBusInterface::testGetWorkoutReportsMissingAndStorageErrors()
     QCOMPARE(storageFailure.value(QStringLiteral("error")).toString(),
              QStringLiteral("health_store_unavailable"));
     QVERIFY(storageFailure.value(QStringLiteral("retryable")).toBool());
+}
+
+void TestDBusInterface::testGetWorkoutSummary()
+{
+    QJsonObject workout;
+    workout[QStringLiteral("type")] = QStringLiteral("hike");
+    const qint64 start = QDateTime::currentSecsSinceEpoch() - 600;
+    workout[QStringLiteral("startTime")] = static_cast<double>(start);
+    workout[QStringLiteral("duration")] = 120;
+    workout[QStringLiteral("distance")] = 250.0;
+    workout[QStringLiteral("calories")] = 40;
+    QJsonArray samples;
+    for (int i = 0; i <= 12; ++i) {
+        samples.append(QJsonObject{
+            {QStringLiteral("timestamp"), static_cast<double>(start + i * 10)},
+            {QStringLiteral("heartRate"), 130},
+            {QStringLiteral("latitude"), 48.8 + i * 0.0002},
+            {QStringLiteral("longitude"), 2.3},
+            {QStringLiteral("speed"), 2.2}});
+    }
+    const QJsonObject envelope{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("idempotency_key"), QStringLiteral("summary-1")},
+        {QStringLiteral("workout"), workout},
+        {QStringLiteral("samples"), samples}};
+    const QString sessionId = QJsonDocument::fromJson(
+        m_interface->ImportWorkout(QString::fromUtf8(QJsonDocument(envelope)
+            .toJson(QJsonDocument::Compact))).toUtf8()).object()
+        .value(QStringLiteral("session_id")).toString();
+    QVERIFY(!sessionId.isEmpty());
+
+    const QString reply = m_interface->GetWorkoutSummary(sessionId);
+    QVERIFY(reply.size() < 8000);
+    const QJsonObject summary =
+        QJsonDocument::fromJson(reply.toUtf8()).object();
+    QVERIFY(summary.value(QStringLiteral("found")).toBool());
+    QCOMPARE(summary.value("type").toString(), QStringLiteral("hike"));
+    QCOMPARE(summary.value("distance_m").toInt(), 250);
+    QCOMPARE(summary.value("calories").toInt(), 40);
+    QCOMPARE(summary.value("avg_hr").toInt(), 130);
+    QCOMPARE(summary.value("moving_s").toInt(), 120);
+    QCOMPARE(summary.value("max_speed_mps").toDouble(), 2.2);
+    QVERIFY(summary.value("track").toArray().size() >= 2);
+    QCOMPARE(summary.value("effort").toObject().value("label").toString(),
+             QStringLiteral("Easy"));
+
+    const QJsonObject missing = QJsonDocument::fromJson(
+        m_interface->GetWorkoutSummary(QStringLiteral("nope")).toUtf8())
+        .object();
+    QVERIFY(!missing.value(QStringLiteral("found")).toBool());
+    QCOMPARE(missing.value(QStringLiteral("error")).toString(),
+             QStringLiteral("not_found"));
 }
 
 void TestDBusInterface::testGetWorkoutProfiles()

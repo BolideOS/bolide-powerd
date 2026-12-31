@@ -127,6 +127,7 @@ private:
                            qint64 nowMs);
     void collectHeartRateMetric(
         const SensorController::SensorReading &reading, qint64 nowMs);
+    void addToHeartRateStats(double bpm, qint64 timestampMs);
     void collectGpsMetric(
         const SensorController::SensorReading &reading, qint64 nowMs);
     void collectBarometerMetric(
@@ -186,6 +187,7 @@ private:
     quint64 m_lastHeartRateBackendGeneration;
     quint64 m_lastHeartRateSessionMarker;
     quint64 m_lastHeartRateSequence;
+    qint64 m_lastHeartRateMs;
     WorkoutTrack m_track;
     SourceCursor m_gpsCursor;
     SourceCursor m_barometerCursor;

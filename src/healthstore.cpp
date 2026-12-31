@@ -1,4 +1,5 @@
 #include "healthstore.h"
+#include "workoutsummary.h"
 #include <QDebug>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -1751,6 +1752,94 @@ QJsonArray HealthStore::queryWorkoutSamples(
     }
     sqlite3_finalize(stmt);
     return result;
+}
+
+QJsonObject HealthStore::workoutSummary(const QString &sessionId) const
+{
+    auto failure = [&sessionId](const QString &error) {
+        QJsonObject reply;
+        reply[QStringLiteral("v")] = 1;
+        reply[QStringLiteral("found")] = false;
+        reply[QStringLiteral("session_id")] = sessionId;
+        reply[QStringLiteral("error")] = error;
+        return reply;
+    };
+    if (sessionId.trimmed().isEmpty() || sessionId.size() > 128)
+        return failure(QStringLiteral("invalid_session_id"));
+    if (!m_db)
+        return failure(QStringLiteral("health_store_unavailable"));
+
+    const QByteArray session = sessionId.toUtf8();
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db,
+            "SELECT state_json FROM workout_state WHERE session_id=?",
+            -1, &stmt, nullptr) != SQLITE_OK)
+        return failure(QStringLiteral("workout_query_failed"));
+    sqlite3_bind_text(stmt, 1, session.constData(), -1, SQLITE_TRANSIENT);
+    QByteArray stateJson;
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        stateJson = reinterpret_cast<const char *>(
+            sqlite3_column_text(stmt, 0));
+    }
+    sqlite3_finalize(stmt);
+    if (rc == SQLITE_DONE)
+        return failure(QStringLiteral("not_found"));
+    const QJsonDocument state = QJsonDocument::fromJson(stateJson);
+    if (!state.isObject())
+        return failure(QStringLiteral("workout_state_invalid"));
+
+    // Each metric is one range of idx_workout_sample, already in time order.
+    if (sqlite3_prepare_v2(m_db,
+            "SELECT ts, value, source_ts, metadata FROM health_samples "
+            "WHERE workout_session_id=? AND metric=? ORDER BY ts "
+            "LIMIT 100000",
+            -1, &stmt, nullptr) != SQLITE_OK)
+        return failure(QStringLiteral("workout_sample_query_failed"));
+    WorkoutSummary summary(state.object());
+    // Pressure comes before gps: it decides which altitude to follow.
+    for (const char *metric : {"barometer", "gps", "hr", "workout_steps",
+                               "workout_import_sample"}) {
+        sqlite3_reset(stmt);
+        sqlite3_bind_text(
+            stmt, 1, session.constData(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, metric, -1, SQLITE_STATIC);
+        const bool gps = qstrcmp(metric, "gps") == 0;
+        const bool imported = qstrcmp(metric, "workout_import_sample") == 0;
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            const qint64 ts = sqlite3_column_int64(stmt, 0);
+            const double value = sqlite3_column_double(stmt, 1);
+            if (qstrcmp(metric, "hr") == 0) {
+                summary.addHeartRate(ts, value);
+            } else if (qstrcmp(metric, "workout_steps") == 0) {
+                summary.addSteps(value);
+            } else if (qstrcmp(metric, "barometer") == 0) {
+                summary.addPressure(ts, value);
+            } else if (gps || imported) {
+                const QJsonObject data = QJsonDocument::fromJson(QByteArray(
+                    reinterpret_cast<const char *>(
+                        sqlite3_column_text(stmt, 3)))).object();
+                const auto read = [&data](const char *a, const char *b) {
+                    return data.value(QLatin1String(a)).toDouble(
+                        data.value(QLatin1String(b)).toDouble());
+                };
+                const qint64 sourceTs = sqlite3_column_int64(stmt, 2);
+                const qint64 at = gps && sourceTs > 0 ? sourceTs : ts;
+                summary.addPosition(at, read("latitude", "lat"),
+                                    read("longitude", "lon"),
+                                    read("accuracy_m", "accuracy"));
+                summary.addGpsAltitude(ts, read("altitude_m", "altitude"));
+                if (imported && data.contains(QStringLiteral("speed")))
+                    summary.addSpeed(ts, value);
+            }
+        }
+        if (rc != SQLITE_DONE) {
+            sqlite3_finalize(stmt);
+            return failure(QStringLiteral("workout_sample_query_failed"));
+        }
+    }
+    sqlite3_finalize(stmt);
+    return summary.result();
 }
 
 QJsonObject HealthStore::workoutSamplesPage(
