@@ -161,6 +161,7 @@ private slots:
     void testStopRetriesPriorProfileRestore();
     void testStopNeverHangs();
     void testRecentRecoveryReopensSession();
+    void testStopBeforeRecoveryKeepsTheWorkout();
     void testStaleSessionFinalizesWithoutActivation();
     void testUnavailableSensorAndGnssFaults();
     void testAsyncStartWaitsForVerifiedRequirementsAndLeases();
@@ -699,6 +700,54 @@ void TestWorkoutController::testRecentRecoveryReopensSession()
         .value(QStringLiteral("metrics")).toObject()
         .value(QStringLiteral("distance_m")).toDouble();
     QVERIFY2(qAbs(distance - 222) < 5, qPrintable(QString::number(distance)));
+    QVERIFY(second.workout.stopWorkout());
+}
+
+void TestWorkoutController::testStopBeforeRecoveryKeepsTheWorkout()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QJsonObject persisted;
+    {
+        WorkoutFixture first(dir.path());
+        QVERIFY(first.workout.startWorkout(QStringLiteral("cycling")));
+        persisted = first.workout.state();
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    persisted[QStringLiteral("elapsed_ms")] = 60000.0;
+    persisted[QStringLiteral("last_heartbeat")] =
+        static_cast<double>(nowMs - 10000);
+    HealthStore store(dir.path() + QStringLiteral("/health.db"));
+    QVERIFY(store.open());
+    QVERIFY(store.saveWorkoutState(persisted));
+    store.close();
+
+    WorkoutFixture second(dir.path(), true);
+    second.workout.expectRecovery();
+    QCOMPARE(second.workout.state()
+                 .value(QStringLiteral("status")).toString(),
+             QStringLiteral("resuming"));
+    QCOMPARE(second.workout.state()
+                 .value(QStringLiteral("session_id")).toString(),
+             persisted.value(QStringLiteral("session_id")).toString());
+    QVERIFY(!second.workout.startWorkout(QStringLiteral("yoga")));
+
+    QVERIFY(!second.workout.stopWorkout());
+    QCOMPARE(second.workout.state()
+                 .value(QStringLiteral("status")).toString(),
+             QStringLiteral("stopping"));
+    QVERIFY(second.workout.recover());
+    QVERIFY(!second.workout.active());
+    const QJsonObject done = second.workout.state();
+    QCOMPARE(done.value(QStringLiteral("status")).toString(),
+             QStringLiteral("completed"));
+    QCOMPARE(done.value(QStringLiteral("session_id")).toString(),
+             persisted.value(QStringLiteral("session_id")).toString());
+    const double elapsed =
+        done.value(QStringLiteral("elapsed_ms")).toDouble();
+    QVERIFY2(elapsed >= 70000 && elapsed < 75000,
+             qPrintable(QString::number(elapsed)));
+    QVERIFY(second.workout.startWorkout(QStringLiteral("yoga")));
     QVERIFY(second.workout.stopWorkout());
 }
 

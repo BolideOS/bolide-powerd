@@ -52,6 +52,9 @@ public:
     bool pauseWorkout();
     bool resumeWorkout();
     bool stopWorkout();
+    // Reports a workout cut short by a restart as "resuming" until recover()
+    // runs, which has to wait for the sensors.
+    void expectRecovery();
     bool recover(qint64 nowMs = 0);
     void setWakeLockDirectory(const QString &directory)
     {
@@ -67,6 +70,7 @@ public:
     QJsonArray profileChoices() const;
 
 signals:
+    void starting();
     void workoutStateChanged(const QString &stateJson);
     void workoutActiveChanged(bool active, const QString &workoutType);
 
@@ -112,6 +116,7 @@ private:
     void failStartVerification(const QString &reason);
     QString startPhaseName() const;
     bool stopOverdue() const;
+    QJsonObject unfinishedState() const;
     bool restoreProfileTransaction(bool force = false);
     bool acquireActiveLeases();
     bool acquireLease(const QString &sensorName, int intervalMs,
@@ -170,6 +175,7 @@ private:
     QString m_previousProfileId;
     bool m_active;
     bool m_paused;
+    bool m_recoveryPending = false;
     StartPhase m_startPhase;
     bool m_profileRequirementsVerified;
     bool m_completingResume;

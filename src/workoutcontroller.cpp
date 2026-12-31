@@ -324,7 +324,7 @@ bool WorkoutController::startWorkout(const QString &workoutType)
         recordFault(QStringLiteral("workout"), QStringLiteral("empty_type"));
         return false;
     }
-    if (m_active || m_startPhase != StartPhase::Idle ||
+    if (m_active || m_recoveryPending || m_startPhase != StartPhase::Idle ||
         m_state.value(QStringLiteral("status")).toString() ==
             QLatin1String("starting") ||
         m_state.value(QStringLiteral("status")).toString() ==
@@ -401,6 +401,7 @@ bool WorkoutController::startWorkout(const QString &workoutType)
 
     if (!persistState())
         return false;
+    emit starting();
     if (!beginProfileTransaction(
             profile, QStringLiteral("workout start ") + workoutType)) {
         // The start step already rolled back with its specific reason.
@@ -937,6 +938,26 @@ bool WorkoutController::releaseAllLeases()
 
 bool WorkoutController::stopWorkout()
 {
+    if (m_recoveryPending) {
+        // Sensors aren't back yet after a restart: save the end now and let
+        // recover() finish it.
+        if (m_state.value(QStringLiteral("status")).toString() !=
+            QLatin1String("stopping")) {
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            const bool paused =
+                m_state.value(QStringLiteral("paused")).toBool();
+            m_state[QStringLiteral("elapsed_ms")] = static_cast<double>(
+                m_elapsedBeforeResumeMs + (paused ? 0
+                    : qMax<qint64>(0, nowMs - m_lastHeartbeatMs)));
+            m_state[QStringLiteral("end_timestamp_ms")] =
+                static_cast<double>(nowMs);
+            m_state[QStringLiteral("pending_final_status")] =
+                QStringLiteral("completed");
+            persistTransition(QStringLiteral("stopping"), false, paused);
+            publishState(true);
+        }
+        return false;
+    }
     if (!m_active) {
         if (m_startPhase == StartPhase::Idle)
             return false;
@@ -1949,18 +1970,57 @@ bool WorkoutController::restoreRecoveryState(
     return true;
 }
 
-bool WorkoutController::recover(qint64 nowMs)
+QJsonObject WorkoutController::unfinishedState() const
 {
-    if (nowMs <= 0)
-        nowMs = QDateTime::currentMSecsSinceEpoch();
     if (!m_store || !m_profiles)
-        return false;
+        return QJsonObject();
     const bool wasOpen = m_store->isOpen();
     if (!wasOpen && !m_store->open())
-        return false;
+        return QJsonObject();
     const QJsonObject state = m_store->latestUnfinishedWorkoutState();
     if (!wasOpen)
         m_store->close();
+    return state;
+}
+
+void WorkoutController::expectRecovery()
+{
+    const QJsonObject state = unfinishedState();
+    const qint64 heartbeat =
+        state.value(QStringLiteral("last_heartbeat")).toVariant().toLongLong();
+    if (state.isEmpty() || heartbeat <= 0 ||
+        QDateTime::currentMSecsSinceEpoch() - heartbeat > m_recoveryMaxAgeMs)
+        return;
+    m_recoveryPending = true;
+    m_state = state;
+    if (state.value(QStringLiteral("status")).toString() !=
+        QLatin1String("stopping"))
+        m_state[QStringLiteral("status")] = QStringLiteral("resuming");
+    m_sessionId = state.value(QStringLiteral("session_id")).toString();
+    m_workoutType = state.value(QStringLiteral("workout_type")).toString();
+    m_profileId = state.value(QStringLiteral("profile_id")).toString();
+    m_previousProfileId =
+        state.value(QStringLiteral("previous_profile_id")).toString();
+    m_startTimestampMs =
+        state.value(QStringLiteral("start_timestamp_ms")).toVariant().toLongLong();
+    m_pauseTimestampMs =
+        state.value(QStringLiteral("pause_timestamp_ms")).toVariant().toLongLong();
+    m_elapsedBeforeResumeMs =
+        state.value(QStringLiteral("elapsed_ms")).toVariant().toLongLong();
+    m_lastHeartbeatMs = heartbeat;
+    m_faults = state.value(QStringLiteral("faults")).toObject();
+    const QJsonObject metrics =
+        state.value(QStringLiteral("metrics")).toObject();
+    if (!metrics.isEmpty())
+        m_metrics = metrics;
+}
+
+bool WorkoutController::recover(qint64 nowMs)
+{
+    m_recoveryPending = false;
+    if (nowMs <= 0)
+        nowMs = QDateTime::currentMSecsSinceEpoch();
+    const QJsonObject state = unfinishedState();
     if (state.isEmpty())
         return false;
 

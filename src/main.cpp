@@ -355,6 +355,11 @@ int main(int argc, char *argv[])
         &displayController, &DisplayController::displayOffWaiting,
         &systemController, &SystemController::triggerScreenBoost);
     QObject::connect(
+        &workoutController, &WorkoutController::starting,
+        &systemController, [&]() {
+        systemController.requestInteractionBoost(5000);
+    });
+    QObject::connect(
         &displayController, &DisplayController::displayStateChanged,
         &batteryMonitor, &BatteryMonitor::onDisplayStateChanged);
     QObject::connect(
@@ -447,6 +452,7 @@ int main(int argc, char *argv[])
     // Publish a truthful startup state before the asynchronous subsystem
     // reconciliation begins. D-Bus callers see initialized=false and
     // transitioning=true instead of timing out behind systemctl work.
+    workoutController.expectRecovery();
     bool workoutRecoveryAttempted = false;
     QObject::connect(
         &subsystems, &SubsystemController::initializationComplete,
