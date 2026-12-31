@@ -30,12 +30,6 @@ constexpr int kMinLeaseTtlMs = 1000;
 constexpr int kMaxLeaseTtlMs = 300000;
 constexpr int kOperationTimeoutMs = 4000;
 constexpr int kDisplayOperationTimeoutMs = 12000;
-// The in-process touch quiesce lets the key blank the panel at once. Without
-// it (IC asleep, node missing) the touch stop runs first, as it always did,
-// and the blank waits this long for it, because the controller ignores the
-// easy-wake write once it sleeps with the panel.
-constexpr int kPhysicalOffGraceMs = 1200;
-constexpr int kTouchJobWaitMs = 3000;
 constexpr int kTouchLeaseTimeoutMs = 12000;
 constexpr int kInternalOperationTimeoutMs = 120000;
 // A blank that cannot finish in this time is retried by the blank watchdog.
@@ -321,17 +315,7 @@ bool DisplayController::handlePhysicalButtonInput(
         operation.displayOn = false;
         operation.physicalOff = true;
         operation.internal = true;
-        const quint64 operationId =
-            enqueueOperation(operation, true);
-        QTimer::singleShot(
-            kPhysicalOffGraceMs, this,
-            [this, operationId]() {
-                auto it = m_operations.find(operationId);
-                if (it == m_operations.end())
-                    return;
-                it->physicalGraceExpired = true;
-                continueWork();
-            });
+        enqueueOperation(operation, true);
         emit physicalButtonBlankedDisplay();
         return false;
     }
@@ -365,10 +349,7 @@ bool DisplayController::cancelPendingInactivityBlank()
     }
     if (blankId == 0)
         return false;
-    // Once easy-wake is cleared or the panel request is out, the blank can no
-    // longer be taken back.
-    if (m_operations.value(blankId).touchQuiesced)
-        return false;
+    // Once the panel request is out, the blank can no longer be taken back.
     for (const BackendCall &call : m_backendCalls) {
         if (call.operationId == blankId &&
             call.kind == BackendCallKind::DisplaySet)
@@ -389,17 +370,8 @@ bool DisplayController::cancelPendingInactivityBlank()
     ++m_blankCancels;
     m_nativeInactivityArmed = true;
     setBlankOwed(false);
-    if (supportsTouchControl() && !touchStateApplied(true)) {
-        // The blank had already asked for touch to stop: bring it back.
-        Operation restore;
-        restore.type = OperationType::Display;
-        restore.displayOn = true;
-        restore.internal = true;
-        enqueueOperation(restore);
-    } else {
-        QTimer::singleShot(
-            0, this, &DisplayController::beginNextOperation);
-    }
+    QTimer::singleShot(
+        0, this, &DisplayController::beginNextOperation);
     publishState(true);
     return true;
 }
@@ -650,9 +622,6 @@ quint64 DisplayController::enqueueOperation(
         QTimer::singleShot(
             0, this, &DisplayController::beginNextOperation);
         publishState();
-        // A wake must not sit behind a blank that only waits for touch.
-        if (wakeWaitingBehindDarkFirstOff())
-            continueWork();
     }
     return operation.id;
 }
@@ -743,147 +712,6 @@ void DisplayController::continueWork()
         return;
     }
     reconcileBackground();
-}
-
-bool DisplayController::darkFirstOffCurrent() const
-{
-    const auto current = m_operations.constFind(m_currentOperationId);
-    return current != m_operations.constEnd() &&
-        (current->physicalOff || current->touchQuiesced);
-}
-
-bool DisplayController::wakeWaitingBehindDarkFirstOff() const
-{
-    if (!darkFirstOffCurrent())
-        return false;
-    for (const quint64 id : m_operationQueue) {
-        const auto queued = m_operations.constFind(id);
-        if (queued == m_operations.constEnd())
-            continue;
-        if (queued->type == OperationType::AcquireLease ||
-            (queued->type == OperationType::Display &&
-             queued->displayOn && !queued->physicalOff))
-            return true;
-    }
-    return false;
-}
-
-// An off soon after a wake finds the touch start job still running. Asking for
-// the stop then would keep the panel lit for both jobs; once the start is done
-// easy-wake can be cleared at once. The end of the job continues the operation.
-bool DisplayController::waitForTouchJob(Operation *op)
-{
-    if (op->touchQuiesceTried || !m_touchQuiesce || !displayOn() ||
-        !m_subsystems->isTransitioning() ||
-        QDateTime::currentMSecsSinceEpoch() - op->startedAtMs >=
-            kTouchJobWaitMs)
-        return false;
-    if (!op->touchJobWaited) {
-        op->touchJobWaited = true;
-        emit displayOffWaiting();
-        QTimer::singleShot(
-            kTouchJobWaitMs, this, &DisplayController::continueWork);
-    }
-    return true;
-}
-
-// A running touch job may still write easy-wake after this, so the quick path
-// is only for a settled touch subsystem.
-bool DisplayController::tryTouchQuiesce(Operation *op)
-{
-    if (op->touchQuiesceTried)
-        return op->touchQuiesced;
-    op->touchQuiesceTried = true;
-    QString reason;
-    op->touchQuiesced =
-        displayOn() && !m_subsystems->isTransitioning() &&
-        m_touchQuiesce && m_touchQuiesce(&reason);
-    if (!op->touchQuiesced && !reason.isEmpty()) {
-        qInfo().noquote()
-            << "DisplayController: touch quiesce skipped:" << reason;
-    }
-    return op->touchQuiesced;
-}
-
-// The touch controller ignores an easy-wake write once it sleeps with the
-// panel, and the Reconcile path turns the panel back on while touch is not in
-// its target state. So the blank may come early only after easy-wake is
-// cleared in-process, and the operation ends only once the touch stop job is
-// verified.
-void DisplayController::continueDarkFirstOff(const Operation &operation)
-{
-    auto found = m_operations.find(operation.id);
-    if (found == m_operations.end())
-        return;
-    Operation &op = found.value();
-
-    if (displayStateMatches(false)) {
-        if (!op.blankIssued) {
-            // The panel went dark without this operation; nothing to order.
-            completeCurrentOperation();
-            return;
-        }
-        if (!op.panelDarkLogged) {
-            op.panelDarkLogged = true;
-            qInfo().noquote()
-                << "DisplayController: display off"
-                << (op.physicalOff ? "physical" : "requested")
-                << "panel dark in"
-                << QDateTime::currentMSecsSinceEpoch() - op.enqueuedAtMs
-                << "ms (touch quiesce"
-                << (op.touchQuiesced ? "yes)" : "no)");
-        }
-        if (touchStateApplied(false)) {
-            completeCurrentOperation();
-            return;
-        }
-        // A wake may take over only while the stop job is running: its new
-        // touch requirement is re-applied after that job. Before the job
-        // starts the requirement would match the stale "active" state and
-        // leave touch with easy-wake cleared.
-        if (op.touchStopRequested && wakeWaitingBehindDarkFirstOff() &&
-            m_subsystems->isStopping(QStringLiteral("touch"))) {
-            op.preemptedByWake = true;
-            completeCurrentOperation();
-            beginNextOperation();
-            return;
-        }
-        // Wait for the stop job's events rather than starting more status
-        // reads, which compete with it on the one-core Week profile.
-        if (!op.touchStopRequested || !m_subsystems->isTransitioning()) {
-            op.touchStopRequested = true;
-            ensureTouchState(false, op);
-        }
-        return;
-    }
-
-    if (touchStateApplied(false)) {
-        op.blankIssued = true;
-        ensureDisplayState(false, op);
-        return;
-    }
-
-    const qint64 elapsed =
-        QDateTime::currentMSecsSinceEpoch() - op.startedAtMs;
-    if (!op.physicalGraceExpired && elapsed < kPhysicalOffGraceMs &&
-        waitForTouchJob(&op))
-        return;
-
-    if (tryTouchQuiesce(&op)) {
-        op.blankIssued = true;
-        ensureDisplayState(false, op);
-        return;
-    }
-
-    if (!op.physicalGraceExpired && elapsed < kPhysicalOffGraceMs) {
-        if (displayOn()) {
-            op.touchStopRequested = true;
-            ensureTouchState(false, op);
-        }
-        return;
-    }
-    op.blankIssued = true;
-    ensureDisplayState(false, op);
 }
 
 void DisplayController::continueOperation(const Operation &operation)
@@ -984,12 +812,9 @@ void DisplayController::continueOperation(const Operation &operation)
                         QLatin1String("inhibit") ? 3 : 0));
             return;
         }
-        const bool touchPending =
-            supportsTouchControl() && !touchStateApplied(true);
-        if (touchPending) {
+        if (supportsTouchControl() && !touchStateApplied(true)) {
             ensureTouchState(true, operation);
-            if (supportsInputPolicy())
-                return;
+            return;
         }
         const QString id = leaseId();
         insertLease(
@@ -999,7 +824,7 @@ void DisplayController::continueOperation(const Operation &operation)
             {QStringLiteral("expires_at_ms"),
              static_cast<double>(
                  m_leases.value(id).expiresAtMs)},
-            {QStringLiteral("touch_pending"), touchPending}});
+            {QStringLiteral("touch_pending"), false}});
         return;
     }
 
@@ -1021,8 +846,10 @@ void DisplayController::continueOperation(const Operation &operation)
             });
             return;
         }
-        if (operation.physicalOff || operation.touchQuiesced) {
-            continueDarkFirstOff(operation);
+        if (operation.physicalOff) {
+            // The button turns the panel off even while a lease holds it on.
+            if (ensureDisplayState(false, operation))
+                completeCurrentOperation();
             return;
         }
         if (displayStateMatches(operation.displayOn)) {
@@ -1049,18 +876,6 @@ void DisplayController::continueOperation(const Operation &operation)
                             "touch-stop-requires-verified-display-on"),
                         true);
                     return;
-                }
-                // The touch stop job takes seconds; go dark first when
-                // easy-wake can be cleared without it.
-                auto current = m_operations.find(operation.id);
-                if (!supportsInputPolicy() &&
-                    current != m_operations.end()) {
-                    if (waitForTouchJob(&current.value()))
-                        return;
-                    if (tryTouchQuiesce(&current.value())) {
-                        continueDarkFirstOff(current.value());
-                        return;
-                    }
                 }
                 ensureTouchState(false, operation);
                 return;
@@ -1092,16 +907,13 @@ void DisplayController::continueOperation(const Operation &operation)
             return;
         }
         const bool targetTouch = touchRequired(operation);
-        const bool backgroundNativeTouch =
-            !supportsInputPolicy();
         if (!touchStateApplied(targetTouch)) {
             if (!displayOn() &&
                 !ensureDisplayState(true, operation)) {
                 return;
             }
             if (displayOn() &&
-                !ensureTouchState(targetTouch, operation) &&
-                !backgroundNativeTouch) {
+                !ensureTouchState(targetTouch, operation)) {
                 return;
             }
         }
@@ -1142,14 +954,10 @@ void DisplayController::continueOperation(const Operation &operation)
                 return;
             }
         }
-        if (policySatisfied(operation)) {
-            const bool touchPending =
-                !touchStateApplied(targetTouch);
-            if (!touchPending || backgroundNativeTouch) {
-                completeCurrentOperation(QJsonObject{
-                    {QStringLiteral("touch_pending"), touchPending}
-                });
-            }
+        if (policySatisfied(operation) && touchStateApplied(targetTouch)) {
+            completeCurrentOperation(QJsonObject{
+                {QStringLiteral("touch_pending"), false}
+            });
         }
     }
 }
@@ -1177,8 +985,7 @@ void DisplayController::completeCurrentOperation(
         qInfo().noquote()
             << "DisplayController: display off"
             << (operation.physicalOff ? "physical" : "requested")
-            << (operation.preemptedByWake ? "preempted by wake after"
-                                          : "applied in")
+            << "applied in"
             << QDateTime::currentMSecsSinceEpoch() - operation.enqueuedAtMs
             << "ms";
     }
@@ -1227,7 +1034,7 @@ void DisplayController::failCurrentOperation(
         result[QStringLiteral("retryable")] = retryable;
         emit operationFinished(operationId, result);
     }
-    if (retryable && (supportsInputPolicy() || supportsTouchControl()))
+    if (retryable)
         scheduleRecovery(error);
     QTimer::singleShot(
         0, this, &DisplayController::beginNextOperation);
@@ -1254,8 +1061,7 @@ bool DisplayController::supportsDisplayLeases() const
 
 bool DisplayController::supportsTouchControl() const
 {
-    return m_backend && m_subsystems &&
-        m_backend->supportsTouchControl();
+    return m_backend && m_subsystems && m_backend->supportsInputPolicy();
 }
 
 bool DisplayController::policySupported(const PolicyPatch &patch) const
@@ -1562,8 +1368,7 @@ void DisplayController::onBackendDisplayStateChanged(const QString &state)
     }
     if (!displayOn() &&
         !touchRequired(Operation()) &&
-        !touchStateApplied(false) &&
-        !darkFirstOffCurrent()) {
+        !touchStateApplied(false)) {
         markStateFault(
             QStringLiteral(
                 "display-blanked-before-touch-stop-verified"),
@@ -1897,8 +1702,17 @@ void DisplayController::issueDisplayRequest(
             return;
         operation->pendingDisplayTarget = state;
     }
-    if (state == QLatin1String("on"))
+    if (state == QLatin1String("on")) {
         emit displayOnRequested();
+    } else if (!supportsInputPolicy()) {
+        // The panel takes the touch controller to sleep. With easy-wake left
+        // set by anyone it would keep scanning and drain the battery.
+        QString reason;
+        if (!m_touchQuiesce(&reason)) {
+            qInfo().noquote()
+                << "DisplayController: easy-wake not cleared:" << reason;
+        }
+    }
     const quint64 requestId = m_backend->requestDisplayState(
         state, operation->physicalInputMonotonicNs,
         operation->lifecycleRequestMonotonicNs);
@@ -2139,18 +1953,6 @@ bool DisplayController::touchRequired(
 {
     if (!supportsTouchControl())
         return false;
-    if (!supportsInputPolicy()) {
-        if (operation.type == OperationType::Display)
-            return operation.displayOn;
-        // Releasing a lease never needs touch on a dark panel; asking for it
-        // would wake the display with the inactivity blank disarmed.
-        if (operation.type == OperationType::ReleaseLease ||
-            operation.type == OperationType::ExpireLease)
-            return displayOn();
-        return displayOn() ||
-            operation.type == OperationType::AcquireLease ||
-            !m_leases.isEmpty();
-    }
     if (m_requestedPolicy.tapEnabled)
         return true;
     if (operation.type == OperationType::Policy &&

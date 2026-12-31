@@ -32,7 +32,6 @@ public:
     bool available() const override;
     bool supportsInputPolicy() const override { return false; }
     bool supportsDisplayLeases() const override { return true; }
-    bool supportsTouchControl() const override { return true; }
     QString errorPrefix() const override { return QStringLiteral("renderer-"); }
     QString unavailableReason() const override;
     QJsonObject wakeTiming() const override;

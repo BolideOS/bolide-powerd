@@ -73,8 +73,6 @@ signals:
     void physicalButtonBlankedDisplay();
     // Emitted before the backend is asked to light the display.
     void displayOnRequested();
-    // Emitted when an off has to wait for a running touch job to end.
-    void displayOffWaiting();
 
 private slots:
     void onBackendAvailabilityChanged(bool available);
@@ -153,21 +151,6 @@ private:
         PolicyPatch policy;
         bool displayOn = false;
         bool physicalOff = false;
-        // Set by the grace timer so a millisecond-rounding early fire does
-        // not push the blank to the next one-second retry.
-        bool physicalGraceExpired = false;
-        // An off op clears the touch controller's easy-wake flag in-process
-        // once, before the blank (the IC ignores the write after it sleeps
-        // with the panel), so the panel need not wait for the subsystem stop
-        // job. touchStopRequested marks that the
-        // subsystem stop job was queued; the op ends only after it applies.
-        bool touchJobWaited = false;
-        bool touchQuiesceTried = false;
-        bool touchQuiesced = false;
-        bool touchStopRequested = false;
-        bool blankIssued = false;
-        bool panelDarkLogged = false;
-        bool preemptedByWake = false;
         // Blank decided by the inactivity timer; touch input may cancel it
         // until the panel request is issued.
         bool inactivityBlank = false;
@@ -214,11 +197,6 @@ private:
     void beginNextOperation();
     void continueWork();
     void continueOperation(const Operation &operation);
-    void continueDarkFirstOff(const Operation &operation);
-    bool wakeWaitingBehindDarkFirstOff() const;
-    bool darkFirstOffCurrent() const;
-    bool tryTouchQuiesce(Operation *op);
-    bool waitForTouchJob(Operation *op);
     void completeCurrentOperation(
         const QJsonObject &extra = QJsonObject());
     void failCurrentOperation(

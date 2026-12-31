@@ -90,9 +90,6 @@ public:
     {
         return m_transitioning || m_asyncKickTimer.isActive();
     }
-    // True while a running transaction is dropping `subsystem`. A new
-    // requirement for it is then re-applied once that transaction ends.
-    bool isStopping(const QString &subsystem) const;
     bool isInitialized() const { return m_initialized; }
     bool usesAsyncTransactions() const {
         return m_asyncTransactions;

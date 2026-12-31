@@ -41,7 +41,6 @@ public:
 
     bool available() const override { return m_available; }
     bool supportsDisplayLeases() const override { return true; }
-    bool supportsTouchControl() const override { return true; }
     bool supportsInputPolicy() const override
     {
         return m_supportsInputPolicy;
@@ -337,8 +336,6 @@ private slots:
     void pendingForegroundRequestProtectsTheWakeUntilItsDeadline();
     void pendingPanelTransitionObservesWithoutRepeatingTheWrite();
     void weekOffStopsTouchBeforeBlank();
-    void nativeWakeAndBlankSerializeTouch();
-    void nativeWakeCompletesWhileTouchStarts();
     void touchStateEventsDoNotExtendNativeInactivity();
     void initialNativeOnDoesNotArmInactivity();
     void nativeFailedBlankIsRetriedUntilPanelIsOff();
@@ -350,7 +347,6 @@ private slots:
     void profileChangeKeepsTheScreenOn();
     void heldTouchContactIsBounded();
     void touchBeforeBlankStartsCancelsIt();
-    void touchWhileTouchStopsCancelsBlankAndRestoresTouch();
     void touchAfterPanelRequestDoesNotCancelBlank();
     void touchContactTrackerFollowsSlotsAndOverflow();
     void expiredLeaseStopsTouchBeforeBlank();
@@ -372,16 +368,10 @@ private slots:
     void displayTransportPreservesCallerOwnership();
     void physicalWakeDispatchesNativeDisplayWithoutEventLoopTurn();
     void physicalButtonTogglesNativeDisplay();
-    void physicalButtonForcesBlankAfterTouchGrace();
-    void physicalOffQuiescesTouchBeforeBlankAndWaitsForStop();
-    void physicalOffWithoutQuiesceKeepsGraceAndWaitsForStop();
-    void physicalOffWithInactiveTouchSkipsQuiesce();
-    void requestedAndInactivityOffGoDarkBeforeTouchStop_data();
-    void requestedAndInactivityOffGoDarkBeforeTouchStop();
-    void offDuringTouchStartGoesDarkOnceTouchIsUp_data();
-    void offDuringTouchStartGoesDarkOnceTouchIsUp();
-    void wakeDuringTouchStopRestoresTouch();
-    void wakeBeforeTouchStopStartsWaitsForStop();
+    void nativeOffClearsEasyWakeWithoutTouchJobs_data();
+    void nativeOffClearsEasyWakeWithoutTouchJobs();
+    void rapidTogglingNeverWaitsForTouch();
+    void buttonGoesDarkWhileLeaseHoldsScreen();
     void touchQuiesceClearsEasyWakeOnlyWhenSafe();
     void lowPowerDisplayCapabilitiesDefaultToFalse();
     void inactivityTimeoutDefaultsTo7000Ms();
@@ -392,14 +382,20 @@ private slots:
 private:
     void finishInitial(const QString &displayState =
                        QStringLiteral("on"));
-    void startNativeWithTouchActive();
+    void startNativeOn();
     void finishBlank();
+    quint64 pendingOff() const
+    {
+        return m_mce->nextPending(
+            FakeMceDisplayAdapter::Kind::DisplaySet, QStringLiteral("off"));
+    }
     void finishSetReadback(
         const QString &key, const QVariant &value);
     void finishDisplayReadback(const QString &state);
     QJsonObject resultFor(
         QSignalSpy &spy, quint64 operationId) const;
 
+    int m_quiesceCalls = 0;
     FakeMceDisplayAdapter *m_mce = nullptr;
     FakeTouchSubsystemRunner *m_runner = nullptr;
     SubsystemController *m_subsystems = nullptr;
@@ -572,26 +568,24 @@ void TestDisplayController::physicalButtonTogglesNativeDisplay()
     QCOMPARE(boosts, 1);
 }
 
-void TestDisplayController::startNativeWithTouchActive()
+void TestDisplayController::startNativeOn()
 {
     delete m_display;
     m_mce->m_supportsInputPolicy = false;
-    // The synchronous controller would block this thread on a stalled stop.
     delete m_subsystems;
     m_subsystems = new SubsystemController(m_runner, true, this);
     m_display = new DisplayController(
         m_mce, m_subsystems, nullptr, this);
-    m_display->start();
-    m_mce->finishInitial(QStringLiteral("off"));
-    QTRY_COMPARE(m_display->displayState(), QStringLiteral("off"));
+    m_quiesceCalls = 0;
+    m_display->m_touchQuiesce = [this](QString *) {
+        ++m_quiesceCalls;
+        return true;
+    };
+    finishInitial(QStringLiteral("off"));
 
     m_display->requestDisplayState(true);
     finishDisplayReadback(QStringLiteral("on"));
     QTRY_COMPARE(m_display->displayState(), QStringLiteral("on"));
-    QTRY_VERIFY(m_subsystems->isRequirementsApplied(
-        QStringLiteral("display-input"),
-        QSet<QString>{QStringLiteral("touch")}));
-    QCOMPARE(m_runner->touchState, QStringLiteral("active"));
     QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
 }
 
@@ -601,304 +595,98 @@ void TestDisplayController::finishBlank()
     QTRY_VERIFY_WITH_TIMEOUT(!m_display->displayOn(), 1000);
 }
 
-void TestDisplayController::physicalButtonForcesBlankAfterTouchGrace()
+void TestDisplayController::nativeOffClearsEasyWakeWithoutTouchJobs_data()
 {
-    startNativeWithTouchActive();
-    m_display->m_touchQuiesce = [](QString *) { return false; };
-
-    m_runner->holdStop = true;
-    QElapsedTimer timer;
-    timer.start();
-    QVERIFY(!m_display->handlePhysicalButtonInput(
-        2000000, 2005000));
-    quint64 blank = 0;
-    QTRY_VERIFY_WITH_TIMEOUT(
-        (blank = m_mce->nextPending(
-            FakeMceDisplayAdapter::Kind::DisplaySet,
-            QStringLiteral("off"))) != 0,
-        2500);
-    // The stalled touch stop gets the full grace before the blank.
-    QVERIFY(timer.elapsed() >= 1100);
-    QVERIFY(timer.elapsed() < 2200);
-    QVERIFY(m_runner->touchStops > 0);
-    m_runner->holdStop = false;
-    m_runner->setTouchInactive();
-    m_mce->finish(blank, true, QVariant());
+    QTest::addColumn<QString>("source");
+    QTest::addColumn<bool>("cleared");
+    for (const char *source : {"requested", "inactivity", "button"}) {
+        QTest::newRow(source) << QString::fromLatin1(source) << true;
+        QTest::addRow("%s, not cleared", source)
+            << QString::fromLatin1(source) << false;
+    }
 }
 
-void TestDisplayController::physicalOffQuiescesTouchBeforeBlankAndWaitsForStop()
+void TestDisplayController::nativeOffClearsEasyWakeWithoutTouchJobs()
 {
-    startNativeWithTouchActive();
-    int quiesceCalls = 0;
-    bool touchRequestedAtQuiesce = true;
-    m_display->m_touchQuiesce = [&](QString *) {
-        ++quiesceCalls;
-        touchRequestedAtQuiesce =
-            m_subsystems->hasPendingRequirements(
-                QStringLiteral("display-input"));
-        return true;
-    };
-
-    m_runner->holdStop = true;
-    QVERIFY(!m_display->handlePhysicalButtonInput(
-        2000000, 2005000));
-    // The blank goes out in the key's own call, before any touch job.
-    QCOMPARE(quiesceCalls, 1);
-    QVERIFY(!touchRequestedAtQuiesce);
-    QVERIFY(m_mce->nextPending(
-        FakeMceDisplayAdapter::Kind::DisplaySet,
-        QStringLiteral("off")) != 0);
-    QCOMPARE(m_runner->touchStops, 0);
-    QVERIFY(!m_subsystems->hasPendingRequirements(
-        QStringLiteral("display-input")));
-
-    finishBlank();
-    // The touch stop starts only after the panel is dark and holds the op.
-    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStops > 0, 1000);
-    QVERIFY(m_display->m_currentOperationId != 0);
-    QCOMPARE(m_mce->nextPending(
-                 FakeMceDisplayAdapter::Kind::DisplaySet,
-                 QStringLiteral("on")),
-             quint64(0));
-    QTest::qWait(300);
-    QVERIFY(m_display->m_currentOperationId != 0);
-    QCOMPARE(quiesceCalls, 1);
-
-    m_runner->holdStop = false;
-    m_runner->setTouchInactive();
-    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 3000);
-    QVERIFY(m_display->touchStateApplied(false));
-    QVERIFY(!m_display->displayOn());
-}
-
-void TestDisplayController::physicalOffWithoutQuiesceKeepsGraceAndWaitsForStop()
-{
-    startNativeWithTouchActive();
-    int quiesceCalls = 0;
+    QFETCH(QString, source);
+    QFETCH(bool, cleared);
+    startNativeOn();
+    int calls = 0;
+    bool beforeRequest = false;
     m_display->m_touchQuiesce = [&](QString *reason) {
-        ++quiesceCalls;
-        *reason = QStringLiteral("touch-asleep");
-        return false;
+        ++calls;
+        beforeRequest = pendingOff() == 0;
+        if (!cleared)
+            *reason = QStringLiteral("touch-asleep");
+        return cleared;
     };
 
-    m_runner->holdStop = true;
-    QElapsedTimer timer;
-    timer.start();
-    QVERIFY(!m_display->handlePhysicalButtonInput(
-        2000000, 2005000));
-    QCOMPARE(quiesceCalls, 1);
-    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStops > 0, 1000);
-    QVERIFY(timer.elapsed() < 1000);
-    QCOMPARE(m_mce->nextPending(
-                 FakeMceDisplayAdapter::Kind::DisplaySet,
-                 QStringLiteral("off")),
-             quint64(0));
-
-    QTRY_VERIFY_WITH_TIMEOUT(
-        m_mce->nextPending(
-            FakeMceDisplayAdapter::Kind::DisplaySet,
-            QStringLiteral("off")) != 0,
-        2500);
-    QVERIFY(timer.elapsed() >= 1100);
-    finishBlank();
-    // Dark panel, but the op stays until the touch stop is verified.
-    QTest::qWait(300);
-    QVERIFY(m_display->m_currentOperationId != 0);
-    QVERIFY(!m_display->touchStateApplied(false));
-
-    m_runner->holdStop = false;
-    m_runner->setTouchInactive();
-    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 3000);
-    QVERIFY(m_display->touchStateApplied(false));
-}
-
-void TestDisplayController::physicalOffWithInactiveTouchSkipsQuiesce()
-{
-    FakeMceDisplayAdapter native;
-    native.m_supportsInputPolicy = false;
-    DisplayController controller(&native, nullptr);
-    int quiesceCalls = 0;
-    controller.m_touchQuiesce = [&](QString *) {
-        ++quiesceCalls;
-        return true;
-    };
-    controller.start();
-    native.finishInitial(QStringLiteral("on"));
-    QTRY_COMPARE(controller.displayState(), QStringLiteral("on"));
-
-    QVERIFY(!controller.handlePhysicalButtonInput(1000000, 1005000));
-    QVERIFY(native.nextPending(
-        FakeMceDisplayAdapter::Kind::DisplaySet,
-        QStringLiteral("off")) != 0);
-    QCOMPARE(quiesceCalls, 0);
-}
-
-void TestDisplayController::requestedAndInactivityOffGoDarkBeforeTouchStop_data()
-{
-    QTest::addColumn<bool>("inactivity");
-    QTest::newRow("requested") << false;
-    QTest::newRow("inactivity") << true;
-}
-
-void TestDisplayController::requestedAndInactivityOffGoDarkBeforeTouchStop()
-{
-    QFETCH(bool, inactivity);
-    startNativeWithTouchActive();
-    m_display->m_touchQuiesce = [](QString *) { return true; };
-    m_runner->holdStop = true;
-
-    if (inactivity) {
+    if (source == QLatin1String("inactivity")) {
         m_display->m_nativeInactivityTimer.stop();
         m_display->onNativeInactivityTimeout();
+    } else if (source == QLatin1String("button")) {
+        QVERIFY(!m_display->handlePhysicalButtonInput(2000000, 2005000));
+        // The key's own call asks for the dark panel.
+        QVERIFY(pendingOff() != 0);
     } else {
         m_display->requestDisplayState(false);
     }
-    QTRY_VERIFY_WITH_TIMEOUT(
-        m_mce->nextPending(
-            FakeMceDisplayAdapter::Kind::DisplaySet,
-            QStringLiteral("off")) != 0,
-        1000);
-    QCOMPARE(m_runner->touchStops, 0);
-
-    // Easy-wake is already cleared: a late touch must not keep the panel on.
-    m_display->noteUserInteraction();
     finishBlank();
-    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStops > 0, 1000);
-    QVERIFY(m_display->m_currentOperationId != 0);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
+    QCOMPARE(calls, 1);
+    QVERIFY(beforeRequest);
+    QCOMPARE(m_runner->touchStarts, 0);
+    QCOMPARE(m_runner->touchStops, 0);
+    QVERIFY(!m_display->diagnostics()
+                 .value(QStringLiteral("blank_owed")).toBool());
+}
+
+void TestDisplayController::rapidTogglingNeverWaitsForTouch()
+{
+    startNativeOn();
+    // A touch job would never end, and hold up everything after it.
+    m_runner->holdStart = true;
+    m_runner->holdStop = true;
+    QElapsedTimer timer;
+    timer.start();
+    for (int i = 0; i < 6; ++i) {
+        m_display->requestDisplayState(false);
+        finishDisplayReadback(QStringLiteral("off"));
+        QVERIFY(!m_display->displayOn());
+        QTest::qWait(20);
+        // The wake comes before the off has been wrapped up.
+        QVERIFY(m_display->handlePhysicalButtonInput(3000000, 3005000));
+        finishDisplayReadback(QStringLiteral("on"));
+        QVERIFY(m_display->displayOn());
+        QTest::qWait(20);
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
+    QVERIFY(timer.elapsed() < 2000);
     QVERIFY(m_display->state()
                 .value(QStringLiteral("fault")).toString().isEmpty());
-
-    m_runner->holdStop = false;
-    m_runner->setTouchInactive();
-    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 3000);
-    QVERIFY(m_display->touchStateApplied(false));
-    QVERIFY(!m_display->displayOn());
+    QVERIFY(m_display->m_nativeInactivityTimer.isActive());
 }
 
-void TestDisplayController::offDuringTouchStartGoesDarkOnceTouchIsUp_data()
+void TestDisplayController::buttonGoesDarkWhileLeaseHoldsScreen()
 {
-    QTest::addColumn<bool>("button");
-    QTest::newRow("requested") << false;
-    QTest::newRow("button") << true;
-}
+    startNativeOn();
+    QSignalSpy finished(m_display, &DisplayController::operationFinished);
+    const quint64 acquire = m_display->acquireInputLease(
+        QStringLiteral("app"), QStringLiteral("blanking-pause"), 60000);
+    QTRY_VERIFY_WITH_TIMEOUT(!resultFor(finished, acquire).isEmpty(), 1000);
+    QCOMPARE(resultFor(finished, acquire)
+                 .value(QStringLiteral("outcome")).toString(),
+             QStringLiteral("applied"));
 
-void TestDisplayController::offDuringTouchStartGoesDarkOnceTouchIsUp()
-{
-    QFETCH(bool, button);
-    delete m_display;
-    m_mce->m_supportsInputPolicy = false;
-    delete m_subsystems;
-    m_subsystems = new SubsystemController(m_runner, true, this);
-    m_display = new DisplayController(
-        m_mce, m_subsystems, nullptr, this);
-    m_display->m_touchQuiesce = [](QString *) { return true; };
-    finishInitial(QStringLiteral("off"));
-
-    m_runner->holdStart = true;
-    m_display->requestDisplayState(true);
-    finishDisplayReadback(QStringLiteral("on"));
-    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStarts > 0, 1000);
+    QVERIFY(!m_display->handlePhysicalButtonInput(2000000, 2005000));
+    finishBlank();
     QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
-    QVERIFY(m_subsystems->isTransitioning());
-
-    m_runner->holdStop = true;
-    QSignalSpy waiting(m_display, &DisplayController::displayOffWaiting);
-    if (button)
-        m_display->handlePhysicalButtonInput(2000000, 2005000);
-    else
-        m_display->requestDisplayState(false);
-    QTest::qWait(200);
+    // The lease is still held, yet nothing may light the panel again.
+    QTest::qWait(1500);
     QCOMPARE(m_mce->nextPending(
-                 FakeMceDisplayAdapter::Kind::DisplaySet,
-                 QStringLiteral("off")),
-             quint64(0));
-    QCOMPARE(waiting.count(), 1);
-
-    m_runner->setTouchActive();
-    QTRY_VERIFY_WITH_TIMEOUT(
-        m_mce->nextPending(
-            FakeMceDisplayAdapter::Kind::DisplaySet,
-            QStringLiteral("off")) != 0,
-        900);
-    QCOMPARE(m_runner->touchStops, 0);
-    finishBlank();
-    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStops > 0, 1000);
-    m_runner->holdStop = false;
-    m_runner->setTouchInactive();
-    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 3000);
-    QVERIFY(m_display->touchStateApplied(false));
-}
-
-void TestDisplayController::wakeDuringTouchStopRestoresTouch()
-{
-    startNativeWithTouchActive();
-    m_display->m_touchQuiesce = [](QString *) { return true; };
-
-    m_runner->holdStop = true;
-    QVERIFY(!m_display->handlePhysicalButtonInput(
-        2000000, 2005000));
-    finishBlank();
-    QTRY_VERIFY_WITH_TIMEOUT(
-        m_subsystems->isStopping(QStringLiteral("touch")), 1000);
-    QVERIFY(m_display->m_currentOperationId != 0);
-
-    // The wake takes over the waiting blank at once, not after the stop.
-    QVERIFY(m_display->handlePhysicalButtonInput(3000000, 3005000));
-    QVERIFY(m_mce->nextPending(
-        FakeMceDisplayAdapter::Kind::DisplaySet,
-        QStringLiteral("on")) != 0);
-    finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE(m_display->displayState(), QStringLiteral("on"));
-
-    m_runner->holdStop = false;
-    m_runner->setTouchInactive();
-    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStarts > 0, 3000);
-    QTRY_VERIFY_WITH_TIMEOUT(m_display->touchStateApplied(true), 3000);
-    QCOMPARE(m_runner->touchState, QStringLiteral("active"));
-    QVERIFY(m_display->displayOn());
-}
-
-void TestDisplayController::wakeBeforeTouchStopStartsWaitsForStop()
-{
-    startNativeWithTouchActive();
-    m_display->m_touchQuiesce = [](QString *) { return true; };
-
-    m_runner->holdStop = true;
-    QVERIFY(!m_display->handlePhysicalButtonInput(
-        2000000, 2005000));
-    quint64 blank = 0;
-    QVERIFY((blank = m_mce->nextPending(
-        FakeMceDisplayAdapter::Kind::DisplaySet,
-        QStringLiteral("off"))) != 0);
-    m_mce->finish(blank, true, QVariant());
-    quint64 readback = 0;
-    QTRY_VERIFY_WITH_TIMEOUT(
-        (readback = m_mce->nextPending(
-            FakeMceDisplayAdapter::Kind::DisplayQuery)) != 0, 1000);
-    // The panel turns dark and the stop is requested in this call; the wake
-    // lands before that job starts, so the new touch requirement would match
-    // the stale state and leave easy-wake cleared.
-    m_mce->finish(readback, true, QStringLiteral("off"));
-    QVERIFY(!m_subsystems->isStopping(QStringLiteral("touch")));
-    QVERIFY(m_display->handlePhysicalButtonInput(3000000, 3005000));
-    QCOMPARE(m_mce->nextPending(
-                 FakeMceDisplayAdapter::Kind::DisplaySet,
-                 QStringLiteral("on")),
-             quint64(0));
-
-    // Once the stop job runs, the wake takes over and touch is restored.
-    QTRY_VERIFY_WITH_TIMEOUT(
-        m_mce->nextPending(
-            FakeMceDisplayAdapter::Kind::DisplaySet,
-            QStringLiteral("on")) != 0,
-        2000);
-    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStops > 0, 1000);
-    finishDisplayReadback(QStringLiteral("on"));
-    m_runner->holdStop = false;
-    m_runner->setTouchInactive();
-    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStarts > 0, 3000);
-    QTRY_VERIFY_WITH_TIMEOUT(m_display->touchStateApplied(true), 3000);
-    QCOMPARE(m_runner->touchState, QStringLiteral("active"));
+                 FakeMceDisplayAdapter::Kind::DisplaySet), quint64(0));
+    QVERIFY(!m_display->displayOn());
+    QCOMPARE(m_runner->touchStarts + m_runner->touchStops, 0);
 }
 
 void TestDisplayController::touchQuiesceClearsEasyWakeOnlyWhenSafe()
@@ -1035,11 +823,11 @@ void TestDisplayController::inactivityTimeoutChangeAffectsArmedTimer()
     finishInitial(QStringLiteral("off"));
     m_display->requestDisplayState(true);
     finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
     // With the native timeout lowered to 5 s the panel should blank well
     // before the old 7 s default would have fired.
     QTest::qWait(5600);
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(pendingOff() != 0, 1000);
 }
 
 void TestDisplayController::inactivityTimeoutPersistsAcrossInstances()
@@ -1303,66 +1091,6 @@ void TestDisplayController::weekOffStopsTouchBeforeBlank()
              QStringLiteral("inactive"));
 }
 
-void TestDisplayController::nativeWakeAndBlankSerializeTouch()
-{
-    delete m_display;
-    m_mce->m_supportsInputPolicy = false;
-    m_display = new DisplayController(
-        m_mce, m_subsystems, nullptr, this);
-    QSignalSpy finished(
-        m_display, &DisplayController::operationFinished);
-    finishInitial(QStringLiteral("off"));
-
-    const quint64 wake =
-        m_display->requestDisplayState(true);
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
-    finishDisplayReadback(QStringLiteral("on"));
-    QTRY_VERIFY_WITH_TIMEOUT(
-        !resultFor(finished, wake).isEmpty(), 1000);
-    QCOMPARE(resultFor(finished, wake)
-                 .value(QStringLiteral("outcome")).toString(),
-             QStringLiteral("applied"));
-    QVERIFY(m_display->displayOn());
-
-    const quint64 blank =
-        m_display->requestDisplayState(false);
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
-    finishDisplayReadback(QStringLiteral("off"));
-    QTRY_VERIFY_WITH_TIMEOUT(
-        !resultFor(finished, blank).isEmpty(), 1000);
-    QCOMPARE(resultFor(finished, blank)
-                 .value(QStringLiteral("outcome")).toString(),
-             QStringLiteral("applied"));
-    QVERIFY(!m_display->displayOn());
-}
-
-void TestDisplayController::nativeWakeCompletesWhileTouchStarts()
-{
-    delete m_display;
-    m_mce->m_supportsInputPolicy = false;
-    delete m_subsystems;
-    m_subsystems = new SubsystemController(m_runner, true, this);
-    m_display = new DisplayController(
-        m_mce, m_subsystems, nullptr, this);
-    QSignalSpy finished(
-        m_display, &DisplayController::operationFinished);
-    finishInitial(QStringLiteral("off"));
-
-    m_runner->holdStart = true;
-    const quint64 wake =
-        m_display->requestDisplayState(true);
-    finishDisplayReadback(QStringLiteral("on"));
-
-    QTRY_VERIFY_WITH_TIMEOUT(
-        !resultFor(finished, wake).isEmpty(), 1000);
-    QCOMPARE(resultFor(finished, wake)
-                 .value(QStringLiteral("outcome")).toString(),
-             QStringLiteral("applied"));
-    QVERIFY(m_display->displayOn());
-    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStarts > 0, 1000);
-    QVERIFY(!m_display->touchStateApplied(true));
-}
-
 void TestDisplayController::touchStateEventsDoNotExtendNativeInactivity()
 {
     delete m_display;
@@ -1373,11 +1101,11 @@ void TestDisplayController::touchStateEventsDoNotExtendNativeInactivity()
 
     m_display->requestDisplayState(true);
     finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
     QTest::qWait(6200);
     m_display->onSubsystemRequirementsApplied(
         QStringLiteral("display-input"));
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1500);
+    QTRY_VERIFY_WITH_TIMEOUT(pendingOff() != 0, 1500);
     finishDisplayReadback(QStringLiteral("off"));
     QTRY_VERIFY_WITH_TIMEOUT(!m_display->displayOn(), 1000);
 }
@@ -1412,11 +1140,11 @@ void TestDisplayController::nativeFailedBlankIsRetriedUntilPanelIsOff()
     finishInitial(QStringLiteral("off"));
     m_display->requestDisplayState(true);
     finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
     QVERIFY(m_display->displayOn());
 
     m_display->requestDisplayState(false);
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(pendingOff() != 0, 1000);
     quint64 setId = 0;
     QTRY_VERIFY_WITH_TIMEOUT(
         (setId = m_mce->nextPending(
@@ -1448,7 +1176,6 @@ void TestDisplayController::nativeFailedBlankIsRetriedUntilPanelIsOff()
             QTest::qWait(100);
     }
     QVERIFY(retryId != 0);
-    QVERIFY(m_display->touchStateApplied(false));
     m_mce->finish(retryId, true, QVariant());
     quint64 queryId = 0;
     QTRY_VERIFY_WITH_TIMEOUT(
@@ -1471,7 +1198,7 @@ void TestDisplayController::nativeProfileWithHeldLeaseNeedsNoBlankConfig()
     finishInitial(QStringLiteral("off"));
     m_display->requestDisplayState(true);
     finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
 
     QSignalSpy finished(m_display, &DisplayController::operationFinished);
     const quint64 acquire = m_display->acquireInputLease(
@@ -1504,7 +1231,7 @@ void TestDisplayController::
     finishInitial(QStringLiteral("off"));
     m_display->requestDisplayState(true);
     finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
 
     DisplayController::Operation foreign;
     foreign.id = 900001;
@@ -1526,7 +1253,7 @@ void TestDisplayController::
     m_display->m_operationQueue.removeAll(foreign.id);
     m_display->m_operations.remove(foreign.id);
 
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(pendingOff() != 0, 5000);
     quint64 setId = 0;
     QTRY_VERIFY_WITH_TIMEOUT(
         (setId = m_mce->nextPending(
@@ -1559,7 +1286,7 @@ void TestDisplayController::blankWatchdogDoesNotBlankNeverArmedDisplay()
                  .value(QStringLiteral("blank_owed")).toBool());
     QCOMPARE(m_mce->nextPending(
                  FakeMceDisplayAdapter::Kind::DisplaySet), quint64(0));
-    QCOMPARE(m_runner->touchStops, 0);
+    QCOMPARE(pendingOff(), quint64(0));
     QVERIFY(m_display->displayOn());
 }
 
@@ -1572,13 +1299,12 @@ void TestDisplayController::userInteractionExtendsArmedInactivity()
     finishInitial(QStringLiteral("off"));
     m_display->requestDisplayState(true);
     finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE_WITH_TIMEOUT(
-        m_runner->touchStarts, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
     QTest::qWait(6200);
     m_display->noteUserInteraction();
     QTest::qWait(1000);
     QVERIFY(m_display->displayOn());
-    QCOMPARE(m_runner->touchStops, 0);
+    QCOMPARE(pendingOff(), quint64(0));
 }
 
 void TestDisplayController::profileChangeKeepsTheScreenOn()
@@ -1590,7 +1316,7 @@ void TestDisplayController::profileChangeKeepsTheScreenOn()
     finishInitial(QStringLiteral("off"));
     m_display->requestDisplayState(true);
     finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
     QTRY_VERIFY_WITH_TIMEOUT(m_display->m_operationQueue.isEmpty(), 1000);
     // As after a restart with the panel lit: nothing is timing it yet.
     m_display->m_nativeInactivityArmed = false;
@@ -1602,7 +1328,7 @@ void TestDisplayController::profileChangeKeepsTheScreenOn()
     m_display->applyProfilePolicy(week, QStringLiteral("week"));
     QTest::qWait(200);
     QVERIFY(m_display->displayOn());
-    QCOMPARE(m_runner->touchStops, 0);
+    QCOMPARE(pendingOff(), quint64(0));
     for (const auto &operation : m_display->m_operations)
         QVERIFY(operation.type != DisplayController::OperationType::Display);
     // It still goes off by itself when nobody touches it.
@@ -1618,7 +1344,7 @@ void TestDisplayController::heldTouchContactDefersNativeInactivity()
     finishInitial(QStringLiteral("off"));
     m_display->requestDisplayState(true);
     finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
 
     // Press-and-hold (e.g. opening the watch face chooser) sends one
     // contact edge and then no input while the finger rests.
@@ -1629,13 +1355,13 @@ void TestDisplayController::heldTouchContactDefersNativeInactivity()
     QVERIFY(m_display->diagnostics()
                 .value(QStringLiteral("native_inactivity_armed")).toBool());
     QVERIFY(m_display->displayOn());
-    QCOMPARE(m_runner->touchStops, 0);
+    QCOMPARE(pendingOff(), quint64(0));
 
     // After the lift the normal inactivity blank applies again.
     m_display->noteTouchContact(false);
     m_display->m_nativeInactivityTimer.stop();
     m_display->onNativeInactivityTimeout();
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(pendingOff() != 0, 1000);
     quint64 setId = 0;
     QTRY_VERIFY_WITH_TIMEOUT(
         (setId = m_mce->nextPending(
@@ -1658,7 +1384,7 @@ void TestDisplayController::heldTouchContactIsBounded()
     finishInitial(QStringLiteral("off"));
     m_display->requestDisplayState(true);
     finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
 
     // A contact held for 15 s only earns the rest of the 20 s bound.
     m_display->noteTouchContact(true);
@@ -1675,7 +1401,7 @@ void TestDisplayController::heldTouchContactIsBounded()
         monotonicNanoseconds() - 21000LL * 1000000LL;
     m_display->m_nativeInactivityTimer.stop();
     m_display->onNativeInactivityTimeout();
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(pendingOff() != 0, 1000);
     QVERIFY(!m_display->diagnostics()
                  .value(QStringLiteral("touch_contact_down")).toBool());
 }
@@ -1689,7 +1415,7 @@ void TestDisplayController::touchBeforeBlankStartsCancelsIt()
     finishInitial(QStringLiteral("off"));
     m_display->requestDisplayState(true);
     finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
 
     m_display->m_nativeInactivityTimer.stop();
     m_display->onNativeInactivityTimeout();
@@ -1708,7 +1434,7 @@ void TestDisplayController::touchBeforeBlankStartsCancelsIt()
 
     QTest::qWait(500);
     QVERIFY(m_display->displayOn());
-    QCOMPARE(m_runner->touchStops, 0);
+    QCOMPARE(pendingOff(), quint64(0));
     QCOMPARE(m_mce->nextPending(
                  FakeMceDisplayAdapter::Kind::DisplaySet), quint64(0));
 
@@ -1716,45 +1442,7 @@ void TestDisplayController::touchBeforeBlankStartsCancelsIt()
     m_display->noteTouchContact(false);
     m_display->m_nativeInactivityTimer.stop();
     m_display->onNativeInactivityTimeout();
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
-}
-
-void TestDisplayController::touchWhileTouchStopsCancelsBlankAndRestoresTouch()
-{
-    delete m_display;
-    m_mce->m_supportsInputPolicy = false;
-    m_display = new DisplayController(
-        m_mce, m_subsystems, nullptr, this);
-    finishInitial(QStringLiteral("off"));
-    m_display->requestDisplayState(true);
-    finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
-
-    // The touch controller is slow to stop, so the blank is still waiting
-    // for it when the user touches the screen.
-    m_runner->holdStop = true;
-    m_display->m_nativeInactivityTimer.stop();
-    m_display->onNativeInactivityTimeout();
-    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStops >= 1, 1000);
-    QCOMPARE(m_mce->nextPending(
-                 FakeMceDisplayAdapter::Kind::DisplaySet), quint64(0));
-
-    m_display->noteTouchContact(true);
-    QCOMPARE(m_display->diagnostics()
-                 .value(QStringLiteral("blank_cancels")).toInt(), 1);
-    QVERIFY(m_display->diagnostics()
-                .value(QStringLiteral("native_inactivity_armed")).toBool());
-
-    // Touch is wanted again: no further stop is attempted and the panel is
-    // never asked to turn off.
-    QTRY_VERIFY_WITH_TIMEOUT(m_display->touchStateApplied(true), 3000);
-    const int stopsAfterCancel = m_runner->touchStops;
-    QTest::qWait(1500);
-    QCOMPARE(m_runner->touchStops, stopsAfterCancel);
-    QVERIFY(m_display->displayOn());
-    QCOMPARE(m_mce->nextPending(
-                 FakeMceDisplayAdapter::Kind::DisplaySet), quint64(0));
-    QVERIFY(m_display->m_nativeInactivityTimer.isActive());
+    QTRY_VERIFY_WITH_TIMEOUT(pendingOff() != 0, 1000);
 }
 
 void TestDisplayController::touchAfterPanelRequestDoesNotCancelBlank()
@@ -1766,17 +1454,17 @@ void TestDisplayController::touchAfterPanelRequestDoesNotCancelBlank()
     finishInitial(QStringLiteral("off"));
     m_display->requestDisplayState(true);
     finishDisplayReadback(QStringLiteral("on"));
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStarts, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
 
     m_display->m_nativeInactivityTimer.stop();
     m_display->onNativeInactivityTimeout();
-    QTRY_COMPARE_WITH_TIMEOUT(m_runner->touchStops, 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(pendingOff() != 0, 1000);
     quint64 setId = 0;
     QTRY_VERIFY_WITH_TIMEOUT(
         (setId = m_mce->nextPending(
              FakeMceDisplayAdapter::Kind::DisplaySet)) != 0, 3000);
 
-    // Touch is already off and the panel request is out: too late.
+    // The panel request is out: too late.
     m_display->noteUserInteraction();
     QCOMPARE(m_display->diagnostics()
                  .value(QStringLiteral("blank_cancels")).toInt(), 0);
@@ -2119,8 +1807,7 @@ void TestDisplayController::releasingLeaseWaitsForOnAfterUnexpectedBlank()
 
 void TestDisplayController::releasingLeaseAfterPhysicalOffKeepsDisplayDark()
 {
-    startNativeWithTouchActive();
-    m_display->m_touchQuiesce = [](QString *) { return true; };
+    startNativeOn();
     QSignalSpy finished(m_display, &DisplayController::operationFinished);
     const auto owner = QStringLiteral("mce-compat::1.1:blank");
     const auto acquire = m_display->acquireInputLease(
@@ -2134,7 +1821,6 @@ void TestDisplayController::releasingLeaseAfterPhysicalOffKeepsDisplayDark()
     // The release queues behind the key's blank, as the alarm snooze does.
     const auto release = m_display->releaseInputLease(owner, leaseId);
     finishBlank();
-    m_runner->setTouchInactive();
     QTRY_VERIFY_WITH_TIMEOUT(
         !resultFor(finished, release).isEmpty(), 3000);
     QCOMPARE(resultFor(finished, release)

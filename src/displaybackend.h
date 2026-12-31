@@ -44,10 +44,6 @@ public:
     {
         return supportsInputPolicy();
     }
-    virtual bool supportsTouchControl() const
-    {
-        return supportsInputPolicy();
-    }
     virtual LowPowerDisplayCapabilities
     lowPowerDisplayCapabilities() const
     {

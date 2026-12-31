@@ -690,20 +690,17 @@ battery/charger writes are denied. Generic display-on requests use the
 native seven-second inactivity policy; Voland display demand and explicit
 blanking-inhibit/notification requests retain bounded visual leases.
 
-Native display transitions serialize touch start after verified panel-on and
-touch stop before blank. A seven-second inactivity timer starts after a physical
-wake or explicit display demand, not from the initial boot readback, and is not
-restarted by touch-state verification events; a pending touch transaction is
-tracked as an asynchronous background requirement after panel-on. This lets
-the display-on acknowledgement and a later physical-off target proceed without
-waiting for systemd or a slow touch driver. Notification/alarm compatibility, charger
+Native display transitions never wait for a touch job or for systemd, so the
+screen can be switched off and on again in quick succession. A seven-second
+inactivity timer starts after a physical wake or explicit display demand, not
+from the initial boot readback. Notification/alarm compatibility, charger
 and explicit display leases prevent blank until bounded expiry or release.
 Compositor process replacement is re-granted on the same exclusive powerd
 connection after a bounded owner preflight. Timed wake events
 acquire a 60-second wake lock, and physical button wake emits the existing
 alarm `powerkey` feedback signal. A physical button press while the display
-is already on starts touch shutdown immediately and requests a verified native
-blank after a bounded 1.2-second grace period instead of another wake.
+is already on requests a verified native blank at once, even while an app holds
+a display lease, instead of another wake.
 Touchscreen/pointer edges extend an already armed inactivity window while the
 display is on, but never wake a powered-off display.
 
@@ -744,13 +741,11 @@ Display inactivity and visual-lease expiry still determine when blanking occurs.
 Native display, HR and compatibility holds share the kernel's nanosecond
 timeout encoding; timed compatibility wake requests now actually last sixty
 seconds rather than sixty microseconds.
-Touch-only subsystem failures retry on a 250 ms path; the low-level easy-wake
-write/readback has twelve 100 ms-spaced attempts. Settled touch-only changes
-probe only touch, with a 100 ms post-display settle. Startup goes through the
-consumer unit so its dependency retains the `StopWhenUnneeded` hardware unit;
-a standalone hardware start can otherwise be stopped before readiness.
-Teardown retains the direct hardware-stop path and the 1.2-second
-physical-off grace. Native panel wake does not wait for touch readiness.
+The native backend runs no touch job. The kernel reads the touch controller's
+easy-wake flag only when the controller goes to sleep, so powerd clears it in
+process right before each panel-off request; a failed write is logged and the
+panel still goes dark. Touch jobs, with their 250 ms retry, exist only for the
+legacy MCE backend, whose tap-to-wake policy needs them.
 
 `BOLIDE_NATIVE_WAKE_TRACE=1` requests the opt-in frame callback during the
 native grant. Beluga key devices are clocked with `EVIOCSCLOCKID(CLOCK_MONOTONIC)`;
@@ -769,7 +764,7 @@ the first visible watch face remains the acceptance endpoint.
 | Path | Current owners and cutover blockers |
 | --- | --- |
 | Button to visible face | Powerd's evdev worker latches demand, requests the granted renderer and verifies the panel. Optional monotonic/frame diagnostics are bounded instrumentation, not optical proof. |
-| Blank, touch and suspend | `DisplayController` stops touch before blank, starts it after panel-on, and the suspend helper waits for native powerd/compositor readiness without restarting MCE. |
+| Blank, touch and suspend | `DisplayController` clears the easy-wake flag before blank, and the suspend helper waits for native powerd/compositor readiness without restarting MCE. |
 | Charger, battery, USB and safety | Kernel power-supply uevents refresh canonical battery state and the compatibility bridge publishes libmce-qt notifications. DSME, Android USB/pm-service and timed remain active. |
 | Alarms | Timed remains the RTC/alarm owner. Timed wake events acquire a bounded wake lock and the alarm presenter's display request acquires a visual lease. |
 
@@ -1477,7 +1472,7 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `GetHealthData` | `metric, fromTs, toTs` | JSON string | Read-only persisted health range |
 | `GetDisplayState` | none | JSON string | Truthful MCE, policy, touch, lease and battery state |
 | `SetDisplayPolicy` | `policyJson: string` | JSON result string | Atomically request readback-verified AOD/tilt/tap/blank policy |
-| `RequestDisplayState` | `on: bool` | JSON result string | Serialize an MCE wake or pre-touch-stop blank request |
+| `RequestDisplayState` | `on: bool` | JSON result string | Serialize a wake or blank request |
 | `AcquireDisplayInputLease` | `purpose, ttlMs` | JSON result string | Acquire a caller-owned 1..300 second display-input/touch lease |
 | `RenewDisplayInputLease` | `leaseId, ttlMs` | JSON result string | Renew an owned display-input lease |
 | `ReleaseDisplayInputLease` | `leaseId` | JSON result string | Release an owned lease; the final release stops touch while ON |
