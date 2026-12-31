@@ -802,6 +802,7 @@ void TestDisplayController::offDuringTouchStartGoesDarkOnceTouchIsUp()
     QVERIFY(m_subsystems->isTransitioning());
 
     m_runner->holdStop = true;
+    QSignalSpy waiting(m_display, &DisplayController::displayOffWaiting);
     if (button)
         m_display->handlePhysicalButtonInput(2000000, 2005000);
     else
@@ -811,6 +812,7 @@ void TestDisplayController::offDuringTouchStartGoesDarkOnceTouchIsUp()
                  FakeMceDisplayAdapter::Kind::DisplaySet,
                  QStringLiteral("off")),
              quint64(0));
+    QCOMPARE(waiting.count(), 1);
 
     m_runner->setTouchActive();
     QTRY_VERIFY_WITH_TIMEOUT(

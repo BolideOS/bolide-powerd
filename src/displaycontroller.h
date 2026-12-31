@@ -73,6 +73,8 @@ signals:
     void physicalButtonBlankedDisplay();
     // Emitted before the backend is asked to light the display.
     void displayOnRequested();
+    // Emitted when an off has to wait for a running touch job to end.
+    void displayOffWaiting();
 
 private slots:
     void onBackendAvailabilityChanged(bool available);

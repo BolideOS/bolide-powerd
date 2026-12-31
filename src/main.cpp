@@ -349,6 +349,11 @@ int main(int argc, char *argv[])
     QObject::connect(
         &displayController, &DisplayController::displayOnRequested,
         &systemController, &SystemController::triggerScreenBoost);
+    // The panel stays lit until that job ends; it takes twice as long on
+    // one core.
+    QObject::connect(
+        &displayController, &DisplayController::displayOffWaiting,
+        &systemController, &SystemController::triggerScreenBoost);
     QObject::connect(
         &displayController, &DisplayController::displayStateChanged,
         &batteryMonitor, &BatteryMonitor::onDisplayStateChanged);

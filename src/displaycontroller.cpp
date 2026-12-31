@@ -780,6 +780,7 @@ bool DisplayController::waitForTouchJob(Operation *op)
         return false;
     if (!op->touchJobWaited) {
         op->touchJobWaited = true;
+        emit displayOffWaiting();
         QTimer::singleShot(
             kTouchJobWaitMs, this, &DisplayController::continueWork);
     }
