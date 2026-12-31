@@ -459,6 +459,13 @@ quint64 DisplayController::releaseInputLease(
     return enqueueOperation(operation);
 }
 
+bool DisplayController::holdsInputLease(const QString &leaseId) const
+{
+    const auto lease = m_leases.constFind(leaseId);
+    return lease != m_leases.constEnd() &&
+        lease->expiresAtMs > QDateTime::currentMSecsSinceEpoch();
+}
+
 bool DisplayController::available() const
 {
     return m_backendAvailable;

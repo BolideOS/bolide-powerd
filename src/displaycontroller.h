@@ -49,6 +49,9 @@ public:
     quint64 releaseInputLease(
         const QString &owner, const QString &leaseId);
 
+    // False once the lease was released or its time ran out.
+    bool holdsInputLease(const QString &leaseId) const;
+
     bool available() const;
     bool displayOn() const;
     QString displayState() const;

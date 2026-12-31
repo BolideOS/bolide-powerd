@@ -103,6 +103,8 @@ private slots:
     void plugNoticeCanBeTurnedOffAtOnce();
     void offRefusedForALeaseStillEndsDark();
     void offRefusedForALeaseDoesNotHitALaterTouch();
+    void closingAnAppEndsItsBlankingPause();
+    void lapsedBlankingPauseCanBeTakenAgain();
     void powerKeyThatBlanksALitDisplayAnswersTheAlarm();
     void introspectionIsWellFormedForQmlClients();
     void backlightIsServedPersistedAndRestoredOnUnblank();
@@ -558,6 +560,61 @@ void TestMceCompatibilityBridge::offRefusedForALeaseDoesNotHitALaterTouch()
     m_display->noteUserInteraction();
     QTest::qWait(4000);
     QCOMPARE(m_display->displayState(), QStringLiteral("on"));
+}
+
+void TestMceCompatibilityBridge::closingAnAppEndsItsBlankingPause()
+{
+    const auto leases = [this]() {
+        return m_display->state().value(
+            QStringLiteral("lease_count")).toInt();
+    };
+    const QDBusMessage pause = QDBusMessage::createMethodCall(
+        kMce, kRequestPath, kRequestInterface,
+        QStringLiteral("req_display_blanking_pause"));
+    QVERIFY(call(QStringLiteral("req_display_blanking_pause")).type() ==
+            QDBusMessage::ReplyMessage);
+    QTRY_COMPARE(leases(), 1);
+
+    const QString name = QStringLiteral("mce-compatibility-second-client");
+    for (const bool settled : {true, false}) {
+        {
+            QDBusConnection app = QDBusConnection::connectToBus(
+                QDBusConnection::SessionBus, name);
+            QVERIFY(app.isConnected());
+            QVERIFY(app.send(pause));
+            if (settled)
+                QTRY_COMPARE(leases(), 2);
+        }
+        QDBusConnection::disconnectFromBus(name);
+        QTest::qWait(300);
+        QCOMPARE(leases(), 1);
+    }
+
+    QVERIFY(call(QStringLiteral("req_display_cancel_blanking_pause")).type() ==
+            QDBusMessage::ReplyMessage);
+    QTRY_COMPARE(leases(), 0);
+    QVERIFY(m_display->requestDisplayState(false) != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(
+        m_display->displayState(), QStringLiteral("off"), 1000);
+}
+
+void TestMceCompatibilityBridge::lapsedBlankingPauseCanBeTakenAgain()
+{
+    const auto leases = [this]() {
+        return m_display->state().value(
+            QStringLiteral("lease_count")).toInt();
+    };
+    const QString name = QStringLiteral("alarm");
+    QVERIFY(call(QStringLiteral("notification_begin_req"),
+                 {name, 1000, 0}).type() == QDBusMessage::ReplyMessage);
+    QTRY_COMPARE(leases(), 1);
+    QTRY_COMPARE_WITH_TIMEOUT(leases(), 0, 2000);
+    QVERIFY(call(QStringLiteral("notification_begin_req"),
+                 {name, 60000, 0}).type() == QDBusMessage::ReplyMessage);
+    QTRY_COMPARE(leases(), 1);
+    QVERIFY(call(QStringLiteral("notification_end_req"), {name, 0}).type() ==
+            QDBusMessage::ReplyMessage);
+    QTRY_COMPARE(leases(), 0);
 }
 
 void TestMceCompatibilityBridge::powerKeyThatBlanksALitDisplayAnswersTheAlarm()

@@ -231,7 +231,7 @@ MceCompatibilityBridge::MceCompatibilityBridge(
         QStringLiteral("/org/freedesktop/DBus"),
         QStringLiteral("org.freedesktop.DBus"),
         QStringLiteral("NameOwnerChanged"), QStringLiteral("sss"),
-        this, SLOT(onAlarmQueueOwnerChanged(QString,QString,QString)));
+        this, SLOT(onClientOwnerChanged(QString,QString,QString)));
 }
 
 MceCompatibilityBridge::~MceCompatibilityBridge()
@@ -972,7 +972,7 @@ void MceCompatibilityBridge::onTimedNextBootupEvent(
     }
 }
 
-void MceCompatibilityBridge::onAlarmQueueOwnerChanged(
+void MceCompatibilityBridge::onClientOwnerChanged(
     const QString &name, const QString &oldOwner, const QString &newOwner)
 {
     Q_UNUSED(oldOwner);
@@ -980,6 +980,7 @@ void MceCompatibilityBridge::onAlarmQueueOwnerChanged(
     {
         clearAlarmQueueOwner(name);
         clearCpuKeepaliveOwner(name);
+        clearDisplayLeaseOwner(name);
     }
 }
 
@@ -1041,6 +1042,18 @@ void MceCompatibilityBridge::clearCpuKeepaliveOwner(const QString &sender)
         setCpuKeepalive(sender, context, false);
 }
 
+// An app that is closed rarely gets to cancel its blanking pause.
+void MceCompatibilityBridge::clearDisplayLeaseOwner(const QString &sender)
+{
+    const QString prefix = leaseOwnerForSender(sender, QString());
+    const QStringList owners =
+        m_leaseIds.keys() + m_pendingLeaseOwners.values();
+    for (const QString &owner : owners) {
+        if (owner.startsWith(prefix))
+            endDisplayLease(owner);
+    }
+}
+
 void MceCompatibilityBridge::clearAlarmQueueOwner(const QString &sender)
 {
     if (!m_alarmQueueOwners.remove(sender) || !m_alarmQueueOwners.isEmpty())
@@ -1081,12 +1094,13 @@ void MceCompatibilityBridge::beginDisplayLease(
 {
     if (!m_display || !m_active)
         return;
+    m_releaseRequested.remove(owner);
     const QString existing = m_leaseIds.value(owner);
-    if (!existing.isEmpty()) {
+    if (m_display->holdsInputLease(existing)) {
         m_display->renewInputLease(owner, existing, ttlMs);
-        m_releaseRequested.remove(owner);
         return;
     }
+    m_leaseIds.remove(owner);
     for (auto it = m_pendingLeaseOwners.constBegin();
          it != m_pendingLeaseOwners.constEnd(); ++it) {
         if (it.value() == owner)
@@ -1096,7 +1110,6 @@ void MceCompatibilityBridge::beginDisplayLease(
         m_display->acquireInputLease(owner, purpose, ttlMs);
     if (operation != 0)
         m_pendingLeaseOwners.insert(operation, owner);
-    m_releaseRequested.remove(owner);
 }
 
 void MceCompatibilityBridge::endDisplayLease(const QString &owner)

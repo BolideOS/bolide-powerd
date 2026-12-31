@@ -49,7 +49,7 @@ private slots:
     void onTimedNextBootupEvent(
         int nextBootEvent, int nextNonBootEvent,
         const QDBusMessage &message);
-    void onAlarmQueueOwnerChanged(
+    void onClientOwnerChanged(
         const QString &name, const QString &oldOwner,
         const QString &newOwner);
 
@@ -95,6 +95,7 @@ private:
                          bool start);
     void clearCpuKeepaliveOwner(const QString &sender);
     void clearAlarmQueueOwner(const QString &sender);
+    void clearDisplayLeaseOwner(const QString &sender);
     QString leaseOwnerForSender(
         const QString &sender, const QString &purpose) const;
 
