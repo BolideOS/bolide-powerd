@@ -8,6 +8,9 @@
 #include <QFile>
 #include <QSaveFile>
 #include <QCryptographicHash>
+#include <QDBusConnection>
+#include <QDBusPendingReply>
+#include <QDBusServer>
 #include <array>
 #include <poll.h>
 #include <sys/socket.h>
@@ -2531,6 +2534,33 @@ void TestDBusInterface::testGetWorkoutSummary()
     QVERIFY(!missing.value(QStringLiteral("found")).toBool());
     QCOMPARE(missing.value(QStringLiteral("error")).toString(),
              QStringLiteral("not_found"));
+
+    // Over D-Bus the summary is read on another thread.
+    QDBusServer server;
+    connect(&server, &QDBusServer::newConnection, this,
+            [this](const QDBusConnection &peer) {
+        QDBusConnection(peer).registerObject(
+            QStringLiteral("/powerd"), m_profileManager,
+            QDBusConnection::ExportAdaptors);
+    });
+    QDBusConnection client = QDBusConnection::connectToPeer(
+        server.address(), QStringLiteral("workout-summary"));
+    QVERIFY(client.isConnected());
+    const auto ask = [&client](const QString &id) {
+        QDBusMessage call = QDBusMessage::createMethodCall(
+            QString(), QStringLiteral("/powerd"),
+            QStringLiteral(POWERD_INTERFACE),
+            QStringLiteral("GetWorkoutSummary"));
+        call << id;
+        return client.asyncCall(call);
+    };
+    QDBusPendingReply<QString> remote = ask(sessionId);
+    QDBusPendingReply<QString> remoteMissing = ask(QStringLiteral("nope"));
+    QTRY_VERIFY(remote.isFinished() && remoteMissing.isFinished());
+    QVERIFY2(!remote.isError(), qPrintable(remote.error().message()));
+    QCOMPARE(remote.value(), reply);
+    QVERIFY(remoteMissing.value().contains(QStringLiteral("not_found")));
+    QDBusConnection::disconnectFromPeer(QStringLiteral("workout-summary"));
 }
 
 void TestDBusInterface::testGetWorkoutProfiles()

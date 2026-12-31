@@ -1842,6 +1842,18 @@ QJsonObject HealthStore::workoutSummary(const QString &sessionId) const
     return summary.result();
 }
 
+QJsonObject HealthStore::readWorkoutSummary(const QString &dbPath,
+                                            const QString &sessionId)
+{
+    HealthStore reader(dbPath);
+    if (sqlite3_open_v2(dbPath.toUtf8().constData(), &reader.m_db,
+                        SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK)
+        sqlite3_busy_timeout(reader.m_db, 2000);
+    else
+        reader.close();
+    return reader.workoutSummary(sessionId);
+}
+
 QJsonObject HealthStore::workoutSamplesPage(
     const QString &sessionId, int offset, int limit) const
 {

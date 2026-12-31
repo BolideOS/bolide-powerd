@@ -93,6 +93,10 @@ public:
                                    int maxResults = 120) const;
     // A few kilobytes of figures and short series for one workout.
     QJsonObject workoutSummary(const QString &sessionId) const;
+    // The same from any thread, over a read-only connection of its own.
+    static QJsonObject readWorkoutSummary(const QString &dbPath,
+                                          const QString &sessionId);
+    QString databasePath() const { return m_dbPath; }
     QJsonObject importWorkoutEnvelope(const QString &payloadJson);
     QJsonObject workoutSamplesPage(
         const QString &sessionId, int offset, int limit) const;

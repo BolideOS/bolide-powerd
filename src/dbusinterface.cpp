@@ -19,6 +19,7 @@
 #include <QDBusConnection>
 #include <QDateTime>
 #include <QDebug>
+#include <QThreadPool>
 
 DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
                              HealthMonitor *hm, HealthStore *hs,
@@ -411,6 +412,24 @@ QString DBusInterface::GetWorkout(const QString &sessionId)
 
 QString DBusInterface::GetWorkoutSummary(const QString &sessionId)
 {
+    // A few hours of GPS and heart rate take about a second to read, too long
+    // for the thread that also switches the display.
+    if (m_healthStore && calledFromDBus()) {
+        const QDBusMessage request = dbusContext().message();
+        if (!request.isReplyRequired())
+            return QString();
+        request.setDelayedReply(true);
+        const QDBusConnection connection = dbusContext().connection();
+        const QString path = m_healthStore->databasePath();
+        QThreadPool::globalInstance()->start(
+            [connection, request, path, sessionId]() {
+            const QJsonObject summary =
+                HealthStore::readWorkoutSummary(path, sessionId);
+            connection.send(request.createReply(QString::fromUtf8(
+                QJsonDocument(summary).toJson(QJsonDocument::Compact))));
+        });
+        return QString();
+    }
     QJsonObject reply;
     reply[QStringLiteral("v")] = 1;
     reply[QStringLiteral("found")] = false;
