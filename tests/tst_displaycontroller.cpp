@@ -268,11 +268,7 @@ public:
                     QStringLiteral("touch-write-retryable-fault");
                 return result;
             }
-            touchState = QStringLiteral("active");
-            touchReason = QStringLiteral("easy-wake-ready");
-            touchHardwareState = QStringLiteral("active");
-            touchHardwareReason =
-                QStringLiteral("easy-wake-enabled");
+            setTouchActive();
         } else if (action == QLatin1String("stop")) {
             if (touchState == QLatin1String("inactive"))
                 return result;
@@ -293,6 +289,14 @@ public:
             setTouchInactive();
         }
         return result;
+    }
+
+    void setTouchActive()
+    {
+        touchState = QStringLiteral("active");
+        touchReason = QStringLiteral("easy-wake-ready");
+        touchHardwareState = QStringLiteral("active");
+        touchHardwareReason = QStringLiteral("easy-wake-enabled");
     }
 
     void setTouchInactive()
@@ -374,6 +378,8 @@ private slots:
     void physicalOffWithInactiveTouchSkipsQuiesce();
     void requestedAndInactivityOffGoDarkBeforeTouchStop_data();
     void requestedAndInactivityOffGoDarkBeforeTouchStop();
+    void offDuringTouchStartGoesDarkOnceTouchIsUp_data();
+    void offDuringTouchStartGoesDarkOnceTouchIsUp();
     void wakeDuringTouchStopRestoresTouch();
     void wakeBeforeTouchStopStartsWaitsForStop();
     void touchQuiesceClearsEasyWakeOnlyWhenSafe();
@@ -767,6 +773,58 @@ void TestDisplayController::requestedAndInactivityOffGoDarkBeforeTouchStop()
     QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 3000);
     QVERIFY(m_display->touchStateApplied(false));
     QVERIFY(!m_display->displayOn());
+}
+
+void TestDisplayController::offDuringTouchStartGoesDarkOnceTouchIsUp_data()
+{
+    QTest::addColumn<bool>("button");
+    QTest::newRow("requested") << false;
+    QTest::newRow("button") << true;
+}
+
+void TestDisplayController::offDuringTouchStartGoesDarkOnceTouchIsUp()
+{
+    QFETCH(bool, button);
+    delete m_display;
+    m_mce->m_supportsInputPolicy = false;
+    delete m_subsystems;
+    m_subsystems = new SubsystemController(m_runner, true, this);
+    m_display = new DisplayController(
+        m_mce, m_subsystems, nullptr, this);
+    m_display->m_touchQuiesce = [](QString *) { return true; };
+    finishInitial(QStringLiteral("off"));
+
+    m_runner->holdStart = true;
+    m_display->requestDisplayState(true);
+    finishDisplayReadback(QStringLiteral("on"));
+    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStarts > 0, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
+    QVERIFY(m_subsystems->isTransitioning());
+
+    m_runner->holdStop = true;
+    if (button)
+        m_display->handlePhysicalButtonInput(2000000, 2005000);
+    else
+        m_display->requestDisplayState(false);
+    QTest::qWait(200);
+    QCOMPARE(m_mce->nextPending(
+                 FakeMceDisplayAdapter::Kind::DisplaySet,
+                 QStringLiteral("off")),
+             quint64(0));
+
+    m_runner->setTouchActive();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        m_mce->nextPending(
+            FakeMceDisplayAdapter::Kind::DisplaySet,
+            QStringLiteral("off")) != 0,
+        900);
+    QCOMPARE(m_runner->touchStops, 0);
+    finishBlank();
+    QTRY_VERIFY_WITH_TIMEOUT(m_runner->touchStops > 0, 1000);
+    m_runner->holdStop = false;
+    m_runner->setTouchInactive();
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 3000);
+    QVERIFY(m_display->touchStateApplied(false));
 }
 
 void TestDisplayController::wakeDuringTouchStopRestoresTouch()

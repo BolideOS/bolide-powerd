@@ -35,6 +35,7 @@ constexpr int kDisplayOperationTimeoutMs = 12000;
 // and the blank waits this long for it, because the controller ignores the
 // easy-wake write once it sleeps with the panel.
 constexpr int kPhysicalOffGraceMs = 1200;
+constexpr int kTouchJobWaitMs = 3000;
 constexpr int kTouchLeaseTimeoutMs = 12000;
 constexpr int kInternalOperationTimeoutMs = 120000;
 // A blank that cannot finish in this time is retried by the blank watchdog.
@@ -767,6 +768,24 @@ bool DisplayController::wakeWaitingBehindDarkFirstOff() const
     return false;
 }
 
+// An off soon after a wake finds the touch start job still running. Asking for
+// the stop then would keep the panel lit for both jobs; once the start is done
+// easy-wake can be cleared at once. The end of the job continues the operation.
+bool DisplayController::waitForTouchJob(Operation *op)
+{
+    if (op->touchQuiesceTried || !m_touchQuiesce || !displayOn() ||
+        !m_subsystems->isTransitioning() ||
+        QDateTime::currentMSecsSinceEpoch() - op->startedAtMs >=
+            kTouchJobWaitMs)
+        return false;
+    if (!op->touchJobWaited) {
+        op->touchJobWaited = true;
+        QTimer::singleShot(
+            kTouchJobWaitMs, this, &DisplayController::continueWork);
+    }
+    return true;
+}
+
 // A running touch job may still write easy-wake after this, so the quick path
 // is only for a settled touch subsystem.
 bool DisplayController::tryTouchQuiesce(Operation *op)
@@ -843,14 +862,18 @@ void DisplayController::continueDarkFirstOff(const Operation &operation)
         return;
     }
 
+    const qint64 elapsed =
+        QDateTime::currentMSecsSinceEpoch() - op.startedAtMs;
+    if (!op.physicalGraceExpired && elapsed < kPhysicalOffGraceMs &&
+        waitForTouchJob(&op))
+        return;
+
     if (tryTouchQuiesce(&op)) {
         op.blankIssued = true;
         ensureDisplayState(false, op);
         return;
     }
 
-    const qint64 elapsed =
-        QDateTime::currentMSecsSinceEpoch() - op.startedAtMs;
     if (!op.physicalGraceExpired && elapsed < kPhysicalOffGraceMs) {
         if (displayOn()) {
             op.touchStopRequested = true;
@@ -1029,10 +1052,13 @@ void DisplayController::continueOperation(const Operation &operation)
                 // easy-wake can be cleared without it.
                 auto current = m_operations.find(operation.id);
                 if (!supportsInputPolicy() &&
-                    current != m_operations.end() &&
-                    tryTouchQuiesce(&current.value())) {
-                    continueDarkFirstOff(current.value());
-                    return;
+                    current != m_operations.end()) {
+                    if (waitForTouchJob(&current.value()))
+                        return;
+                    if (tryTouchQuiesce(&current.value())) {
+                        continueDarkFirstOff(current.value());
+                        return;
+                    }
                 }
                 ensureTouchState(false, operation);
                 return;

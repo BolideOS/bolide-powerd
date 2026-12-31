@@ -159,6 +159,7 @@ private:
         // with the panel), so the panel need not wait for the subsystem stop
         // job. touchStopRequested marks that the
         // subsystem stop job was queued; the op ends only after it applies.
+        bool touchJobWaited = false;
         bool touchQuiesceTried = false;
         bool touchQuiesced = false;
         bool touchStopRequested = false;
@@ -215,6 +216,7 @@ private:
     bool wakeWaitingBehindDarkFirstOff() const;
     bool darkFirstOffCurrent() const;
     bool tryTouchQuiesce(Operation *op);
+    bool waitForTouchJob(Operation *op);
     void completeCurrentOperation(
         const QJsonObject &extra = QJsonObject());
     void failCurrentOperation(
