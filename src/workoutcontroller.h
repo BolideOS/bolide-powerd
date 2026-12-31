@@ -150,7 +150,7 @@ private:
     bool restoreRecoveryState(const QJsonObject &state, qint64 nowMs);
 
     qint64 elapsedMs(qint64 nowMs) const;
-    QJsonObject stateForClient() const;
+    QJsonObject stateForClient(bool withLists = true) const;
     QJsonArray heartRateHistory() const;
     QJsonArray stepHistory() const;
     QJsonArray gpsHistory() const;

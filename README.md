@@ -1784,7 +1784,7 @@ capacity remains unavailable.
 | `ProfilesChanged` | none | A profile is added, updated, or deleted |
 | `WorkoutStarted` | `type, profileId` | Workout begins |
 | `WorkoutStopped` | none | Workout ends |
-| `WorkoutStateChanged` | `stateJson: string` | Confirmed transition or five-second metric update |
+| `WorkoutStateChanged` | `stateJson: string` | Confirmed transition or five-second metric update. The five-second update has no `samples` or `recent_workouts` |
 | `BatteryLevelChanged` | `level, charging` | Battery level changes |
 | `BandScheduleChanged` | none | The BAND policy, or the state it publishes, changed (see below) |
 

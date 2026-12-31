@@ -2146,7 +2146,7 @@ QJsonObject WorkoutController::appliedState() const
     return applied;
 }
 
-QJsonObject WorkoutController::stateForClient() const
+QJsonObject WorkoutController::stateForClient(bool withLists) const
 {
     const bool closeStore =
         m_store && !m_store->isOpen() && m_store->open();
@@ -2192,16 +2192,16 @@ QJsonObject WorkoutController::stateForClient() const
             heights.append(qRound(height * 10) / 10.0);
     }
     state[QStringLiteral("elevation_history")] = heights;
-    QJsonObject samples;
-    samples[QStringLiteral("heart_rate")] =
-        state.value(QStringLiteral("hr_history"));
-    samples[QStringLiteral("steps")] = stepHistory();
-    const QJsonArray gpsSamples = gpsHistory();
-    samples[QStringLiteral("gps")] = gpsSamples;
-    samples[QStringLiteral("barometer")] = barometerHistory();
-    samples[QStringLiteral("raw")] = gpsSamples;
-    state[QStringLiteral("samples")] = samples;
-    state[QStringLiteral("recent_workouts")] = recentWorkouts();
+    if (withLists) {
+        QJsonObject samples;
+        samples[QStringLiteral("heart_rate")] =
+            state.value(QStringLiteral("hr_history"));
+        samples[QStringLiteral("steps")] = stepHistory();
+        samples[QStringLiteral("gps")] = gpsHistory();
+        samples[QStringLiteral("barometer")] = barometerHistory();
+        state[QStringLiteral("samples")] = samples;
+        state[QStringLiteral("recent_workouts")] = recentWorkouts();
+    }
     state[QStringLiteral("applied")] = appliedState();
     if (closeStore)
         m_store->close();
@@ -2225,5 +2225,8 @@ void WorkoutController::publishState(bool force)
     if (!force && nowMs - m_lastPublishedMs < PUBLISH_INTERVAL_MS)
         return;
     m_lastPublishedMs = nowMs;
-    emit workoutStateChanged(stateJson());
+    // The five-second update leaves out the lists, which cost several
+    // database queries and most of the message.
+    emit workoutStateChanged(QString::fromUtf8(
+        QJsonDocument(stateForClient(force)).toJson(QJsonDocument::Compact)));
 }

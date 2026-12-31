@@ -492,6 +492,21 @@ void TestWorkoutController::testStartAndStopRestoreProfile()
     QVERIFY(active.value(QStringLiteral("samples")).toObject()
                 .value(QStringLiteral("steps")).isArray());
 
+    QSignalSpy published(
+        &fixture.workout, &WorkoutController::workoutStateChanged);
+    const auto lastPublished = [&published]() {
+        return QJsonDocument::fromJson(
+            published.last().first().toString().toUtf8()).object();
+    };
+    fixture.workout.m_lastPublishedMs = 0;
+    fixture.workout.onHeartbeat();
+    QCOMPARE(published.count(), 1);
+    QVERIFY(lastPublished().contains(QStringLiteral("hr_history")));
+    QVERIFY(!lastPublished().contains(QStringLiteral("samples")));
+    QVERIFY(!lastPublished().contains(QStringLiteral("recent_workouts")));
+    QVERIFY(fixture.workout.pauseWorkout());
+    QVERIFY(lastPublished().contains(QStringLiteral("samples")));
+
     QVERIFY(fixture.workout.stopWorkout());
     QCOMPARE(fixture.profiles.activeProfileId(), QStringLiteral("week"));
     QCOMPARE(fixture.leases.leaseCount(), 0);
