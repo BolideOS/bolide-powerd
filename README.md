@@ -2032,6 +2032,8 @@ GPLv3. See [LICENSE](LICENSE).
 
 ## Contributing
 
+Agents: read [AGENTS.md](AGENTS.md) first.
+
 This is early days. Issues and PRs welcome.
 
 If you're from the AsteroidOS project and want to bring this repo into the org, let us know. We'd be happy to transfer it.

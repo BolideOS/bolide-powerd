@@ -1,0 +1,58 @@
+# Notes for agents working on bolide-powerd
+
+Battery life comes first on this watch. Read this before changing anything that
+can keep it awake, and `README.md` for the details.
+
+## powerd owns power policy
+
+- Radios, wake locks, suspend, schedules, airplane mode and profiles are decided
+  here and nowhere else. Do not add a second daemon, timer or systemd unit that
+  turns a radio on or keeps the watch awake.
+- Prefer extending powerd. A separate process is only for work that runs for a
+  short time, is started and stopped by powerd, and has no schedule of its own.
+- Add no polling and no periodic wakeups. Use events, or an existing timer.
+- Measure before you claim that a change saves or costs battery.
+
+## Phone sync already exists
+
+Do not write another sync service. See "Phone sync" in `README.md` for the
+protocol, the limits and the results.
+
+| Part | Does |
+|---|---|
+| `RadioSyncScheduler` | wakes the watch at the times the user chose |
+| `PhoneSync` | turns Bluetooth on, starts and stops `bolide-syncd`, turns Bluetooth off |
+| `PhoneHealth`, `HealthStore` | own the health data and what the phone still lacks |
+| `src/syncd/` (`bolide-syncd`) | carries the messages; runs only during a sync, as the user, not as root |
+
+- `bolide-syncd` is separate so that a fault in code that reads data from the
+  phone cannot stop power control or health tracking, and so that this code does
+  not run as root. It also keeps its libraries out of memory between syncs.
+  It makes no power decisions, and must not start to.
+- The sync protocol came from the former `MicrocoreSync` class in powerd.
+- `asteroid-btsyncd` is installed but masked on purpose. Do not enable it: it is
+  a second, always running sync service.
+- There are two independent phone apps, each with a GATT service of its own:
+  SilentPulse (`b001`: notifications, calendar, contacts) and Microcore (`a001`:
+  health data, workouts, goals). Either may be missing. Change a message only so
+  that older apps keep working.
+- How often to sync is the user's setting. The default is off; never pick an
+  interval for the user.
+- Never log message text, names, numbers or keys.
+
+## Pairing
+
+1. Airplane mode off, then "Sync now" on the watch. A new phone can pair only
+   while this runs.
+2. In one phone app, choose the watch and confirm the code on both devices.
+3. In the other app, choose the watch too. The phone is paired already, so there
+   is no code, but Android asks once per app for access.
+
+The Bluetooth address is fixed in `/persist/bdaddr.txt` by `bolide-bt-address`
+(in meta-bolide), so pairing survives a restart. A reflash needs pairing again.
+
+## Repositories
+
+`meta-bolide` builds the newest `main` of this repository (`AUTOREV`). Push
+changes that need each other together: `bolide-powerd`, `bolide-shell` (settings
+pages) and `meta-bolide` (packages and units).
