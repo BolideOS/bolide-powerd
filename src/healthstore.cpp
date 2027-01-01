@@ -502,10 +502,12 @@ bool HealthStore::takeOver()
         return false;
     qint64 from = known;
     const QDate day = QDateTime::fromMSecsSinceEpoch(oldest).date();
+    const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() -
+        m_retentionDays * 86400000LL;
     // Older versions pruned to the minute: the oldest day may be a part of one,
-    // if it is old enough. A day more makes up for changes of the clock.
+    // if it began early enough.
     if (pruned || (known == 0 && oldest != 0 &&
-                   day <= today.addDays(1 - m_retentionDays))) {
+                   day.startOfDay().toMSecsSinceEpoch() < cutoff)) {
         // With the clock behind, that waits for the next start.
         if (day > today)
             return true;

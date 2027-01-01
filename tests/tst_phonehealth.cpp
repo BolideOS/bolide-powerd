@@ -913,18 +913,20 @@ private:
 void TestPhoneHealth::testFirstDayOfAnOldDatabase_data()
 {
     QTest::addColumn<int>("version");
+    QTest::addColumn<int>("firstDay");
     QTest::addColumn<int>("keptDays");
     QTest::addColumn<bool>("whole");
     for (int i = 0; i < 2; ++i) {
-        const auto add = [i](const char *name, int keptDays, bool whole) {
+        const auto add = [i](const char *name, int firstDay, int keptDays,
+                             bool whole) {
             QTest::newRow(qPrintable(QStringLiteral("%1, %2").arg(
                 QLatin1String(kOldHealthSql[i].commit), QLatin1String(name))))
-                << i << keptDays << whole;
+                << i << firstDay << keptDays << whole;
         };
-        add("far from pruned", 30, true);
-        add("just younger", 4, true);
-        add("near the limit", 3, false);
-        add("at the limit", 2, false);
+        add("far from pruned", 2, 30, true);
+        add("29 of 30 days", 29, 30, true);
+        add("began before the limit", 30, 30, false);
+        add("older", 31, 30, false);
     }
 }
 
@@ -932,29 +934,31 @@ void TestPhoneHealth::testFirstDayOfAnOldDatabase_data()
 void TestPhoneHealth::testFirstDayOfAnOldDatabase()
 {
     QFETCH(int, version);
+    QFETCH(int, firstDay);
     QFETCH(int, keptDays);
     QFETCH(bool, whole);
     const QString path = m_tempDir.path() +
-        QStringLiteral("/first%1-%2.db").arg(version).arg(keptDays);
+        QStringLiteral("/first%1-%2.db").arg(version).arg(firstDay);
     {
         OldHealthStore old(kOldHealthSql[version], path);
         QVERIFY(old.isOpen());
         // It adds this where it is missing.
         QVERIFY(old.run("ALTER TABLE health_samples "
                         "ADD COLUMN workout_session_id TEXT", {}));
-        QVERIFY(old.write(row("steps", at(2, 8), 100)));
+        QVERIFY(old.write(row("steps", at(firstDay, 8), 100)));
         QVERIFY(old.write(row("steps", at(1, 8), 200)));
     }
     HealthStore store(path);
     store.setRetentionDays(keptDays);
     PhoneHealth health(&store);
-    Totals expected{{day(2), 100}, {day(1), 200}, {day(0), 0}};
-    if (!whole)
-        expected.remove(day(2));
-    QCOMPARE(takeSteps(health), expected);
-    // Nor does it change once more.
-    store.close();
-    QCOMPARE(takeSteps(health), expected);
+    // Nor does it change with the next start.
+    for (int start = 0; start < 2; ++start) {
+        const Totals totals = takeSteps(health);
+        QCOMPARE(totals.contains(day(firstDay)), whole);
+        QCOMPARE(totals.value(day(firstDay)), whole ? 100 : 0);
+        QCOMPARE(totals.value(day(1)), 200);
+        store.close();
+    }
 }
 
 void TestPhoneHealth::testAnotherVersionRanInBetween_data()
