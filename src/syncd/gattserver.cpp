@@ -52,14 +52,18 @@ QVariantMap GattCharacteristic::properties(const QString &servicePath) const
         {QStringLiteral("Flags"), m_flags}};
 }
 
+static GattCharacteristic::Request requestOf(const QVariantMap &options)
+{
+    return {options.value(QStringLiteral("device"))
+                .value<QDBusObjectPath>().path(),
+            options.value(QStringLiteral("mtu")).toInt()};
+}
+
 void GattCharacteristicAdaptor::WriteValue(const QByteArray &value,
                                            const QVariantMap &options,
                                            const QDBusMessage &message)
 {
-    GattCharacteristic::Request request;
-    request.device = options.value(QStringLiteral("device"))
-                         .value<QDBusObjectPath>().path();
-    request.mtu = options.value(QStringLiteral("mtu")).toInt();
+    const GattCharacteristic::Request request = requestOf(options);
     const bool whole = options.value(QStringLiteral("offset")).toInt() == 0;
     const bool accepted = whole && m_characteristic->m_accept &&
         m_characteristic->m_accept(request);
@@ -74,12 +78,17 @@ void GattCharacteristicAdaptor::WriteValue(const QByteArray &value,
         m_characteristic->m_receive(value);
 }
 
-QByteArray GattCharacteristicAdaptor::ReadValue(const QVariantMap &options)
+QByteArray GattCharacteristicAdaptor::ReadValue(const QVariantMap &options,
+                                                const QDBusMessage &message)
 {
-    return m_characteristic->m_reader
-        ? m_characteristic->m_reader().mid(
-              options.value(QStringLiteral("offset")).toInt())
-        : QByteArray();
+    if (m_characteristic->m_reader &&
+        m_characteristic->m_accept(requestOf(options)))
+        return m_characteristic->m_reader().mid(
+            options.value(QStringLiteral("offset")).toInt());
+    message.setDelayedReply(true);
+    m_characteristic->m_bus.send(message.createErrorReply(
+        QStringLiteral("org.bluez.Error.NotPermitted"), QString()));
+    return QByteArray();
 }
 
 GattServer::GattServer(const QDBusConnection &bus, QObject *parent)

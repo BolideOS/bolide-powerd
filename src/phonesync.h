@@ -22,10 +22,14 @@ class SubsystemController;
 // or a profile asked for is never touched. If something else has come to use
 // Bluetooth by the end, such as headphones, it is left to the idle shutdown.
 //
-// An instant sync (setLive) is the one without an end. Bluetooth is then on as
-// the user's own request and stays on; while that is switched off, or in
-// airplane mode, the sync is paused. bolide-syncd keeps running and asks with
-// hold() for the system to stay awake, only while the phone is talking.
+// An instant sync (setLive) is the one without an end. bolide-syncd keeps running
+// and asks with hold() for the system and the session to stay up, only while the
+// phone is talking. The sync is paused, with its requirement gone, in airplane
+// mode, while Bluetooth is switched off, while setYield() says so, and after it
+// failed three times.
+//
+// A new phone can pair only for five minutes after request("pairing"). That time
+// is kept here, and never extended.
 class PhoneSync : public QObject
 {
     Q_OBJECT
@@ -37,6 +41,8 @@ public:
         // not start.
         std::function<void(std::function<void()> ended)> start;
         std::function<void()> stop;
+        // No new phone can pair any more, whatever the service did.
+        std::function<void()> endPairing;
     };
     // Tells whether anything is connected to Bluetooth or looking for it.
     using Probe =
@@ -49,12 +55,7 @@ public:
         int syncMs = 11 * 60 * 1000;
         // To turn Bluetooth off again.
         int closingMs = 30 * 1000;
-        // Before an instant sync that broke is started again; doubles each
-        // time up to the longest.
-        int retryMs = 5 * 1000;
-        int longestRetryMs = 15 * 60 * 1000;
-        // Between two healthChanged() that are not urgent.
-        int healthMs = 15 * 60 * 1000;
+        int pairingMs = 5 * 60 * 1000;
     };
 
     PhoneSync(RadioController *radios, SubsystemController *subsystems,
@@ -69,27 +70,31 @@ public:
     void setWakeLockDirectory(const QString &directory);
 
     // Reason is "scheduled", "manual" or "pairing", which lets a new phone
-    // pair and for that ends any other sync first. Returns what happened to Bluetooth:
-    // "started", "already_on", "airplane" or "failed"; or "running".
-    // "manual" and "pairing" interrupt an instant sync, which then goes on.
+    // pair and for that ends any other sync first. Returns what happened to
+    // Bluetooth: "started", "already_on", "airplane" or "failed"; or "running".
     QString request(const QString &reason);
+    void cancelPairing();
     void setLive(bool wanted);
+    // Why an instant sync has to wait now, such as "low_battery"; empty when it
+    // need not.
+    void setYield(const QString &why);
+    // The watch is in use: an instant sync that gave up gets another try.
+    void wake();
     // Data is moving, or Bluetooth is starting or stopping for it.
     bool active() const;
 
     // For bolide-syncd. Only the first to begin after the service was started
     // is listened to, by its unique bus name; begin() gives anyone else an
     // empty object. The terms are the reason ("instant" too), as "opened"
-    // whether Bluetooth is on only for this sync, and as "live" whether an
-    // instant one runs or follows.
+    // whether Bluetooth is on only for this sync, as "live" whether an instant
+    // one runs or follows, and as "pairing_s" how long a phone can still pair.
     QJsonObject begin(const QString &caller);
     // Whether the caller is in charge of the running sync.
     bool servedBy(const QString &caller) const;
     // Result is "synced", "incomplete", "no_phone" or "failed"; anything else
     // counts as "failed". Apps are those that have synced with a phone that is
     // still paired; with any, it is worth waiting for when the user turns
-    // Bluetooth on. "synced" does not end an
-    // instant sync, only the hold() on it.
+    // Bluetooth on. "synced" does not end an instant sync, only the hold() on it.
     void finish(const QString &caller, const QString &result,
                 const QStringList &apps);
     // Keeps the system and the user's session up this much longer, from now.
@@ -102,13 +107,14 @@ public:
 signals:
     void changed();
     void finished();
-    void healthChanged();
+    // For the phone, soon if it is urgent. Only during an instant sync.
+    void healthChanged(bool urgent);
 
 private:
     enum class Stage {
         Idle, WaitingForBluetooth, Starting, Syncing, Closing,
         // An instant sync only.
-        Live, Retrying
+        Live
     };
 
     void load();
@@ -119,11 +125,13 @@ private:
     void fail(const char *why);
     void record(const QString &result);
     void onLimit();
+    QString start(const QString &reason);
+    void stop(const QString &result);
+    void endPairing(const QString &result);
     bool isLive() const;
-    void goLive();
-    void startLive();
-    void stopLive();
-    void retryLive();
+    QString whyPaused() const;
+    bool canGoLive() const { return m_live && whyPaused().isEmpty(); }
+    void updateLive();
     void releaseBluetooth(bool inUse);
     void close();
     void onBluetoothState(const QString &state);
@@ -145,14 +153,20 @@ private:
     QString m_caller;
     // Tells an answer to this sync from one to an earlier sync.
     quint64 m_serial = 0;
+    // The same for the end of the service.
+    quint64 m_run = 0;
+    bool m_serviceRuns = false;
+    // The end is the service's then, and not Bluetooth's.
+    bool m_bluetoothStays = false;
     bool m_bluetoothUp = false;
     bool m_opened = false;
 
+    // Runs while a new phone can pair, or will once Bluetooth is up.
+    QTimer m_pairing;
     bool m_live = false;
-    // Requested for when the running one has ended.
-    QString m_next;
+    bool m_switchedOff = false;
+    QString m_yield;
     int m_failures = 0;
-    qint64 m_healthToldMs = 0;
 
     bool m_phoneKnown = false;
     QStringList m_apps;

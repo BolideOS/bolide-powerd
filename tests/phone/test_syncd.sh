@@ -18,7 +18,7 @@ TMP=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$TMP"' EXIT
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
 export HOME="$TMP" XDG_DATA_HOME="$TMP/data" SQLITESTORAGEDB="$TMP/calendar.db"
-export TZ=Pacific/Apia
+export TZ=Pacific/Apia SYNCD_TEST_REASON=scheduled
 NOW=$(($(date +%s) * 1000))
 
 fail()
@@ -46,7 +46,7 @@ sync_once()
     # shellcheck disable=SC2086
     python3 "$HERE/phone_sim.py" --now-ms "$NOW" $arguments \
         > "$TMP/$name.log" 2>&1 || fail "$name: $(cat "$TMP/$name.log")"
-    [ -z "${SYNCD_TEST_LIVE:-}" ] || kill -TERM "$syncd"
+    [ "$SYNCD_TEST_REASON" != instant ] || kill -TERM "$syncd"
     wait "$syncd" || fail "$name: bolide-syncd ended with an error"
     wait "$fake"
     echo "--- $name"
@@ -69,6 +69,14 @@ events()
         join Calendars k on c.Notebook = k.CalendarId
         where k.Name = 'Phone' and c.DateDeleted = 0"
 }
+
+# A phone syncs only after it has paired in the time for that. BlueZ gets the
+# limit first.
+SYNCD_TEST_REASON=pairing
+sync_once paired "--set empty --only link" "$@"
+expect paired 'log["finished"] == ["synced", ["link"]]'
+expect paired 'log["set"] == [["PairableTimeout", 300], ["Pairable", False]]'
+SYNCD_TEST_REASON=scheduled
 
 sync_once first "--set full" "$@"
 expect first 'log["finished"][0] == "synced"'
@@ -96,9 +104,8 @@ sync_once empty "--set empty --only link" "$@"
 [ "$(events)" = 0 ] || fail "events: $(events)"
 
 # An instant sync goes on until powerd stops it, and lets go of the phone.
-export SYNCD_TEST_LIVE=1
+SYNCD_TEST_REASON=instant
 sync_once live "--set full --stay" "$@"
-unset SYNCD_TEST_LIVE
 expect live 'log["finished"][0] == "incomplete" and log["set"] == []'
 expect live 'log["holds"][0] == 30000 and log["disconnects"] == 1'
 

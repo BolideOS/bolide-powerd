@@ -82,9 +82,9 @@ public:
     bool isRequirementsApplied(
         const QString &owner, const QSet<QString> &subsystems) const;
     bool hasPendingRequirements(const QString &owner) const;
-    // True while an owner other than `exceptOwner` wants `subsystem`.
+    // True while an owner other than `exceptOwners` wants `subsystem`.
     bool isRequiredByOther(const QString &subsystem,
-                           const QString &exceptOwner) const;
+                           const QStringList &exceptOwners) const;
     bool isActive(const QString &subsystem) const;
     bool isTransitioning() const
     {

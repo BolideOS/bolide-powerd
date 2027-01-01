@@ -116,7 +116,7 @@ void NotificationSink::replaceBy(const QDeadlineTimer &deadline,
         m_bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus,
                                               name);
     }
-    call(QStringLiteral("GetNotifications"), {kOwner},
+    call(QStringLiteral("GetNotifications"), {kOwner}, deadline,
          [this, deadline, items, done](const QDBusMessage &reply) {
         const QDBusError::ErrorType error = QDBusError(reply).type();
         if ((error == QDBusError::ServiceUnknown ||
@@ -132,7 +132,7 @@ void NotificationSink::replaceBy(const QDeadlineTimer &deadline,
             done(false);
             return;
         }
-        apply(items, shown, strays, done);
+        apply(items, shown, strays, deadline, done);
     });
 }
 
@@ -167,7 +167,8 @@ bool NotificationSink::readShown(const QDBusMessage &reply, ShownMap *shown,
 }
 
 void NotificationSink::apply(const QJsonArray &items, const ShownMap &shown,
-                             const QList<uint> &strays, Done done)
+                             const QList<uint> &strays,
+                             const QDeadlineTimer &deadline, Done done)
 {
     const QJsonObject seenBefore = PrivateFile::read(m_seenPath);
     const auto pending = QSharedPointer<Pending>::create();
@@ -216,7 +217,7 @@ void NotificationSink::apply(const QJsonArray &items, const ShownMap &shown,
         closing.append(gone.watchId);
     for (uint watchId : qAsConst(closing)) {
         ++pending->calls;
-        call(QStringLiteral("CloseNotification"), {watchId},
+        call(QStringLiteral("CloseNotification"), {watchId}, deadline,
              [answered](const QDBusMessage &reply) {
             answered(reply.type() == QDBusMessage::ReplyMessage);
         });
@@ -225,25 +226,26 @@ void NotificationSink::apply(const QJsonArray &items, const ShownMap &shown,
     for (int i = toShow.size() - 1; i >= 0; --i) {
         ++pending->calls;
         notify(toShow.at(i).first, toShow.at(i).second, i == vibrating,
-               answered);
+               deadline, answered);
     }
     answered(true);
 }
 
 void NotificationSink::notify(const Notification &notification,
                               uint replaces, bool vibrate,
+                              const QDeadlineTimer &deadline,
                               std::function<void(bool)> answered)
 {
     call(QStringLiteral("Notify"),
          {notification.app, replaces, QStringLiteral("ios-mail-outline"),
           notification.title, notification.text, QStringList(),
-          notification.hints(vibrate), -1},
+          notification.hints(vibrate), -1}, deadline,
          [=](const QDBusMessage &reply) {
         const bool ok = reply.type() == QDBusMessage::ReplyMessage;
         // Zero: the one to replace was dismissed a moment ago. Its new content
         // has not been seen yet.
         if (ok && replaces && reply.arguments().value(0).toUInt() == 0)
-            notify(notification, 0, vibrate, answered);
+            notify(notification, 0, vibrate, deadline, answered);
         else
             answered(ok);
     });
@@ -251,13 +253,15 @@ void NotificationSink::notify(const Notification &notification,
 
 void NotificationSink::call(
     const QString &method, const QVariantList &arguments,
+    const QDeadlineTimer &deadline,
     std::function<void(const QDBusMessage &)> handler)
 {
     QDBusMessage message =
         QDBusMessage::createMethodCall(kService, kPath, kService, method);
     message.setArguments(arguments);
     auto *watcher =
-        new QDBusPendingCallWatcher(m_bus.asyncCall(message), this);
+        new QDBusPendingCallWatcher(m_bus.asyncCall(
+            message, qMax(1, int(deadline.remainingTime()))), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this,
             [method, handler](QDBusPendingCallWatcher *finished) {
         finished->deleteLater();

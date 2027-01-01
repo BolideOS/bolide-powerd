@@ -87,9 +87,19 @@ void BluezLink::publish(Pairing pairing, bool quiet)
     set(QStringLiteral("Powered"), true, [this] {
         if (m_pairing == Pairing::Keep)
             registerServices();
+        else if (m_pairing == Pairing::Off)
+            setPairable(false, [this] { registerServices(); });
         else
-            setPairable(m_pairing == Pairing::On,
-                        [this] { registerServices(); });
+            call(m_adapter, kProperties, QStringLiteral("Set"),
+                 {kAdapter, QStringLiteral("PairableTimeout"),
+                  QVariant::fromValue(QDBusVariant(
+                      QVariant::fromValue(quint32(m_pairingSeconds))))},
+                 [this](const QDBusMessage &reply) {
+                if (!succeeded(reply))
+                    emit failed();
+                else if (m_pairing == Pairing::On)
+                    setPairable(true, [this] { registerServices(); });
+            });
     });
 }
 
@@ -110,24 +120,18 @@ void BluezLink::registerServices()
 void BluezLink::close(const QString &device, std::function<void()> done)
 {
     const auto restore = [this, done] {
-        const bool on = m_pairing != Pairing::On;
+        const bool ends = m_pairing == Pairing::On;
         m_pairing = Pairing::Keep;
-        if (m_pairableChanged)
-            set(kPairable, on, done);
+        if (ends || m_pairableChanged)
+            set(kPairable, !ends, done);
         else
             done();
     };
     if (device.isEmpty())
         restore();
     else
-        disconnectDevice(device, restore);
-}
-
-void BluezLink::disconnectDevice(const QString &device,
-                                 std::function<void()> done)
-{
-    call(device, kDevice, QStringLiteral("Disconnect"), {},
-         [done](const QDBusMessage &) { done(); });
+        call(device, kDevice, QStringLiteral("Disconnect"), {},
+             [restore](const QDBusMessage &) { restore(); });
 }
 
 QString BluezLink::address(const QString &device) const
@@ -193,6 +197,8 @@ void BluezLink::onPropertiesChanged(const QDBusMessage &message)
         return;
     for (auto it = changed.cbegin(); it != changed.cend(); ++it)
         device->insert(it.key(), it.value());
+    if (changed.value(QStringLiteral("Paired")).toBool())
+        emit devicePaired(message.path());
     if (!changed.contains(kConnected))
         return;
     if (changed.value(kConnected).toBool())

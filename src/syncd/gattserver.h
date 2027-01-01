@@ -51,12 +51,21 @@ public:
         m_accept = std::move(accept);
         m_receive = std::move(receive);
     }
-    void setReader(Reader reader) { m_reader = std::move(reader); }
+    void setReader(Accept accept, Reader reader)
+    {
+        m_accept = std::move(accept);
+        m_reader = std::move(reader);
+    }
+    // Somebody gets what notify() sends.
+    bool hasListener() const { return m_hasListener; }
     // Sends a notification to the connected device.
     void notify(const QByteArray &value);
 
     QString path() const { return m_path; }
     QVariantMap properties(const QString &servicePath) const;
+
+signals:
+    void listenerChanged();
 
 private:
     friend class GattCharacteristicAdaptor;
@@ -68,6 +77,7 @@ private:
     Accept m_accept;
     Receive m_receive;
     Reader m_reader;
+    bool m_hasListener = false;
 };
 
 // The services and advertisements this process offers, as objects on the bus.

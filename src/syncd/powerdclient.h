@@ -27,6 +27,8 @@ public:
         bool opened = false;
         // Tell the phone to stay connected: an instant sync runs or follows.
         bool live = false;
+        // For "pairing": how long a phone can still pair.
+        int pairingSeconds = 0;
         int battery = -1;
     };
 
@@ -48,7 +50,7 @@ public:
 
 signals:
     // There is health data the phone has not seen.
-    void healthChanged();
+    void healthChanged(bool urgent);
 
 private:
     void call(const QString &method, const QVariantList &arguments,

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The bus names bolide-syncd talks to, for a run without a watch: BlueZ with
 one paired device on the other end, powerd, lipstick's notifications and
-timed. With SYNCD_TEST_LIVE set, powerd asks for an instant sync.
+timed. SYNCD_TEST_REASON is the kind of sync powerd asks for: "scheduled",
+"instant", or "pairing", in which the phone pairs as it connects.
 What the program writes to one side of BlueZ comes out at the other, so
 phone_sim.py works against it. Prints what was asked of each, as JSON, at the
 end. See test_syncd.sh.
@@ -14,7 +15,8 @@ import sys
 from gi.repository import Gio, GLib
 
 MTU = 247
-LIVE = bool(os.environ.get("SYNCD_TEST_LIVE"))
+REASON = os.environ.get("SYNCD_TEST_REASON", "scheduled")
+LIVE = REASON == "instant"
 ADAPTER = "/org/bluez/hci0"
 DEVICE = ADAPTER + "/dev_02_00_00_00_00_01"
 CHARACTERISTIC = "org.bluez.GattCharacteristic1"
@@ -81,7 +83,7 @@ class Fake:
         self.characteristics = {}
         self.device = {
             "Address": GLib.Variant("s", "02:00:00:00:00:01"),
-            "Paired": GLib.Variant("b", True),
+            "Paired": GLib.Variant("b", REASON != "pairing"),
             "UUIDs": GLib.Variant("as", [])}
         self.set_connected(False)
         self.shown = {}
@@ -125,6 +127,8 @@ class Fake:
     def set_connected(self, connected):
         values = {"Connected": GLib.Variant("b", connected),
                   "ServicesResolved": GLib.Variant("b", connected)}
+        if connected and not self.device["Paired"]:
+            values["Paired"] = GLib.Variant("b", True)
         self.device.update(values)
         self.changed(DEVICE, "org.bluez.Device1", values)
 
@@ -226,19 +230,22 @@ class Fake:
         self.ask(self.local[path], CHARACTERISTIC, "WriteValue", value,
                  invocation, lambda _reply: invocation.return_value(None))
 
-    def ReadValue(self, _sender, path, arguments, invocation):
-        self.ask(self.local[path], CHARACTERISTIC, "ReadValue", arguments,
+    def ReadValue(self, _sender, path, _arguments, invocation):
+        options = {"device": GLib.Variant("o", DEVICE)}
+        self.ask(self.local[path], CHARACTERISTIC, "ReadValue",
+                 GLib.Variant("(a{sv})", (options,)),
                  invocation, invocation.return_value)
 
-    def StartNotify(self, _sender, _path, _arguments, invocation):
-        invocation.return_value(None)
+    def StartNotify(self, _sender, path, _arguments, invocation):
+        self.ask(self.local[path], CHARACTERISTIC, "StartNotify", None,
+                 invocation, lambda _reply: invocation.return_value(None))
 
     # powerd
 
     def BeginPhoneSync(self, _sender, _path, _arguments, invocation):
         invocation.return_value(GLib.Variant("(s)", (json.dumps(
-            {"reason": "instant" if LIVE else "scheduled", "opened": not LIVE,
-             "live": LIVE, "battery": 64}),)))
+            {"reason": REASON, "opened": not LIVE, "live": LIVE,
+             "pairing_s": 300, "battery": 64}),)))
 
     def FinishPhoneSync(self, _sender, _path, arguments, invocation):
         self.log["finished"] = list(arguments.unpack())

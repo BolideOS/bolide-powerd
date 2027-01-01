@@ -1317,8 +1317,9 @@ phone until the next sync, and everything else is synced. The sync has a
 Bluetooth requirement of its own
 (`phone-sync`), so Bluetooth goes off afterwards unless the user, a workout or a
 profile wants it. If something else is connected by then, such as headphones, it
-is left to the idle shutdown. Only the `bolide-syncd` that powerd started may
-fetch health data or end the sync.
+is left to the idle shutdown. Only the main process of `bolide-syncd.service`
+may begin a sync, fetch health data or end it; powerd asks the bus and systemd
+who is calling.
 
 It offers two GATT services through BlueZ, for two independent phone apps:
 
@@ -1330,25 +1331,33 @@ It offers two GATT services through BlueZ, for two independent phone apps:
   again. `hello` also sets the clock and the time zone.
 
 Both need a paired, encrypted connection, and each UUID has an advertisement of
-its own because two do not fit in one. A new phone pairs only after
-`PairPhone`, which keeps the watch open for it for 5 minutes and ends 2 s after
-an app or phone has synced for the first time. It works without any polling.
+its own because two do not fit in one.
+
+A new phone pairs only after `PairPhone`, which only the user's session may call.
+powerd then starts one timer of 5 minutes that nothing extends. Pairing ends with
+it, 2 s after an app or phone has synced for the first time, with
+`CancelPairPhone` (the page was left), in airplane mode, and when `bolide-syncd`
+fails or dies. Each time powerd itself sets BlueZ's `Pairable` to false; should
+powerd fail as well, `PairableTimeout` does it after the same 5 minutes.
+
+Being paired is not enough to be served: a phone must have paired in that time, or
+have completed a sync before. All others are refused, such as one that was paired
+in some other way; remove that pairing on both sides and pair it again here.
+
 Writes need a response: where BlueZ 5.79 may take writes without one, it never
 answers the others. The first phone to write is the only one served until
 the sync ends, and no health data is sent while another phone is connected.
 
 A sync ends 2 s after every app that has synced before is done, 20 s after the
-last one when another may still come (a minute after `SyncNow` if only one app has
-synced, as the other may be being set up), after 2 minutes of silence, or after 10
-minutes. Its results are `synced`, `incomplete` (an app that began is not done),
+last one when another may still come, after 2 minutes of silence, or after 10
+minutes; `PairPhone` waits all of its 5 minutes. Its results are `synced`, `incomplete` (an app that began is not done),
 `no_phone` and `failed`.
 
-A phone app finds the watch by either service UUID, under the watch's host name,
-during `SyncNow` and `PairPhone`. The kernel stops advertising while a phone is
-connected. With instant on, where an app stays connected, such a sync therefore
-disconnects it 5 s after it is done, so that the phone can find the watch for
-another app until the first is back. That happens 4 times at most: SilentPulse
-waits longer after each, and half an hour after the seventh.
+The first app finds the watch by either service UUID, under the watch's host
+name, during `PairPhone`. The kernel stops advertising while a phone is
+connected, so the second app must not scan: both are on the same phone and share
+its connection, and the app finds the watch among those Android has paired.
+For the same reason another phone can pair only while the first is away.
 
 An app may cut a transfer and come back to start over. That is no failure as
 long as it finishes then; an incomplete set is dropped, and a notification that
@@ -1357,31 +1366,49 @@ was shown before does not vibrate again.
 ### Instant
 
 With a Bluetooth `interval_minutes` of -1 there is one sync without an end.
-Bluetooth is then on as the user's own request, and its idle shutdown is off.
 `hello_ack` and the state of `a001` say `"live": true`, which asks the phone to
 stay connected: SilentPulse sends each set that changes, ended by
 `sync_complete` as always, and Microcore syncs when it hears
-`{"type":"data_changed"}` on `a002`. powerd causes that right after a workout,
-and otherwise when health samples are stored, at most every 15 minutes.
+`{"type":"data_changed"}` on `a002`. powerd reports new health data to
+`bolide-syncd` (`PhoneHealthChanged`), which keeps one mark for it. Microcore is
+told at once after a workout or `SyncNow`, and otherwise at most every 15
+minutes, but only while it is subscribed and not syncing. The mark is gone once it
+comes for its data. Without Microcore this holds nothing awake.
 
-powerd decides everything about power. The sync is paused in airplane mode and
-while the user's Bluetooth request is off, whether by hand or by the off
-schedule, and goes on once that is over. If `bolide-syncd` or Bluetooth fails, it
-starts again after 5 s, then 10 s and so on up to 15 minutes. `SyncNow` and
-`PairPhone` interrupt it for a sync of their own, in which the phone is told
-`live` as well so that it comes back. When instant is switched off,
-`bolide-syncd` disconnects the phone, and Bluetooth goes off through the idle
-shutdown.
+powerd decides everything about power. The sync has Bluetooth through its own
+requirement (`phone-sync`), not through the user's switch, which does show it as
+on. That alone holds no `sync` or `communication` demand, no session and no wake
+lock. The sync is paused, and its requirement gone, while:
+
+- airplane mode is on,
+- the user or the off schedule has switched Bluetooth off, until it is switched
+  on or instant is chosen again,
+- the battery is below the activity setting's `low_battery_percent` and not
+  charging,
+- BAND is being entered,
+- it has failed 3 times in a row without a sync. It gets one more try each time
+  the screen comes on or Bluetooth comes up for something else, and three after
+  `SyncNow`, `PairPhone`, or switching Bluetooth on. No timer waits for that.
+
+After a failure Bluetooth is switched off and on. When instant is switched off,
+Bluetooth goes off at once unless something else wants it. `SyncNow` keeps the
+connection and asks Microcore to sync. `PairPhone` interrupts instant; the phone
+is told `live` in it as well, so that it comes back.
 
 The watch suspends while it is connected. Waking it is up to the controller and
 the kernel; then `bolide-syncd` calls `HoldPhoneSync` once for a batch, which
 takes a timed wake lock and the `sync` demand for 30 s (10 s after a connection,
-its end or `data_changed`; the kernel takes up to 2 s to advertise again), and `FinishPhoneSync("synced")` cuts that to 2 s. What runs
-besides, with nothing going on:
+its end or `data_changed`; the kernel takes up to 2 s to advertise again), and
+`FinishPhoneSync("synced")` cuts that to 2 s.
 
-- `bolide-syncd`: no timer at all. While the user's session is not up, showing
-  notifications is tried again every second for up to 15 s.
-- powerd: no timer either. One ends each hold, and one waits before a restart.
+What wakes the watch or keeps it up is data from the phone, a connection and its
+end. New health data is told while the watch is up for it anyway. The timers:
+
+- `bolide-syncd`: none with nothing going on. While the user's session is not up,
+  showing notifications is tried again every second for up to 15 s. Calls to
+  other services have a time limit.
+- powerd: none with nothing going on. One ends each hold. Starting and stopping
+  have time limits (under a wake lock), and so has pairing.
 - kernel: a timer every 2 s while the watch is awake, for the advertisement; it does
   not wake the watch. One advertisement is enough here, as phones that know the
   watch look for its address. BlueZ leaves the interval at the kernel's 1.28 s.
@@ -1646,8 +1673,9 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `EnterBand` | `reason: string` | JSON string | Manual entry (`"manual"` or `"manual:<seconds>"`); runs the same vetoes, works while the schedule is disabled, never bypasses a veto. `"idle[:<seconds>]"` is for a button on a lit screen (Settings' **Start now**): when `display_on` is the only veto, it turns the panel off and enters once it reports off, dropping the request after 10 s; the reply detail is then `waiting_display_off`. Returns `{"ok":bool,"detail":"..."}` |
 | `CancelBand` | none | bool | Remove a pending request file and stop an entry that is not committed yet; false when there was nothing to cancel |
 | `SyncNow` | none | string | Turn Bluetooth on for a [phone sync](#phone-sync): `started`, `already_on`, `running`, `airplane` or `failed` |
-| `PairPhone` | none | string | The same, and a new phone can pair; ends any other sync first. Same answers |
-| `GetPhoneSyncState` | none | JSON string | `{active, paused, airplane, pairing, name, phone_known, apps, last_result, last_ms, last_synced_ms}`; `apps` are those that have completed a sync (`link` is SilentPulse, `microcore`); `PhoneSyncChanged` follows it |
+| `PairPhone` | none | string | The same, and a new phone can pair for 5 minutes; ends any other sync first. Same answers. Only for the user `ceres` |
+| `CancelPairPhone` | none | | Ends that at once. Only for the user `ceres` |
+| `GetPhoneSyncState` | none | JSON string | `{active, paused, airplane, pairing, starting, name, phone_known, apps, last_result, last_ms, last_synced_ms}`; `apps` are those that have completed a sync (`link` is SilentPulse, `microcore`); `paused` is why [instant](#instant) waits: `airplane`, `bluetooth_off`, `low_battery`, `band` or `failed`, else empty; `starting` while Bluetooth comes up; `PhoneSyncChanged` follows it |
 | `BeginPhoneSync`, `FinishPhoneSync`, `HoldPhoneSync`, `RequestPhoneHealth`, `AcknowledgePhoneHealth` | see the XML | | For `bolide-syncd` only |
 | `GetHeartRateStrap` | none | JSON string | The saved Bluetooth heart rate strap and its state; `{}` without the feature; see [Bluetooth heart rate strap](#bluetooth-heart-rate-strap) |
 | `SetHeartRateStrap` | `address: string, name: string` | bool | Save the strap to use in workouts and check it. An empty address forgets it. An invalid address returns false and changes nothing |

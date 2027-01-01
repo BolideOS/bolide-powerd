@@ -320,6 +320,7 @@
     <method name="PairPhone">
       <arg name="result" type="s" direction="out"/>
     </method>
+    <method name="CancelPairPhone"/>
     <method name="GetPhoneSyncState">
       <arg name="result" type="s" direction="out"/>
     </method>
@@ -370,7 +371,9 @@
 
     <signal name="HeartRateStrapChanged"/>
     <signal name="PhoneSyncChanged"/>
-    <signal name="PhoneHealthChanged"/>
+    <signal name="PhoneHealthChanged">
+      <arg name="urgent" type="b"/>
+    </signal>
 
     <signal name="WorkoutStarted">
       <arg name="workoutType" type="s"/>

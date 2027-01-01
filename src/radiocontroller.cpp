@@ -5,6 +5,7 @@
 #include <QDBusReply>
 #include <QDBusError>
 #include <QDebug>
+#include <QSignalBlocker>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -269,7 +270,6 @@ bool RadioController::setBleState(bool enabled)
         m_lastSyncError = QStringLiteral("subsystem controller unavailable");
         return false;
     }
-    const bool changed = m_manualBleRequested != enabled;
     m_manualBleRequested = enabled;
     m_bleIdle->sync(enabled);
     QSet<QString> requirements;
@@ -283,8 +283,7 @@ bool RadioController::setBleState(bool enabled)
     if (applied)
         m_currentConfig.ble.state =
             enabled ? RadioState::On : RadioState::Off;
-    if (changed)
-        emit bleRequestChanged(enabled);
+    emit bleSwitched(enabled);
     return applied;
 }
 
@@ -308,6 +307,27 @@ bool RadioController::setWifiState(bool enabled)
         m_currentConfig.wifi.state =
             enabled ? RadioState::On : RadioState::Off;
     return applied;
+}
+
+void RadioController::setInstant(bool instant)
+{
+    if (instant == m_instant)
+        return;
+    m_instant = instant;
+    if (instant)
+        emit radioScheduledStart(QStringLiteral("bluetooth"));
+    else
+        emit radioIdleShutdown(QStringLiteral("bluetooth"));
+}
+
+bool RadioController::bleNeedsSession() const
+{
+    QStringList ignored{QStringLiteral("phone-sync")};
+    if (m_instant)
+        ignored << QStringLiteral("radio-manual");
+    return isBleAvailable() &&
+        (!m_subsystems || m_subsystems->isRequiredByOther(
+                              QStringLiteral("bluetooth"), ignored));
 }
 
 QString RadioController::startScheduledSync(const QString &radio)
@@ -557,10 +577,13 @@ RadioIdleWatch *RadioController::makeIdleWatch(
         [this, subsystem] {
             return m_subsystems &&
                    m_subsystems->isRequiredByOther(
-                       subsystem, QStringLiteral("radio-manual"));
+                       subsystem, {QStringLiteral("radio-manual")});
         },
         [this, subsystem, setState] {
-            (this->*setState)(false);
+            {
+                const QSignalBlocker notByTheUser(this);
+                (this->*setState)(false);
+            }
             emit radioIdleShutdown(subsystem);
         }}, this);
 }

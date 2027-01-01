@@ -8,6 +8,8 @@
 #include <QDBusAbstractAdaptor>
 #include <QDBusConnection>
 #include <QDBusMessage>
+
+#include <functional>
 #include "profilemanager.h"
 #include "batterymonitor.h"
 #include "healthmonitor.h"
@@ -53,7 +55,10 @@ public:
     // history, and relays its imports as HealthDataUpdated.
     void setMcuHistorySync(McuHistorySync *sync);
     void setHeartRateStrap(HeartRateStrap *strap);
-    void setPhoneSync(PhoneSync *sync, PhoneHealth *health);
+    // Which callers may pair a phone, and which is the sync service itself.
+    using CallerCheck = std::function<bool(const QString &caller)>;
+    void setPhoneSync(PhoneSync *sync, PhoneHealth *health,
+                      CallerCheck isUser, CallerCheck isSyncService);
 
 public Q_SLOTS:
     // Profile management
@@ -191,7 +196,8 @@ public Q_SLOTS:
     // The same for five minutes in which a new phone can pair. A running sync
     // is ended for it.
     QString PairPhone();
-    // {active, paused, airplane, pairing, name, phone_known, apps, last_result,
+    void CancelPairPhone();
+    // {active, paused, airplane, pairing, starting, name, phone_known, apps, last_result,
     // last_ms, last_synced_ms}
     QString GetPhoneSyncState();
     // For the bolide-syncd that powerd started, and refused to anyone else:
@@ -231,7 +237,7 @@ Q_SIGNALS:
     void BandScheduleChanged();
     void HeartRateStrapChanged();
     void PhoneSyncChanged();
-    void PhoneHealthChanged();
+    void PhoneHealthChanged(bool urgent);
     void DisplayTimeoutChanged(int ms);
 
 private Q_SLOTS:
@@ -278,6 +284,8 @@ private:
     HeartRateStrap *m_strap = nullptr;
     PhoneSync *m_phoneSync = nullptr;
     PhoneHealth *m_phoneHealth = nullptr;
+    CallerCheck m_isUser;
+    CallerCheck m_isSyncService;
     QHash<quint64, PendingDisplayReply> m_pendingDisplayReplies;
     QString m_cachedProfilesJson;  // Invalidated on ProfilesChanged
 
@@ -287,7 +295,8 @@ private:
     bool calledFromDBus() const;
     QString requestCaller() const;
     bool servesPhoneSync();
-    void refusePhoneSync();
+    bool mayPairPhone();
+    void refusePhoneSync(const QString &why);
     QString beginDisplayOperation(quint64 operationId);
     QString compactJson(const QJsonObject &object) const;
     QString audioLeaseUnavailable() const;

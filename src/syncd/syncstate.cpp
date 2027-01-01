@@ -37,16 +37,19 @@ bool SyncState::setDigest(const QString &set, const QString &digest)
     return save();
 }
 
-bool SyncState::noteCompleted(const QString &channel,
-                              const QString &phoneAddress)
+void SyncState::addPhone(const QString &address)
 {
-    const bool newPhone =
-        !phoneAddress.isEmpty() && !m_phones.contains(phoneAddress);
-    if (m_channels.contains(channel) && !newPhone)
+    if (address.isEmpty() || m_phones.contains(address))
+        return;
+    m_phones.append(address);
+    save();
+}
+
+bool SyncState::noteCompleted(const QString &channel)
+{
+    if (m_channels.contains(channel))
         return false;
     m_channels.insert(channel);
-    if (newPhone)
-        m_phones.append(phoneAddress);
     save();
     return true;
 }

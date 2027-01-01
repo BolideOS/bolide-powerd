@@ -26,14 +26,21 @@ public:
     }
 
 public Q_SLOTS:
-    QByteArray ReadValue(const QVariantMap &options);
+    QByteArray ReadValue(const QVariantMap &options,
+                         const QDBusMessage &message);
     void WriteValue(const QByteArray &value, const QVariantMap &options,
                     const QDBusMessage &message);
     // BlueZ sends a value only to devices that subscribed to it.
-    void StartNotify() {}
-    void StopNotify() {}
+    void StartNotify() { setListener(true); }
+    void StopNotify() { setListener(false); }
 
 private:
+    void setListener(bool has)
+    {
+        m_characteristic->m_hasListener = has;
+        emit m_characteristic->listenerChanged();
+    }
+
     GattCharacteristic *m_characteristic;
 };
 

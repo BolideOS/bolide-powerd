@@ -254,7 +254,7 @@ private:
     bool radioOn() const
     {
         return m_subsystems->isRequiredByOther(QStringLiteral("bluetooth"),
-                                               QString());
+                                               {});
     }
 
     QTemporaryDir m_directory;

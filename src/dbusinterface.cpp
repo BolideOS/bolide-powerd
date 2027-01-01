@@ -24,6 +24,9 @@
 #include <QDebug>
 #include <QThreadPool>
 
+static const QString kOnlySync =
+    QStringLiteral("only for the running phone sync");
+
 DBusInterface::DBusInterface(ProfileManager *pm, BatteryMonitor *bm,
                              HealthMonitor *hm, HealthStore *hs,
                              SensorLeaseManager *sensorLeases,
@@ -684,8 +687,11 @@ void DBusInterface::setHeartRateStrap(HeartRateStrap *strap)
                 this, &DBusInterface::HeartRateStrapChanged);
 }
 
-void DBusInterface::setPhoneSync(PhoneSync *sync, PhoneHealth *health)
+void DBusInterface::setPhoneSync(PhoneSync *sync, PhoneHealth *health,
+                                 CallerCheck isUser, CallerCheck isSyncService)
 {
+    m_isUser = std::move(isUser);
+    m_isSyncService = std::move(isSyncService);
     m_phoneSync = sync;
     m_phoneHealth = health;
     if (m_phoneSync) {
@@ -1251,8 +1257,22 @@ QString DBusInterface::SyncNow()
 
 QString DBusInterface::PairPhone()
 {
-    return m_phoneSync ? m_phoneSync->request(QStringLiteral("pairing"))
-                       : QStringLiteral("failed");
+    return mayPairPhone() ? m_phoneSync->request(QStringLiteral("pairing"))
+                          : QStringLiteral("failed");
+}
+
+void DBusInterface::CancelPairPhone()
+{
+    if (mayPairPhone())
+        m_phoneSync->cancelPairing();
+}
+
+bool DBusInterface::mayPairPhone()
+{
+    if (m_phoneSync && m_isUser(requestCaller()))
+        return true;
+    refusePhoneSync(QStringLiteral("only for the user of the watch"));
+    return false;
 }
 
 QString DBusInterface::GetPhoneSyncState()
@@ -1262,10 +1282,11 @@ QString DBusInterface::GetPhoneSyncState()
 
 QString DBusInterface::BeginPhoneSync()
 {
-    QJsonObject terms = m_phoneSync
-        ? m_phoneSync->begin(requestCaller()) : QJsonObject();
+    const QString caller = requestCaller();
+    QJsonObject terms = m_phoneSync && m_isSyncService(caller)
+        ? m_phoneSync->begin(caller) : QJsonObject();
     if (terms.isEmpty()) {
-        refusePhoneSync();
+        refusePhoneSync(kOnlySync);
         return QString();
     }
     terms.insert(QStringLiteral("battery"), m_batteryMonitor->level());
@@ -1305,16 +1326,14 @@ bool DBusInterface::servesPhoneSync()
 {
     if (m_phoneSync && m_phoneSync->servedBy(requestCaller()))
         return true;
-    refusePhoneSync();
+    refusePhoneSync(kOnlySync);
     return false;
 }
 
-void DBusInterface::refusePhoneSync()
+void DBusInterface::refusePhoneSync(const QString &why)
 {
     if (calledFromDBus())
-        dbusContext().sendErrorReply(
-            QDBusError::AccessDenied,
-            QStringLiteral("only for the running phone sync"));
+        dbusContext().sendErrorReply(QDBusError::AccessDenied, why);
 }
 
 int DBusInterface::GetDisplayTimeoutMs()

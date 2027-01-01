@@ -39,19 +39,23 @@ protocol, the limits and the results.
 - How often to sync is the user's setting. The default is off; never pick an
   interval for the user.
 - Instant (`interval_minutes` -1) keeps Bluetooth and `bolide-syncd` on, but not
-  the watch awake: no wake lock, no periodic timer and no work without traffic.
+  the watch awake: no wake lock, no session, no periodic timer and no work
+  without traffic. It yields to BAND, a low battery, airplane mode and the off
+  schedule, and gives up after 3 failures until the watch is used.
   Keep the list of wakeups under "Instant" in `README.md` true.
 - Never log message text, names, numbers or keys.
 
 ## Pairing
 
 1. On the watch: Settings > Connections > Phone sync > Pair a phone
-   (`PairPhone`). A new phone can pair only now, for 5 minutes or until an app
-   has synced for the first time.
+   (`PairPhone`). A new phone can pair only now, for 5 minutes at most. That ends
+   early once an app has synced for the first time or the page is left. powerd
+   owns this limit; never extend it. Only phones that paired here are served.
 2. In one phone app, choose the watch and confirm the code on both devices.
-3. In the other app, choose the watch too, during "Pair another phone" or "Sync
-   now". The phone is paired already, so there is no code, but Android asks once
-   per app for access.
+3. In the other app, choose the watch too. It is paired already, so the app takes
+   it from Android's own list: no scan and no code. A scan would not find it, as
+   the watch does not advertise while it is connected. Do not disconnect the phone
+   for that.
 
 The Bluetooth address is fixed in `/persist/bdaddr.txt` by `bolide-bt-address`
 (in meta-bolide), so pairing survives a restart. A reflash needs pairing again.

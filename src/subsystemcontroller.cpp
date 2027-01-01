@@ -1275,11 +1275,11 @@ bool SubsystemController::isRequirementsApplied(
 }
 
 bool SubsystemController::isRequiredByOther(
-    const QString &subsystem, const QString &exceptOwner) const
+    const QString &subsystem, const QStringList &exceptOwners) const
 {
     for (auto it = m_intendedRequirements.constBegin();
          it != m_intendedRequirements.constEnd(); ++it) {
-        if (it.key() != exceptOwner && it.value().contains(subsystem))
+        if (!exceptOwners.contains(it.key()) && it.value().contains(subsystem))
             return true;
     }
     return false;

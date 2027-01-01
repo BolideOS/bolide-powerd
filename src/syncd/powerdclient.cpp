@@ -33,7 +33,7 @@ PowerdClient::PowerdClient(const QDBusConnection &bus, QObject *parent)
     m_bus.connect(QLatin1String(POWERD_SERVICE), QLatin1String(POWERD_PATH),
                   QLatin1String(POWERD_INTERFACE),
                   QStringLiteral("PhoneHealthChanged"),
-                  this, SIGNAL(healthChanged()));
+                  this, SIGNAL(healthChanged(bool)));
 }
 
 void PowerdClient::begin(std::function<void(const Terms *)> handler)
@@ -49,6 +49,8 @@ void PowerdClient::begin(std::function<void(const Terms *)> handler)
         terms.reason = values.value(QStringLiteral("reason")).toString();
         terms.opened = values.value(QStringLiteral("opened")).toBool();
         terms.live = values.value(QStringLiteral("live")).toBool();
+        terms.pairingSeconds =
+            values.value(QStringLiteral("pairing_s")).toInt();
         terms.battery = values.value(QStringLiteral("battery")).toInt(-1);
         handler(&terms);
     });

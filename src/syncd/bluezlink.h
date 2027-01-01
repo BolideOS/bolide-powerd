@@ -34,9 +34,11 @@ public:
     // watch: with two, the kernel swaps them every 2 s while the watch is
     // awake.
     void publish(Pairing pairing, bool quiet = false);
-    void disconnectDevice(const QString &device,
-                          std::function<void()> done = [] {});
-    // Puts pairing back as it was and, unless empty, lets go of a device.
+    // To be set before publish(Pairing::On): BlueZ closes it by itself after
+    // this, in case nobody else does.
+    void setPairingTime(int seconds) { m_pairingSeconds = seconds; }
+    // Puts pairing back as it was, or ends it after Pairing::On. Lets go of the
+    // device unless that is empty.
     void close(const QString &device, std::function<void()> done);
 
     // Of a device known to BlueZ, by its object path.
@@ -51,6 +53,8 @@ signals:
     void ready();
     void deviceConnected(const QString &device);
     void deviceDisconnected(const QString &device);
+    // The user has just confirmed its code.
+    void devicePaired(const QString &device);
     // BlueZ left, or refused the services.
     void failed();
 
@@ -80,6 +84,7 @@ private:
     QVariantMap m_adapterProperties;
     Pairing m_pairing = Pairing::Keep;
     bool m_pairableChanged = false;
+    int m_pairingSeconds = 0;
     bool m_quiet = false;
     QHash<QString, QVariantMap> m_devices;
 };

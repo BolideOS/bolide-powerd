@@ -21,11 +21,15 @@ add_executable(tst_phonehealth tst_phonehealth.cpp)
 target_link_libraries(tst_phonehealth Qt5::Test powerd-core)
 add_test(NAME tst_phonehealth COMMAND tst_phonehealth)
 
-add_executable(tst_phonesync tst_phonesync.cpp)
-target_link_libraries(tst_phonesync Qt5::Test powerd-core)
-add_test(NAME tst_phonesync COMMAND tst_phonesync)
-
 find_program(DBUS_RUN_SESSION dbus-run-session)
+
+add_executable(tst_phonesync tst_phonesync.cpp)
+target_link_libraries(tst_phonesync Qt5::Test Qt5::DBus powerd-core)
+if(DBUS_RUN_SESSION)
+    add_test(NAME tst_phonesync
+        COMMAND ${DBUS_RUN_SESSION} -- ${CMAKE_CROSSCOMPILING_EMULATOR}
+            $<TARGET_FILE:tst_phonesync>)
+endif()
 
 add_executable(tst_syncprotocol tst_syncprotocol.cpp)
 target_link_libraries(tst_syncprotocol Qt5::Test syncd-core)

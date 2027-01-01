@@ -32,7 +32,9 @@ public:
     bool setNfcState(bool enabled);
 
     // Whether the user (not a profile's sync schedule) asked for the radio.
-    bool bleRequested() const { return m_manualBleRequested; }
+    // An instant sync counts as well: it is the user's choice, and the switch
+    // in the settings can end it.
+    bool bleRequested() const { return m_manualBleRequested || m_instant; }
     bool wifiRequested() const { return m_manualWifiRequested; }
 
     // A radio the user switched on is switched off again once it has been
@@ -46,6 +48,13 @@ public:
     // "started", "already_on", "airplane" or "failed"; airplane mode keeps
     // the schedule from starting anything.
     QString startScheduledSync(const QString &radio);
+
+    // An instant sync has Bluetooth on, through its own requirement.
+    void setInstant(bool instant);
+    // Whether Bluetooth is on for something a user's session is needed for.
+    // A sync says that for itself, and while an instant one keeps Bluetooth on
+    // anyway, the switch in the settings says nothing.
+    bool bleNeedsSession() const;
 
     // Airplane mode shuts Wi-Fi, Bluetooth and the modem down whatever the
     // profile or its sync schedule says, and keeps policy from starting them
@@ -70,8 +79,9 @@ public:
 
 signals:
     void airplaneModeChanged(bool enabled);
-    // The user's own request, see bleRequested().
-    void bleRequestChanged(bool enabled);
+    // Bluetooth was switched on or off by hand or by the off schedule, also
+    // when it was so already.
+    void bleSwitched(bool enabled);
     void radioError(const QString &radio, const QString &error);
     void syncTriggered();
     void syncWindowChanged(bool active);
@@ -126,6 +136,7 @@ private:
     bool m_neardAvailable;
     bool m_manualBleRequested;
     bool m_manualWifiRequested;
+    bool m_instant = false;
     bool m_syncRequirementRequested;
     bool m_syncWindowActive;
     QString m_syncSubsystem;

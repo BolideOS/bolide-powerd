@@ -52,8 +52,6 @@ public:
     void setPollMs(int ms);
     // True while something other than the radio itself still needs it.
     void setBusyGuard(std::function<bool()> busy);
-    // While paused the radio may stay on for good, and nothing runs here.
-    void setPaused(bool paused);
     // The system suspends the moment nothing holds a wake lock, which would
     // freeze the idle clock with the radio still on. A timed lock under this
     // directory (the kernel's /sys/power) bridges the countdown.
@@ -70,7 +68,6 @@ public slots:
     void poll();
 
 private:
-    bool watching() const;
     void restartClock();
     void noteBusy(const QString &why);
     void onProbeResult(quint64 generation, Activity activity);
@@ -84,7 +81,6 @@ private:
     QTimer m_timer;
     Probe m_probe;
     std::function<bool()> m_busy;
-    bool m_paused = false;
     QString m_wakeLockDirectory;
     bool m_wakeLockHeld = false;
     bool m_probeInFlight = false;

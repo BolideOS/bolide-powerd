@@ -18,16 +18,12 @@
 #include <QDeadlineTimer>
 #include <QHash>
 #include <QObject>
-#include <QTimer>
+#include <QSet>
 
 // One sync window: connects the two protocols to their Bluetooth services and
-// says when it is over. The first phone to write is the only one served; its
-// apps share a connection.
-//
-// A watch that is connected cannot be found by a phone that looks for it: the
-// kernel stops advertising. So while someone may be setting up an app ("manual"
-// and "pairing"), a phone that would stay connected is let go of once it is
-// done. It comes back after a while.
+// says when it is over. Only a phone that the user let in by pairing it, or that
+// has synced before, is served, and the first of them to write is the only one;
+// its apps share a connection.
 //
 // An instant sync has no end: the phone stays connected and its apps sync
 // whenever something changes. hold() then tells how long the watch has to stay
@@ -43,12 +39,13 @@ public:
 
     LinkChannel &link() { return m_link; }
     void setTiming(const SessionTracker::Timing &timing) { m_timing = timing; }
-    void setLetGoDelay(int ms) { m_letGoMs = ms; }
     void setBattery(int percent);
     void start(const PowerdClient::Terms &terms);
     // Lets go of the phone; finished() follows.
     void stop() { finish(QStringLiteral("incomplete")); }
-    void announceHealthData();
+    // Microcore hears of it once it listens and is not busy: at once if it is
+    // urgent, and otherwise not more often than every 15 minutes.
+    void noteHealthData(bool urgent);
 
 signals:
     // Result is SessionTracker's, or "failed". Apps are those that have
@@ -75,8 +72,8 @@ private:
         return m_terms.reason == QLatin1String("pairing");
     }
     void stayAwake(int ms);
-    void letGoAfter(int ms);
-    void letGo();
+    void announceHealthData();
+    void onPaired(const QString &device);
     void onConnected(const QString &device);
     void onDisconnected(const QString &device);
     void onCompleted(const QString &channel);
@@ -96,12 +93,16 @@ private:
 
     // The phone being served, and its path while it is connected.
     QString m_phoneAddress;
+    // Paired during this sync. The address can still change after that.
+    QSet<QString> m_newPhones;
     QString m_phone;
     int m_mtu = 0;
     QDeadlineTimer m_awake{0};
-    QTimer m_letGo;
-    int m_letGoMs = 5000;
-    int m_timesLetGo = 0;
+    // Microcore has not come for it yet.
+    bool m_healthPending = false;
+    bool m_healthUrgent = false;
+    QDeadlineTimer m_healthTold{0};
+    GattCharacteristic *m_control = nullptr;
     QHash<GattCharacteristic *, FrameAssembler> m_assemblers;
 };
 

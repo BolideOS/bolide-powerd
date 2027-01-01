@@ -217,8 +217,10 @@ void TestSyncProtocol::testStateSurvivesRestart()
         QVERIFY(state.digests().isEmpty());
         QVERIFY(state.setDigest(QStringLiteral("calendar"),
                                 QStringLiteral("aa")));
-        state.noteCompleted(QStringLiteral("link"), QStringLiteral("11:22"));
-        state.noteCompleted(QStringLiteral("link"), QStringLiteral("11:22"));
+        state.addPhone(QStringLiteral("11:22"));
+        state.addPhone(QStringLiteral("11:22"));
+        QVERIFY(state.noteCompleted(QStringLiteral("link")));
+        QVERIFY(!state.noteCompleted(QStringLiteral("link")));
     }
     SyncState state(file("state.json"));
     QCOMPARE(state.digests(), json("{'calendar':'aa'}"));
@@ -648,7 +650,7 @@ void TestSyncProtocol::testMicrocoreLateAnswerAfterDisconnect()
 
 namespace {
 
-const SessionTracker::Timing kQuick{400, 120, 20, 3000, 120};
+const SessionTracker::Timing kQuick{400, 120, 20, 3000};
 const QString kLink = QStringLiteral("link");
 const QString kMicrocore = QStringLiteral("microcore");
 
@@ -690,7 +692,7 @@ void TestSyncProtocol::testTrackerWaitsForTheOther()
 {
     // Nothing expected, as in a first sync: the other gets its time.
     SessionTracker tracker({});
-    tracker.setTiming({5000, 5000, 20, 9000, 200});
+    tracker.setTiming({5000, 200, 20, 9000});
     QSignalSpy finished(&tracker, &SessionTracker::finished);
     tracker.start();
     tracker.noteTraffic(kLink);
@@ -704,7 +706,7 @@ void TestSyncProtocol::testTrackerWaitsForTheOther()
 void TestSyncProtocol::testTrackerKeepsWaitingForABusyApp()
 {
     SessionTracker tracker({kLink});
-    tracker.setTiming({5000, 40, 20, 9000, 40});
+    tracker.setTiming({5000, 40, 20, 9000});
     QSignalSpy finished(&tracker, &SessionTracker::finished);
     tracker.start();
     tracker.noteTraffic(kMicrocore);
@@ -733,7 +735,7 @@ void TestSyncProtocol::testTrackerBrokenOff()
 void TestSyncProtocol::testTrackerHardLimit()
 {
     SessionTracker tracker({kLink});
-    tracker.setTiming({200, 200, 20, 400, 200});
+    tracker.setTiming({200, 200, 20, 400});
     QSignalSpy finished(&tracker, &SessionTracker::finished);
     tracker.start();
     QElapsedTimer clock;

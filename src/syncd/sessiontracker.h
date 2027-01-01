@@ -28,8 +28,6 @@ public:
         // Everyone is done: let the last answer reach the phone.
         int settleMs = 2000;
         int limitMs = 10 * 60 * 1000;
-        // Instead of afterCompletionMs while a second app may be being set up.
-        int setupMs = 60 * 1000;
     };
 
     // The sync can end early once every channel in `expected` is done. Empty
@@ -46,6 +44,10 @@ public:
     // Nobody else is worth waiting for.
     void expectNoMore();
     bool isBusy() const { return !m_busy.isEmpty(); }
+    bool isBusy(const QString &channel) const
+    {
+        return m_busy.contains(channel);
+    }
 
 signals:
     // "synced", "incomplete" when an app that began is not done, or "no_phone".

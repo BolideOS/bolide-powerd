@@ -54,10 +54,13 @@ private:
     bool readShown(const QDBusMessage &reply, ShownMap *shown,
                    QList<uint> *strays) const;
     void apply(const QJsonArray &items, const ShownMap &shown,
-               const QList<uint> &strays, Done done);
+               const QList<uint> &strays, const QDeadlineTimer &deadline,
+               Done done);
     void notify(const Notification &notification, uint replaces, bool vibrate,
+                const QDeadlineTimer &deadline,
                 std::function<void(bool)> answered);
     void call(const QString &method, const QVariantList &arguments,
+              const QDeadlineTimer &deadline,
               std::function<void(const QDBusMessage &reply)> handler);
 
     QDBusConnection m_bus;

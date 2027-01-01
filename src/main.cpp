@@ -40,6 +40,7 @@
 #include "workoutcontroller.h"
 #include "userlifecyclecontroller.h"
 #include "phonehealth.h"
+#include "buscaller.h"
 #include "phonesync.h"
 #include "clocksettingswatcher.h"
 #include "displaybrightness.h"
@@ -411,8 +412,7 @@ int main(int argc, char *argv[])
         }
     });
     auto updateLifecycleSubsystemDemands = [&]() {
-        const bool bluetooth =
-            subsystems.isActive(QStringLiteral("bluetooth"));
+        const bool bluetooth = radioController.bleNeedsSession();
         const bool wifi =
             subsystems.isActive(QStringLiteral("wifi"));
         const bool modem =
@@ -514,6 +514,23 @@ int main(int argc, char *argv[])
         [systemctl, syncUnit] {
             systemctl({QStringLiteral("stop"), QStringLiteral("--no-block"),
                        syncUnit}, nullptr);
+        },
+        [] {
+            const auto set = [](const char *property, const QVariant &value) {
+                QDBusMessage message = QDBusMessage::createMethodCall(
+                    QStringLiteral("org.bluez"),
+                    QStringLiteral("/org/bluez/hci0"),
+                    QStringLiteral("org.freedesktop.DBus.Properties"),
+                    QStringLiteral("Set"));
+                message << QStringLiteral("org.bluez.Adapter1")
+                        << QLatin1String(property)
+                        << QVariant::fromValue(QDBusVariant(value));
+                message.setAutoStartService(false);
+                QDBusConnection::systemBus().asyncCall(message);
+            };
+            set("Pairable", false);
+            // BlueZ remembers the limit bolide-syncd set for this time.
+            set("PairableTimeout", 0u);
         }});
     phoneSync.setProbe([&app](std::function<void(HelperProbe::Activity)> report) {
         HelperProbe::run(
@@ -537,8 +554,10 @@ int main(int argc, char *argv[])
         radioSyncWindow = active;
         updateSyncDemand();
     });
-    QObject::connect(&phoneSync, &PhoneSync::changed,
-                     &userLifecycle, updateSyncDemand);
+    QObject::connect(&phoneSync, &PhoneSync::changed, &userLifecycle, [&] {
+        updateSyncDemand();
+        updateLifecycleSubsystemDemands();
+    });
     PhoneHealth phoneHealth(&healthStore);
 
     // A radio the user switched on does not stay on for good: with nothing
@@ -655,6 +674,25 @@ int main(int argc, char *argv[])
                      &band, bandChanged, Qt::QueuedConnection);
     bandAlarms.start();
     band.start();
+    const auto updateYield = [&] {
+        phoneSync.setYield(
+            band.state() == BandController::State::Entering
+                ? QStringLiteral("band")
+            : !batteryMonitor.chargerConnected() && batteryMonitor.level() >= 0 &&
+                    batteryMonitor.level() <
+                        healthMonitor.settings().activity.lowBatteryPercent
+                ? QStringLiteral("low_battery") : QString());
+    };
+    QObject::connect(&band, &BandController::changed, &phoneSync, updateYield);
+    QObject::connect(&batteryMonitor, &BatteryMonitor::levelChanged,
+                     &phoneSync, updateYield);
+    QObject::connect(&batteryMonitor, &BatteryMonitor::chargerConnectedChanged,
+                     &phoneSync, updateYield);
+    QObject::connect(&displayController, &DisplayController::displayStateChanged,
+                     &phoneSync, [&phoneSync](const QString &state) {
+        if (state == QLatin1String("on"))
+            phoneSync.wake();
+    });
 
     // The alarms above notice a new time by themselves, but not a new zone.
     ClockSettingsWatcher clockSettings(bus);
@@ -671,7 +709,16 @@ int main(int argc, char *argv[])
                             &displayController, &systemController,
                             &audioLeases, &wakeLeases, &radioSync,
                             &radioOffSchedule, &band);
-    dbusIface.setPhoneSync(&phoneSync, &phoneHealth);
+    dbusIface.setPhoneSync(
+        &phoneSync, &phoneHealth,
+        [bus](const QString &caller) {
+            return BusCaller::isUser(bus, caller, "ceres");
+        },
+        [bus](const QString &caller) {
+            return BusCaller::isUnit(
+                bus, caller, QStringLiteral("/org/freedesktop/systemd1/unit/"
+                                            "bolide_2dsyncd_2eservice"));
+        });
 
     // Relay battery changes to D-Bus signal (must be after dbusIface construction)
     QObject::connect(&batteryMonitor, &BatteryMonitor::significantChange,
@@ -730,6 +777,7 @@ int main(int argc, char *argv[])
         userLifecycle.setActiveProfile(profileManager.activeProfileId());
     }
 
+    updateYield();
     updateLive();
 
     qInfo() << "bolide-powerd started";

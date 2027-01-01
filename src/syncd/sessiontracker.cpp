@@ -68,8 +68,6 @@ void SessionTracker::restart()
     else if (m_noMore ||
              (!m_expected.isEmpty() && m_completed.contains(needed)))
         m_idle.start(m_timing.settleMs);
-    else if (m_expected.isEmpty() && m_completed.size() < 2)
-        m_idle.start(m_timing.setupMs);
     else
         m_idle.start(m_timing.afterCompletionMs);
 }

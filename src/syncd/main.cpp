@@ -52,7 +52,7 @@ int main(int argc, char **argv)
         });
     });
     QObject::connect(&powerd, &PowerdClient::healthChanged,
-                     &service, &SyncService::announceHealthData);
+                     &service, &SyncService::noteHealthData);
     UnixSignalNotifier termination;
     QObject::connect(&termination, &UnixSignalNotifier::shutdownRequested,
                      &service, &SyncService::stop);

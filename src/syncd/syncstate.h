@@ -23,9 +23,12 @@ public:
     bool setDigest(const QString &set, const QString &digest);
 
     QSet<QString> channels() const { return m_channels; }
+    // Those that were let in while the user was pairing, or that have completed a
+    // sync.
     QStringList phones() const { return m_phones; }
-    // Whether that is new: another app, or another phone.
-    bool noteCompleted(const QString &channel, const QString &phoneAddress);
+    void addPhone(const QString &address);
+    // Whether that is a new one.
+    bool noteCompleted(const QString &channel);
     void forgetPhones(const QStringList &addresses);
 
 private:
