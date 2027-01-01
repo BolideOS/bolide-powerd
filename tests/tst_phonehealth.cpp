@@ -47,6 +47,7 @@ private slots:
     void testAnotherVersionRanInBetween();
     void testAnotherVersionOnlyReplaced_data();
     void testAnotherVersionOnlyReplaced();
+    void testAnotherVersionMovedTheMark();
     void testPruningIsAllOrNothing();
 
 private:
@@ -950,8 +951,9 @@ void TestPhoneHealth::testAnotherVersionRanInBetween()
 
     QVERIFY(store.open());
     const Totals totals = takeSteps(health, nowMs);
-    // It may be cut, so the phone keeps the total it has.
-    QVERIFY(!totals.contains(day(6)));
+    // Pruned to the minute it is cut, so the phone keeps the total it has.
+    QCOMPARE(totals.contains(day(6)), sql.prunesWholeDays);
+    QCOMPARE(totals.value(day(6)), sql.prunesWholeDays ? 30 : 0);
     QCOMPARE(totals.value(day(5)), 100);
     QCOMPARE(totals.value(day(3)), 50);
     QCOMPARE(totals.value(day(1)), 200);
@@ -1012,10 +1014,38 @@ void TestPhoneHealth::testAnotherVersionOnlyReplaced()
     QVERIFY(store.open());
     const Totals totals = takeSteps(health);
     QCOMPARE(totals.value(day(1)), 20);
-    // The oldest day may be cut now.
+    // The oldest day may be cut now, but only by pruning.
     QCOMPARE(totals.contains(day(3)), what != QLatin1String("prune"));
+    QCOMPARE(totals.value(day(6)), what == QLatin1String("prune") ? 0 : 10);
     QCOMPARE(sync(health, "hr", hrMark).size(), 1);
     QCOMPARE(sync(health, "workout_sessions", workoutMark).size(), 1);
+}
+
+// The place among workouts stored at one time says nothing about another.
+void TestPhoneHealth::testAnotherVersionMovedTheMark()
+{
+    const QString path = m_tempDir.path() + QStringLiteral("/moved.db");
+    HealthStore store(path);
+    QVERIFY(store.open());
+    for (int i = 0; i < 16; ++i)
+        QVERIFY(store.saveWorkoutState(workout(
+            QStringLiteral("%1%2").arg(i < 8 ? QLatin1Char('m')
+                                             : QLatin1Char('a')).arg(i),
+            at(1, 8), at(1, i < 8 ? 9 : 10), 10000)));
+    PhoneHealth health(&store);
+    QVERIFY(take(health, "workout_sessions")
+                .value(QStringLiteral("has_more")).toBool());
+    store.close();
+    {
+        // settleUnsent() of b281dc9
+        OldHealthStore old(kOldHealthSql[1], path);
+        QVERIFY(old.run(
+            "UPDATE phone_unsent SET from_ms=? WHERE category=? AND revision=?",
+            {at(1, 10), QStringLiteral("workout_sessions"), 0}));
+    }
+    QVERIFY(store.open());
+    qint64 markMs = at(1, 10);
+    QCOMPARE(sync(health, "workout_sessions", markMs).size(), 8);
 }
 
 void TestPhoneHealth::testPruningIsAllOrNothing()
