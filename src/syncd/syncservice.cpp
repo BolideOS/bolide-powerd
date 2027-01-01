@@ -20,6 +20,9 @@ constexpr int kTrafficMs = 30 * 1000;
 constexpr int kReplyMs = 10 * 1000;
 // Time to find the watch on the phone and confirm the code.
 constexpr int kPairingMs = 5 * 60 * 1000;
+// Phones wait longer each time a connection ends early: SilentPulse for half an
+// hour after the seventh.
+constexpr int kMostLetGo = 4;
 
 QString uuid(const char *number)
 {
@@ -82,6 +85,8 @@ SyncService::SyncService(const QDBusConnection &systemBus,
     connect(&m_link, &LinkChannel::completed, this,
             [this] { onCompleted(kLinkChannel); });
 
+    m_letGo.setSingleShot(true);
+    connect(&m_letGo, &QTimer::timeout, this, &SyncService::letGo);
     connect(&m_bluez, &BluezLink::ready, this, &SyncService::onReady);
     connect(&m_bluez, &BluezLink::deviceDisconnected,
             this, &SyncService::onDisconnected);
@@ -104,17 +109,15 @@ void SyncService::start(const PowerdClient::Terms &terms)
     m_link.setLive(terms.live);
     m_microcore.setLive(terms.live);
     // Someone asking for a sync may be setting up another app: wait for it.
-    const bool pairing = m_terms.reason == QLatin1String("pairing");
+    const bool asked =
+        isPairing() || m_terms.reason == QLatin1String("manual");
     m_tracker = new SessionTracker(
-        pairing || m_terms.reason == QLatin1String("manual")
-            ? QSet<QString>() : m_state.channels(), this);
+        asked ? QSet<QString>() : m_state.channels(), this);
     SessionTracker::Timing timing = m_timing;
-    if (pairing) {
-        timing.silenceMs = kPairingMs;
-        // One app is set up at a time.
-        timing.afterCompletionMs = timing.settleMs;
+    if (isPairing())
+        timing.silenceMs = timing.setupMs = kPairingMs;
+    if (asked)
         m_server.setAdvertisedName(QSysInfo::machineHostName());
-    }
     m_tracker->setTiming(timing);
     connect(m_tracker, &SessionTracker::finished, this, &SyncService::finish);
     connect(&m_bluez, &BluezLink::deviceConnected,
@@ -141,7 +144,7 @@ void SyncService::onReady()
         finish(QStringLiteral("no_phone"));
     // Only someone at the watch can have a new phone to pair. Bluetooth that is
     // on for other things keeps its setting: headphones need it to pair.
-    else if (m_terms.reason == QLatin1String("pairing"))
+    else if (isPairing())
         m_bluez.publish(BluezLink::Pairing::On);
     else if (isInstant())
         m_bluez.publish(BluezLink::Pairing::Keep, true);
@@ -200,6 +203,21 @@ void SyncService::stayAwake(int ms)
     emit hold(ms);
 }
 
+void SyncService::letGoAfter(int ms)
+{
+    if (m_terms.live && !isInstant())
+        m_letGo.start(ms);
+}
+
+void SyncService::letGo()
+{
+    if (m_finished || m_phone.isEmpty() || m_tracker->isBusy() ||
+        m_timesLetGo == kMostLetGo)
+        return;
+    ++m_timesLetGo;
+    m_bluez.disconnectDevice(m_phone);
+}
+
 void SyncService::announceHealthData()
 {
     // A phone that is away asks for everything when it is back.
@@ -217,8 +235,11 @@ void SyncService::onConnected(const QString &device)
     // It may only listen, and is to be let go of in the end all the same.
     const QString address = m_bluez.address(device);
     if (m_state.phones().contains(address) &&
-        (m_phoneAddress.isEmpty() || m_phoneAddress == address))
+        (m_phoneAddress.isEmpty() || m_phoneAddress == address)) {
         m_phone = device;
+        // It needs some time to begin.
+        letGoAfter(2 * m_letGoMs);
+    }
 }
 
 void SyncService::onDisconnected(const QString &device)
@@ -227,6 +248,12 @@ void SyncService::onDisconnected(const QString &device)
         return;
     m_tracker->noteDisconnection();
     m_phone.clear();
+    // Make way for another phone.
+    if (isPairing())
+        m_phoneAddress.clear();
+    // The kernel takes up to 2 s to advertise again, and only while awake.
+    if (!m_finished)
+        stayAwake(kReplyMs);
     m_mtu = 0;
     m_assemblers.clear();
     m_link.reset();
@@ -236,8 +263,12 @@ void SyncService::onDisconnected(const QString &device)
 void SyncService::onCompleted(const QString &channel)
 {
     qInfo() << "Sync:" << channel << "is done";
-    m_state.noteCompleted(channel, m_phoneAddress);
+    const bool isNew = m_state.noteCompleted(channel, m_phoneAddress);
     m_tracker->noteCompleted(channel);
+    // One app is set up at a time.
+    if (isPairing() && isNew)
+        m_tracker->expectNoMore();
+    letGoAfter(m_letGoMs);
     if (!isInstant() || m_tracker->isBusy())
         return;
     m_awake.setRemainingTime(0);

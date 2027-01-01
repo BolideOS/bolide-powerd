@@ -28,6 +28,8 @@ public:
         // Everyone is done: let the last answer reach the phone.
         int settleMs = 2000;
         int limitMs = 10 * 60 * 1000;
+        // Instead of afterCompletionMs while a second app may be being set up.
+        int setupMs = 60 * 1000;
     };
 
     // The sync can end early once every channel in `expected` is done. Empty
@@ -41,6 +43,8 @@ public:
     void noteDisconnection();
     void noteTraffic(const QString &channel);
     void noteCompleted(const QString &channel);
+    // Nobody else is worth waiting for.
+    void expectNoMore();
     bool isBusy() const { return !m_busy.isEmpty(); }
 
 signals:
@@ -58,6 +62,7 @@ private:
     QSet<QString> m_busy;
     QSet<QString> m_completed;
     bool m_synced = false;
+    bool m_noMore = false;
     QTimer m_idle;
     QTimer m_limit;
 };

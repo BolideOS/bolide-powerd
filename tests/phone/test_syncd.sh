@@ -71,8 +71,8 @@ events()
 }
 
 sync_once first "--set full" "$@"
-expect first 'log["finished"][0] == "synced"
-    and sorted(log["finished"][1]) == ["link", "microcore"]'
+expect first 'log["finished"][0] == "synced"'
+expect first 'sorted(log["finished"][1]) == ["link", "microcore"]'
 expect first 'log["shown"] == 50 and log["vibrations"] == 1'
 expect first 'sorted(log["advertised"]) == ["a001", "b001"]'
 expect first 'all("encrypt" in f for flags in log["flags"].values()
@@ -97,7 +97,7 @@ sync_once empty "--set empty --only link" "$@"
 
 # An instant sync goes on until powerd stops it, and lets go of the phone.
 export SYNCD_TEST_LIVE=1
-sync_once live "--set full" "$@"
+sync_once live "--set full --stay" "$@"
 unset SYNCD_TEST_LIVE
 expect live 'log["finished"][0] == "incomplete" and log["set"] == []'
 expect live 'log["holds"][0] == 30000 and log["disconnects"] == 1'

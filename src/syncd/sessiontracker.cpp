@@ -52,6 +52,12 @@ void SessionTracker::noteCompleted(const QString &channel)
     restart();
 }
 
+void SessionTracker::expectNoMore()
+{
+    m_noMore = true;
+    restart();
+}
+
 void SessionTracker::restart()
 {
     if (!m_limit.isActive())
@@ -59,8 +65,11 @@ void SessionTracker::restart()
     const QSet<QString> needed = m_expected + m_seen;
     if (!m_synced || !m_busy.isEmpty())
         m_idle.start(m_timing.silenceMs);
-    else if (!m_expected.isEmpty() && m_completed.contains(needed))
+    else if (m_noMore ||
+             (!m_expected.isEmpty() && m_completed.contains(needed)))
         m_idle.start(m_timing.settleMs);
+    else if (m_expected.isEmpty() && m_completed.size() < 2)
+        m_idle.start(m_timing.setupMs);
     else
         m_idle.start(m_timing.afterCompletionMs);
 }

@@ -34,6 +34,8 @@ public:
     // watch: with two, the kernel swaps them every 2 s while the watch is
     // awake.
     void publish(Pairing pairing, bool quiet = false);
+    void disconnectDevice(const QString &device,
+                          std::function<void()> done = [] {});
     // Puts pairing back as it was and, unless empty, lets go of a device.
     void close(const QString &device, std::function<void()> done);
 

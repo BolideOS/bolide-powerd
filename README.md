@@ -1326,15 +1326,28 @@ It offers two GATT services through BlueZ, for two independent phone apps:
 
 Both need a paired, encrypted connection, and each UUID has an advertisement of
 its own because two do not fit in one. A new phone pairs only after
-`PairPhone`, which keeps the watch open for it for 5 minutes, shows it under its
-host name and ends 2 s after an app has synced. It works without any polling. Writes need a response: where BlueZ 5.79 may take writes without one, it
-never answers the others. The first phone to write is the only one served until
+`PairPhone`, which keeps the watch open for it for 5 minutes and ends 2 s after
+an app or phone has synced for the first time. It works without any polling.
+Writes need a response: where BlueZ 5.79 may take writes without one, it never
+answers the others. The first phone to write is the only one served until
 the sync ends, and no health data is sent while another phone is connected.
 
 A sync ends 2 s after every app that has synced before is done, 20 s after the
-last one when another may still come, after 2 minutes of silence, or after 10
+last one when another may still come (a minute after `SyncNow` if only one app has
+synced, as the other may be being set up), after 2 minutes of silence, or after 10
 minutes. Its results are `synced`, `incomplete` (an app that began is not done),
 `no_phone` and `failed`.
+
+A phone app finds the watch by either service UUID, under the watch's host name,
+during `SyncNow` and `PairPhone`. The kernel stops advertising while a phone is
+connected. With instant on, where an app stays connected, such a sync therefore
+disconnects it 5 s after it is done, so that the phone can find the watch for
+another app until the first is back. That happens 4 times at most: SilentPulse
+waits longer after each, and half an hour after the seventh.
+
+An app may cut a transfer and come back to start over. That is no failure as
+long as it finishes then; an incomplete set is dropped, and a notification that
+was shown before does not vibrate again.
 
 ### Instant
 
@@ -1357,8 +1370,8 @@ shutdown.
 
 The watch suspends while it is connected. Waking it is up to the controller and
 the kernel; then `bolide-syncd` calls `HoldPhoneSync` once for a batch, which
-takes a timed wake lock and the `sync` demand for 30 s (10 s after a connection or
-`data_changed`), and `FinishPhoneSync("synced")` cuts that to 2 s. What runs
+takes a timed wake lock and the `sync` demand for 30 s (10 s after a connection,
+its end or `data_changed`; the kernel takes up to 2 s to advertise again), and `FinishPhoneSync("synced")` cuts that to 2 s. What runs
 besides, with nothing going on:
 
 - `bolide-syncd`: no timer at all. While the user's session is not up, showing

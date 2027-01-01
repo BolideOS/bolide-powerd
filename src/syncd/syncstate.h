@@ -24,7 +24,8 @@ public:
 
     QSet<QString> channels() const { return m_channels; }
     QStringList phones() const { return m_phones; }
-    void noteCompleted(const QString &channel, const QString &phoneAddress);
+    // Whether that is new: another app, or another phone.
+    bool noteCompleted(const QString &channel, const QString &phoneAddress);
     void forgetPhones(const QStringList &addresses);
 
 private:

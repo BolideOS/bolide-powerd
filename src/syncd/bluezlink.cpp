@@ -120,8 +120,14 @@ void BluezLink::close(const QString &device, std::function<void()> done)
     if (device.isEmpty())
         restore();
     else
-        call(device, kDevice, QStringLiteral("Disconnect"), {},
-             [restore](const QDBusMessage &) { restore(); });
+        disconnectDevice(device, restore);
+}
+
+void BluezLink::disconnectDevice(const QString &device,
+                                 std::function<void()> done)
+{
+    call(device, kDevice, QStringLiteral("Disconnect"), {},
+         [done](const QDBusMessage &) { done(); });
 }
 
 QString BluezLink::address(const QString &device) const

@@ -23,7 +23,7 @@ protocol, the limits and the results.
 | `RadioSyncScheduler` | wakes the watch at the times the user chose |
 | `PhoneSync` | turns Bluetooth on, starts and stops `bolide-syncd`, turns Bluetooth off |
 | `PhoneHealth`, `HealthStore` | own the health data and what the phone still lacks |
-| `src/syncd/` (`bolide-syncd`) | carries the messages; runs only during a sync, as the user, not as root |
+| `src/syncd/` (`bolide-syncd`) | carries the messages; runs only during a sync or while Instant is on, as the user, not as root |
 
 - `bolide-syncd` is separate so that a fault in code that reads data from the
   phone cannot stop power control or health tracking, and so that this code does
@@ -38,15 +38,20 @@ protocol, the limits and the results.
   that older apps keep working.
 - How often to sync is the user's setting. The default is off; never pick an
   interval for the user.
+- Instant (`interval_minutes` -1) keeps Bluetooth and `bolide-syncd` on, but not
+  the watch awake: no wake lock, no periodic timer and no work without traffic.
+  Keep the list of wakeups under "Instant" in `README.md` true.
 - Never log message text, names, numbers or keys.
 
 ## Pairing
 
-1. Airplane mode off, then "Sync now" on the watch. A new phone can pair only
-   while this runs.
+1. On the watch: Settings > Connections > Phone sync > Pair a phone
+   (`PairPhone`). A new phone can pair only now, for 5 minutes or until an app
+   has synced for the first time.
 2. In one phone app, choose the watch and confirm the code on both devices.
-3. In the other app, choose the watch too. The phone is paired already, so there
-   is no code, but Android asks once per app for access.
+3. In the other app, choose the watch too, during "Pair another phone" or "Sync
+   now". The phone is paired already, so there is no code, but Android asks once
+   per app for access.
 
 The Bluetooth address is fixed in `/persist/bdaddr.txt` by `bolide-bt-address`
 (in meta-bolide), so pairing survives a restart. A reflash needs pairing again.

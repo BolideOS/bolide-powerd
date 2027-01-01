@@ -324,6 +324,10 @@ private slots:
     void testBluezGoesAway();
     void testLiveGoesOn();
     void testPairingEndsWithTheFirstApp();
+    void testPairingOutlastsAKnownApp();
+    void testSyncNowCanBeFoundWhileInstant();
+    void testCutTransferIsNoFailure_data();
+    void testCutTransferIsNoFailure();
 
     void testNotificationsFollowTheSnapshot();
     void testDismissedStayAway();
@@ -344,6 +348,7 @@ private:
     QString write(const char *id, const QByteArray &frame,
                   const QString &device = kPhone);
     void say(const char *id, const QJsonObject &message);
+    void syncLink();
     bool showSnapshot(const QJsonArray &items);
 
     QDBusConnection m_bluezBus{QString()};
@@ -421,7 +426,8 @@ void TestSyncService::start(const QString &reason, int afterCompletionMs,
     m_service.reset(new SyncService(QDBusConnection::sessionBus(),
                                     m_dir->path(), m_health.get()));
     m_service->link().setSink(QStringLiteral("notifications"), m_sink.get());
-    m_service->setTiming({20000, afterCompletionMs, 50, 30000});
+    m_service->setTiming({20000, afterCompletionMs, 50, 30000, afterCompletionMs});
+    m_service->setLetGoDelay(50);
     m_finished.reset(
         new QSignalSpy(m_service.get(), &SyncService::finished));
     PowerdClient::Terms terms;
@@ -811,6 +817,131 @@ void TestSyncService::testPairingEndsWithTheFirstApp()
                            QStringList{QStringLiteral("link")}}));
     QVERIFY(m_bluez->calls.contains(QStringLiteral("Disconnect")));
     QVERIFY(m_holds.isEmpty());
+}
+
+// What an app that has nothing to send does.
+void TestSyncService::syncLink()
+{
+    m_heard.clear();
+    m_bluez->setConnected(kPhone, true);
+    say("b002", json("{'type':'hello','v':1}"));
+    QTRY_COMPARE(m_heard.value("b003").size(), 1);
+    say("b002", json("{'type':'sync_complete'}"));
+}
+
+void TestSyncService::testPairingOutlastsAKnownApp()
+{
+    start();
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    syncLink();
+    QTRY_COMPARE(m_finished->count(), 1);
+
+    m_bluez->calls.clear();
+    start(QStringLiteral("pairing"), 300, false, true);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 4);
+    syncLink();
+    QTRY_COMPARE(m_bluez->calls.count(QStringLiteral("Disconnect")), 1);
+    m_bluez->setConnected(kPhone, false);
+    QTest::qWait(400);
+    QCOMPARE(m_finished->count(), 0);
+    // Another phone is served now, and is what this was for.
+    for (const char *message : {"{'type':'hello','v':1}",
+                                "{'type':'sync_complete'}"}) {
+        for (const QByteArray &frame : Framer::encode(json(message), 97))
+            QCOMPARE(write("b002", frame, kOther), QString());
+        QTest::qWait(50);
+    }
+    QTRY_COMPARE(m_finished->count(), 1);
+    QCOMPARE(m_finished->first().first().toString(), QStringLiteral("synced"));
+}
+
+void TestSyncService::testSyncNowCanBeFoundWhileInstant()
+{
+    start(QStringLiteral("manual"), 2000, false, true);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    QStringList services;
+    for (const QVariantMap &advertisement : qAsConst(m_bluez->advertisements)) {
+        services += advertisement.value(QStringLiteral("ServiceUUIDs"))
+                        .toStringList();
+        QVERIFY(!advertisement.value(QStringLiteral("LocalName"))
+                     .toString().isEmpty());
+    }
+    services.sort();
+    QCOMPARE(services, (QStringList{uuid("a001"), uuid("b001")}));
+    QCOMPARE(m_bluez->calls.count(QStringLiteral("UnregisterAdvertisement")),
+             0);
+
+    // SilentPulse comes back by itself and would stay. Each time it has to make
+    // way, but not so often that it gives up.
+    for (int i = 1; i <= 4; ++i) {
+        syncLink();
+        QTRY_COMPARE(m_bluez->calls.count(QStringLiteral("Disconnect")), i);
+        m_bluez->setConnected(kPhone, false);
+        QTest::qWait(20);
+    }
+    syncLink();
+    // Microcore was found meanwhile, and is not cut off.
+    say("a002", json("{'type':'request_data','category':'hr'}"));
+    QTest::qWait(200);
+    QCOMPARE(m_bluez->calls.count(QStringLiteral("Disconnect")), 4);
+    say("a002", json("{'type':'sync_complete'}"));
+    QTRY_COMPARE(m_finished->count(), 1);
+    QCOMPARE(m_finished->first().first().toString(), QStringLiteral("synced"));
+    QCOMPARE(m_finished->first().last().toStringList().size(), 2);
+}
+
+void TestSyncService::testCutTransferIsNoFailure_data()
+{
+    QTest::addColumn<QString>("reason");
+    QTest::newRow("sync now") << "manual";
+    QTest::newRow("schedule") << "scheduled";
+    QTest::newRow("instant") << "instant";
+}
+
+void TestSyncService::testCutTransferIsNoFailure()
+{
+    QFETCH(QString, reason);
+    const bool instant = reason == QLatin1String("instant");
+    start(reason, 300, !instant, instant);
+    QTRY_COMPARE(m_bluez->advertisements.size(), instant ? 1 : 2);
+    const auto notifications = [this](const char *digest, const char *text,
+                                      int pages) {
+        say("b002", {{QStringLiteral("type"), QStringLiteral("notifications")},
+                     {QStringLiteral("digest"), QLatin1String(digest)},
+                     {QStringLiteral("pages"), pages},
+                     {QStringLiteral("items"), QJsonArray{QJsonObject{
+                         {QStringLiteral("id"), QStringLiteral("1")},
+                         {QStringLiteral("app"), QStringLiteral("A")},
+                         {QStringLiteral("title"), QStringLiteral("T")},
+                         {QStringLiteral("text"), QLatin1String(text)}}}}});
+    };
+    m_bluez->setConnected(kPhone, true);
+    say("b002", json("{'type':'hello','v':1}"));
+    notifications("1", "shown", 1);
+    QTRY_COMPARE(m_lipstick->vibrating(), 1);
+    QTRY_COMPARE(m_heard.value("b003").size(), 2);
+    // The user hides the text while more is on its way.
+    notifications("2", "more", 2);
+    m_bluez->setConnected(kPhone, false);
+    QTest::qWait(600);
+    QCOMPARE(m_finished->count(), 0);
+
+    m_heard.clear();
+    m_bluez->setConnected(kPhone, true);
+    say("b002", json("{'type':'hello','v':1}"));
+    QTRY_COMPARE(m_heard.value("b003").size(), 1);
+    notifications("3", "", 1);
+    QTRY_COMPARE(m_heard.value("b003").size(), 2);
+    QVERIFY(m_heard.value("b003").last().value(QStringLiteral("ok")).toBool());
+    QCOMPARE(m_lipstick->titles(), QStringList{QStringLiteral("T")});
+    QCOMPARE(m_lipstick->vibrating(), 0);
+    say("b002", json("{'type':'sync_complete'}"));
+    if (instant)
+        m_service->stop();
+    QTRY_COMPARE(m_finished->count(), 1);
+    if (!instant)
+        QCOMPARE(m_finished->first().first().toString(),
+                 QStringLiteral("synced"));
 }
 
 bool TestSyncService::showSnapshot(const QJsonArray &items)

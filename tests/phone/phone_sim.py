@@ -320,6 +320,8 @@ def main():
     parser.add_argument("--ack", action="store_true",
                         help="acknowledge the health data, which then counts "
                              "as delivered")
+    parser.add_argument("--stay", action="store_true",
+                        help="leave it to the watch to end the connection")
     options = parser.parse_args()
     bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
     watch = Watch(bus, options.adapter)
@@ -331,7 +333,8 @@ def main():
     if options.only != "link":
         sync_microcore(watch, options.ack)
     time.sleep(1)
-    watch.disconnect()
+    if not options.stay:
+        watch.disconnect()
     print("OK")
 
 

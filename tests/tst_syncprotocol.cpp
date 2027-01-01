@@ -648,7 +648,7 @@ void TestSyncProtocol::testMicrocoreLateAnswerAfterDisconnect()
 
 namespace {
 
-const SessionTracker::Timing kQuick{400, 120, 20, 3000};
+const SessionTracker::Timing kQuick{400, 120, 20, 3000, 120};
 const QString kLink = QStringLiteral("link");
 const QString kMicrocore = QStringLiteral("microcore");
 
@@ -690,7 +690,7 @@ void TestSyncProtocol::testTrackerWaitsForTheOther()
 {
     // Nothing expected, as in a first sync: the other gets its time.
     SessionTracker tracker({});
-    tracker.setTiming({5000, 200, 20, 9000});
+    tracker.setTiming({5000, 5000, 20, 9000, 200});
     QSignalSpy finished(&tracker, &SessionTracker::finished);
     tracker.start();
     tracker.noteTraffic(kLink);
@@ -704,7 +704,7 @@ void TestSyncProtocol::testTrackerWaitsForTheOther()
 void TestSyncProtocol::testTrackerKeepsWaitingForABusyApp()
 {
     SessionTracker tracker({kLink});
-    tracker.setTiming({5000, 40, 20, 9000});
+    tracker.setTiming({5000, 40, 20, 9000, 40});
     QSignalSpy finished(&tracker, &SessionTracker::finished);
     tracker.start();
     tracker.noteTraffic(kMicrocore);
@@ -733,7 +733,7 @@ void TestSyncProtocol::testTrackerBrokenOff()
 void TestSyncProtocol::testTrackerHardLimit()
 {
     SessionTracker tracker({kLink});
-    tracker.setTiming({200, 200, 20, 400});
+    tracker.setTiming({200, 200, 20, 400, 200});
     QSignalSpy finished(&tracker, &SessionTracker::finished);
     tracker.start();
     QElapsedTimer clock;

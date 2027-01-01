@@ -18,10 +18,16 @@
 #include <QDeadlineTimer>
 #include <QHash>
 #include <QObject>
+#include <QTimer>
 
 // One sync window: connects the two protocols to their Bluetooth services and
 // says when it is over. The first phone to write is the only one served; its
 // apps share a connection.
+//
+// A watch that is connected cannot be found by a phone that looks for it: the
+// kernel stops advertising. So while someone may be setting up an app ("manual"
+// and "pairing"), a phone that would stay connected is let go of once it is
+// done. It comes back after a while.
 //
 // An instant sync has no end: the phone stays connected and its apps sync
 // whenever something changes. hold() then tells how long the watch has to stay
@@ -37,6 +43,7 @@ public:
 
     LinkChannel &link() { return m_link; }
     void setTiming(const SessionTracker::Timing &timing) { m_timing = timing; }
+    void setLetGoDelay(int ms) { m_letGoMs = ms; }
     void setBattery(int percent);
     void start(const PowerdClient::Terms &terms);
     // Lets go of the phone; finished() follows.
@@ -63,7 +70,13 @@ private:
     {
         return m_terms.reason == QLatin1String("instant");
     }
+    bool isPairing() const
+    {
+        return m_terms.reason == QLatin1String("pairing");
+    }
     void stayAwake(int ms);
+    void letGoAfter(int ms);
+    void letGo();
     void onConnected(const QString &device);
     void onDisconnected(const QString &device);
     void onCompleted(const QString &channel);
@@ -86,6 +99,9 @@ private:
     QString m_phone;
     int m_mtu = 0;
     QDeadlineTimer m_awake{0};
+    QTimer m_letGo;
+    int m_letGoMs = 5000;
+    int m_timesLetGo = 0;
     QHash<GattCharacteristic *, FrameAssembler> m_assemblers;
 };
 
