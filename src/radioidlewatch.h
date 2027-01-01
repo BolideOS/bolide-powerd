@@ -50,6 +50,9 @@ public:
     void setProbe(Probe probe);
     void setTimeoutMs(int ms);
     void setPollMs(int ms);
+    // After this many checks that could not tell, with no use seen in between,
+    // the radio goes off as well. Without it, never.
+    void setMostUnclear(int checks);
     // True while something other than the radio itself still needs it.
     void setBusyGuard(std::function<bool()> busy);
     // The system suspends the moment nothing holds a wake lock, which would
@@ -71,7 +74,7 @@ private:
     void restartClock();
     void noteBusy(const QString &why);
     void onProbeResult(quint64 generation, Activity activity);
-    void shutdown(qint64 idleMs);
+    void shutdown(const QString &why);
     void holdWakeLock(qint64 ms);
     void releaseWakeLock();
 
@@ -87,6 +90,8 @@ private:
     quint64 m_probeGeneration = 0;
     int m_timeoutMs = DEFAULT_TIMEOUT_MS;
     int m_pollMs = DEFAULT_POLL_MS;
+    int m_mostUnclear = 0;
+    int m_unclear = 0;
     qint64 m_idleSinceMs = -1;
     qint64 m_kickUntilMs = 0;
     qint64 m_wakeLockUntilMs = 0;

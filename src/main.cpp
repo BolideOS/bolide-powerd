@@ -566,6 +566,8 @@ int main(int argc, char *argv[])
     });
     radioController.bleIdle().setWakeLockDirectory(
         QStringLiteral("/sys/power"));
+    // Two minutes, as when it is idle. A strap or a workout holds it in any case.
+    radioController.bleIdle().setMostUnclear(8);
     radioController.bleIdle().setHelper(
         QStringLiteral("/usr/libexec/bolide-bluetooth-activity"));
     radioController.wifiIdle().setWakeLockDirectory(

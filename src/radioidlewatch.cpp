@@ -64,6 +64,11 @@ void RadioIdleWatch::setPollMs(int ms)
     m_timer.setInterval(m_pollMs);
 }
 
+void RadioIdleWatch::setMostUnclear(int checks)
+{
+    m_mostUnclear = checks;
+}
+
 void RadioIdleWatch::setBusyGuard(std::function<bool()> busy)
 {
     m_busy = std::move(busy);
@@ -102,6 +107,7 @@ void RadioIdleWatch::sync(bool restart)
 void RadioIdleWatch::restartClock()
 {
     m_idleSinceMs = nowMs();
+    m_unclear = 0;
     m_kickUntilMs = 0;
     holdWakeLock(m_timeoutMs + m_pollMs);
 }
@@ -144,6 +150,7 @@ void RadioIdleWatch::noteBusy(const QString &why)
 {
     m_lastActivity = why;
     m_idleSinceMs = -1;
+    m_unclear = 0;
     // After a cue the lock rides out the window in which a disconnect is
     // still expected; past it, a busy radio does not need the system awake.
     if (nowMs() >= m_kickUntilMs)
@@ -160,9 +167,19 @@ void RadioIdleWatch::onProbeResult(quint64 generation, Activity activity)
         noteBusy(QStringLiteral("held"));
         return;
     }
+    if (!busy && activity == Activity::Unknown && m_mostUnclear > 0) {
+        m_lastActivity = QStringLiteral("unknown");
+        m_idleSinceMs = -1;
+        if (++m_unclear >= m_mostUnclear)
+            shutdown(QStringLiteral("radio use unclear %1 times")
+                         .arg(m_unclear));
+        else
+            // Up to the next answer, or the system suspends with the radio on.
+            holdWakeLock(m_pollMs + HelperProbe::kTimeoutMs);
+        return;
+    }
     if (busy || activity != Activity::Idle) {
-        // Not being able to tell is never grounds to cut a radio off, and an
-        // idle stretch has to be seen end to end.
+        // An idle stretch has to be seen end to end.
         if (busy)
             noteBusy(QStringLiteral("busy"));
         else if (activity == Activity::Active)
@@ -179,13 +196,12 @@ void RadioIdleWatch::onProbeResult(quint64 generation, Activity activity)
     }
     const qint64 idleMs = now - m_idleSinceMs;
     if (idleMs >= m_timeoutMs)
-        shutdown(idleMs);
+        shutdown(QStringLiteral("radio idle for %1 s").arg(idleMs / 1000));
 }
 
-void RadioIdleWatch::shutdown(qint64 idleMs)
+void RadioIdleWatch::shutdown(const QString &why)
 {
-    qWarning().noquote() << m_radio << "radio idle for" << idleMs / 1000
-                         << "s, switching it off";
+    qWarning().noquote() << m_radio << why + QStringLiteral(", switching it off");
     ++m_shutdowns;
     m_owner.shutdown();
 }

@@ -507,6 +507,7 @@ private slots:
     void testIdleShutdownLeavesProfileHeldRadiosAlone();
     void testIdleShutdownTrustsOnlyAFullIdleStretch_data();
     void testIdleShutdownTrustsOnlyAFullIdleStretch();
+    void testIdleShutdownAfterUnclearChecks();
     void testIdleShutdownHoldsAWakeLockOnlyWhileCounting_data();
     void testIdleShutdownHoldsAWakeLockOnlyWhileCounting();
     void testIdleShutdownCountsEachRadioSeparately();
@@ -2832,7 +2833,7 @@ void TestSubsystems::testIdleShutdownTrustsOnlyAFullIdleStretch()
     watch.m_idleSinceMs = testNowMs() - 600000;
     expectStillOnAndClockReset();
 
-    // Not being able to tell is never grounds to cut it off.
+    // Not being able to tell is not, unless a limit is set.
     answer = RadioIdleWatch::Activity::Unknown;
     watch.m_idleSinceMs = testNowMs() - 600000;
     expectStillOnAndClockReset();
@@ -2869,6 +2870,59 @@ void TestSubsystems::testIdleShutdownTrustsOnlyAFullIdleStretch()
     watch.setProbe(nullptr);
     QVERIFY(target.request(true));
     QVERIFY(!watch.m_timer.isActive());
+}
+
+void TestSubsystems::testIdleShutdownAfterUnclearChecks()
+{
+    QTemporaryDir dir;
+    for (const char *name : {"wake_lock", "wake_unlock"})
+        QFile(dir.filePath(QLatin1String(name))).open(QIODevice::WriteOnly);
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    RadioController radio(&controller);
+    RadioIdleWatch &watch = radio.bleIdle();
+    RadioIdleWatch::Activity answer = RadioIdleWatch::Activity::Unknown;
+    bool audio = false;
+    watch.setMostUnclear(3);
+    watch.setWakeLockDirectory(dir.path());
+    watch.setBusyGuard([&audio] { return audio; });
+    watch.setProbe([&answer](RadioIdleWatch::Report report) {
+        report(answer);
+    });
+    QVERIFY(radio.setBleState(true));
+    const auto poll = [&watch](int times) {
+        for (int i = 0; i < times; ++i)
+            QVERIFY(pollIdleWatch(watch));
+    };
+    // Any use in between starts the count again.
+    poll(2);
+    QVERIFY(watch.m_wakeLockHeld);
+    audio = true;
+    poll(1);
+    QVERIFY(!watch.m_wakeLockHeld);
+    audio = false;
+    poll(2);
+    answer = RadioIdleWatch::Activity::Active;
+    poll(1);
+    answer = RadioIdleWatch::Activity::Unknown;
+    poll(2);
+    // A strap, or anything else with a requirement of its own.
+    QVERIFY(controller.requestRequirements(
+        QStringLiteral("heart-rate-strap"), {QStringLiteral("bluetooth")},
+        QStringLiteral("test")));
+    poll(5);
+    QVERIFY(radio.bleRequested());
+    controller.clearRequirements(QStringLiteral("heart-rate-strap"),
+                                 QStringLiteral("test"));
+    // An idle answer does not: both kinds in turns would never end.
+    poll(2);
+    answer = RadioIdleWatch::Activity::Idle;
+    poll(1);
+    QVERIFY(radio.bleRequested());
+    answer = RadioIdleWatch::Activity::Unknown;
+    poll(1);
+    QVERIFY(!radio.bleRequested());
+    QVERIFY(!watch.m_wakeLockHeld);
 }
 
 void TestSubsystems::testIdleShutdownHoldsAWakeLockOnlyWhileCounting_data()
