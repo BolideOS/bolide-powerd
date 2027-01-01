@@ -86,12 +86,15 @@ void LinkChannel::handleHello(const QJsonObject &message)
         emit clockBusy(false);
         if (session != m_session)
             return;
-        emit send({
+        QJsonObject ack{
             {kType, QStringLiteral("hello_ack")},
             {kVersionKey, kVersion},
             {QStringLiteral("name"), m_watchName},
             {QStringLiteral("battery"), m_battery},
-            {QStringLiteral("digests"), m_state->digests()}});
+            {QStringLiteral("digests"), m_state->digests()}};
+        if (m_live)
+            ack.insert(QStringLiteral("live"), true);
+        emit send(ack);
     };
     m_working = true;
     emit clockBusy(true);

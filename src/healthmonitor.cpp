@@ -2932,6 +2932,7 @@ bool HealthMonitor::flushBuffer()
 
     // Buffer is now empty — stop flush timer until new samples arrive
     m_flushTimer->stop();
+    emit samplesStored();
 
     // An idle connection does not inhibit suspend. Keep it to avoid schema
     // setup and a WAL checkpoint on every hardware step report.

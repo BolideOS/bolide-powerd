@@ -29,8 +29,11 @@ public:
     void start();
     enum class Pairing { Keep, On, Off };
     // Opens the watch to phones: registers the services and advertises. Until
-    // close() new phones can pair, cannot, or that stays as it is.
-    void publish(Pairing pairing);
+    // close() new phones can pair, cannot, or that stays as it is. A quiet one
+    // has a single advertisement, which is enough for a phone that knows the
+    // watch: with two, the kernel swaps them every 2 s while the watch is
+    // awake.
+    void publish(Pairing pairing, bool quiet = false);
     // Puts pairing back as it was and, unless empty, lets go of a device.
     void close(const QString &device, std::function<void()> done);
 
@@ -75,6 +78,7 @@ private:
     QVariantMap m_adapterProperties;
     Pairing m_pairing = Pairing::Keep;
     bool m_pairableChanged = false;
+    bool m_quiet = false;
     QHash<QString, QVariantMap> m_devices;
 };
 

@@ -50,7 +50,18 @@ void RadioIdleWatch::setHelper(const QString &program)
 void RadioIdleWatch::setProbe(Probe probe)
 {
     m_probe = std::move(probe);
-    sync(m_owner.requested());
+    sync(watching());
+}
+
+void RadioIdleWatch::setPaused(bool paused)
+{
+    m_paused = paused;
+    sync(true);
+}
+
+bool RadioIdleWatch::watching() const
+{
+    return !m_paused && m_owner.requested();
 }
 
 void RadioIdleWatch::setTimeoutMs(int ms)
@@ -81,7 +92,7 @@ void RadioIdleWatch::setWakeLockDirectory(const QString &directory)
 // and never used should not outlive the timeout.
 void RadioIdleWatch::sync(bool restart)
 {
-    if (!m_owner.requested() || !m_probe) {
+    if (!watching() || !m_probe) {
         m_timer.stop();
         m_probeInFlight = false;
         ++m_probeGeneration;
@@ -108,7 +119,7 @@ void RadioIdleWatch::restartClock()
 
 void RadioIdleWatch::activityMayHaveChanged()
 {
-    if (!m_owner.requested() || !m_probe)
+    if (!watching() || !m_probe)
         return;
     m_kickUntilMs = nowMs() + kKickHoldMs;
     holdWakeLock(kKickHoldMs);
@@ -117,7 +128,7 @@ void RadioIdleWatch::activityMayHaveChanged()
 
 void RadioIdleWatch::poll()
 {
-    if (!m_owner.requested() || !m_probe) {
+    if (!watching() || !m_probe) {
         sync(false);
         return;
     }
@@ -152,7 +163,7 @@ void RadioIdleWatch::noteBusy(const QString &why)
 
 void RadioIdleWatch::onProbeResult(quint64 generation, Activity activity)
 {
-    if (generation != m_probeGeneration || !m_owner.requested())
+    if (generation != m_probeGeneration || !watching())
         return;
     m_probeInFlight = false;
     const bool busy = m_busy && m_busy();

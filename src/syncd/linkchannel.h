@@ -36,6 +36,8 @@ public:
     void setSink(const QString &set, SnapshotSink *sink);
     void setClock(SetClock setClock) { m_setClock = std::move(setClock); }
     void setBattery(int percent) { m_battery = percent; }
+    // Asks the phone to stay and to send what changes.
+    void setLive(bool live) { m_live = live; }
 
     void receive(const QJsonObject &message);
     // The phone is gone: forget everything that was not complete.
@@ -65,6 +67,7 @@ private:
     SyncState *m_state;
     QString m_watchName;
     int m_battery = -1;
+    bool m_live = false;
     SetClock m_setClock;
     QMap<QString, SnapshotSink *> m_sinks;
 

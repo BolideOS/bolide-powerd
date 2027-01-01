@@ -20,10 +20,13 @@ class PowerdClient : public QObject, public HealthSource
 
 public:
     struct Terms {
-        // "scheduled", "manual", or "bluetooth" when it just came on.
+        // "scheduled", "manual", "pairing", "bluetooth" when it just came on,
+        // or "instant" for one without an end.
         QString reason;
         // Bluetooth is on for this sync alone.
         bool opened = false;
+        // Tell the phone to stay connected: an instant sync runs or follows.
+        bool live = false;
         int battery = -1;
     };
 
@@ -32,12 +35,20 @@ public:
 
     // Calls back with a null pointer when powerd does not answer.
     void begin(std::function<void(const Terms *terms)> handler);
-    void finish(const QString &result, bool phoneKnown,
+    // Apps are the channels that have completed a sync, ever.
+    void finish(const QString &result, const QStringList &apps,
                 std::function<void()> handler);
+    // Keeps the watch awake this much longer; calls back with the battery
+    // level. Live only.
+    void hold(int ms, std::function<void(int battery)> handler);
 
     void request(const QString &category, qint64 sinceMs,
                  Reply reply) override;
     void acknowledge(const QJsonObject &message) override;
+
+signals:
+    // There is health data the phone has not seen.
+    void healthChanged();
 
 private:
     void call(const QString &method, const QVariantList &arguments,

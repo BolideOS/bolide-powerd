@@ -30,6 +30,10 @@ PowerdClient::PowerdClient(const QDBusConnection &bus, QObject *parent)
     : QObject(parent)
     , m_bus(bus)
 {
+    m_bus.connect(QLatin1String(POWERD_SERVICE), QLatin1String(POWERD_PATH),
+                  QLatin1String(POWERD_INTERFACE),
+                  QStringLiteral("PhoneHealthChanged"),
+                  this, SIGNAL(healthChanged()));
 }
 
 void PowerdClient::begin(std::function<void(const Terms *)> handler)
@@ -44,16 +48,26 @@ void PowerdClient::begin(std::function<void(const Terms *)> handler)
         Terms terms;
         terms.reason = values.value(QStringLiteral("reason")).toString();
         terms.opened = values.value(QStringLiteral("opened")).toBool();
+        terms.live = values.value(QStringLiteral("live")).toBool();
         terms.battery = values.value(QStringLiteral("battery")).toInt(-1);
         handler(&terms);
     });
 }
 
-void PowerdClient::finish(const QString &result, bool phoneKnown,
+void PowerdClient::finish(const QString &result, const QStringList &apps,
                           std::function<void()> handler)
 {
-    call(QStringLiteral("FinishPhoneSync"), {result, phoneKnown},
+    call(QStringLiteral("FinishPhoneSync"), {result, apps},
          [handler](const QDBusMessage &) { handler(); });
+}
+
+void PowerdClient::hold(int ms, std::function<void(int)> handler)
+{
+    call(QStringLiteral("HoldPhoneSync"), {ms},
+         [handler](const QDBusMessage &reply) {
+        if (succeeded(reply))
+            handler(reply.arguments().value(0).toInt());
+    });
 }
 
 void PowerdClient::request(const QString &category, qint64 sinceMs,

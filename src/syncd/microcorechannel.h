@@ -40,9 +40,12 @@ public:
                      QObject *parent = nullptr);
 
     void setBattery(int percent) { m_battery = percent; }
+    // Asks the phone to stay and to listen for announceData().
+    void setLive(bool live) { m_live = live; }
 
     void receiveControl(const QJsonObject &message);
     void receiveData(const QJsonObject &message);
+    void announceData();
     void reset();
     // Requests wait while the clock is being set.
     void hold(bool on);
@@ -68,6 +71,7 @@ private:
     QString m_inboxPath;
     std::function<bool()> m_private;
     int m_battery = -1;
+    bool m_live = false;
     quint64 m_session = 0;
     bool m_held = false;
     // One request at a time.

@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """The bus names bolide-syncd talks to, for a run without a watch: BlueZ with
 one paired device on the other end, powerd, lipstick's notifications and
-timed.
+timed. With SYNCD_TEST_LIVE set, powerd asks for an instant sync.
 What the program writes to one side of BlueZ comes out at the other, so
 phone_sim.py works against it. Prints what was asked of each, as JSON, at the
 end. See test_syncd.sh.
 """
 
 import json
+import os
 import sys
 
 from gi.repository import Gio, GLib
 
 MTU = 247
+LIVE = bool(os.environ.get("SYNCD_TEST_LIVE"))
 ADAPTER = "/org/bluez/hci0"
 DEVICE = ADAPTER + "/dev_02_00_00_00_00_01"
 CHARACTERISTIC = "org.bluez.GattCharacteristic1"
@@ -37,7 +39,8 @@ SERVED = {
     "/org/bolideos/powerd": {
         "org.bolideos.powerd.ProfileManager": [
             ("BeginPhoneSync", [], ["s"]),
-            ("FinishPhoneSync", ["s", "b"], []),
+            ("FinishPhoneSync", ["s", "as"], []),
+            ("HoldPhoneSync", ["i"], ["i"]),
             ("RequestPhoneHealth", ["s", "x"], ["s"]),
             ("AcknowledgePhoneHealth", ["s"], ["b"])]},
     "/org/freedesktop/Notifications": {
@@ -83,7 +86,8 @@ class Fake:
         self.set_connected(False)
         self.shown = {}
         self.log = {"advertised": [], "flags": {}, "health": [], "acks": 0,
-                    "finished": None, "vibrations": 0, "clock": [], "set": []}
+                    "finished": None, "vibrations": 0, "clock": [], "set": [],
+                    "holds": [], "disconnects": 0}
         for path, interfaces in SERVED.items():
             self.serve(path, interfaces)
         bus.signal_subscribe(None, PROPERTIES, "PropertiesChanged", None, None,
@@ -167,7 +171,7 @@ class Fake:
             self.device["UUIDs"] = GLib.Variant(
                 "as", self.device["UUIDs"].unpack() + uuids)
             # In range only once all of it is up.
-            if len(self.log["advertised"]) == 2:
+            if len(self.log["advertised"]) == (1 if LIVE else 2):
                 self.device["RSSI"] = GLib.Variant("n", -50)
             invocation.return_value(None)
 
@@ -190,7 +194,8 @@ class Fake:
         self.set_connected(True)
         invocation.return_value(None)
 
-    def Disconnect(self, _sender, _path, _arguments, invocation):
+    def Disconnect(self, sender, _path, _arguments, invocation):
+        self.log["disconnects"] += sender == self.client
         self.set_connected(False)
         invocation.return_value(None)
 
@@ -232,12 +237,18 @@ class Fake:
 
     def BeginPhoneSync(self, _sender, _path, _arguments, invocation):
         invocation.return_value(GLib.Variant("(s)", (json.dumps(
-            {"reason": "scheduled", "opened": True, "battery": 64}),)))
+            {"reason": "instant" if LIVE else "scheduled", "opened": not LIVE,
+             "live": LIVE, "battery": 64}),)))
 
     def FinishPhoneSync(self, _sender, _path, arguments, invocation):
         self.log["finished"] = list(arguments.unpack())
         invocation.return_value(None)
-        self.loop.quit()
+        if not LIVE or arguments[0] != "synced":
+            self.loop.quit()
+
+    def HoldPhoneSync(self, _sender, _path, arguments, invocation):
+        self.log["holds"].append(arguments[0])
+        invocation.return_value(GLib.Variant("(i)", (63,)))
 
     def RequestPhoneHealth(self, _sender, _path, arguments, invocation):
         category = arguments[0]

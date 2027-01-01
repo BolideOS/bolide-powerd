@@ -15,12 +15,17 @@
 #include "sessiontracker.h"
 #include "syncstate.h"
 
+#include <QDeadlineTimer>
 #include <QHash>
 #include <QObject>
 
 // One sync window: connects the two protocols to their Bluetooth services and
 // says when it is over. The first phone to write is the only one served; its
 // apps share a connection.
+//
+// An instant sync has no end: the phone stays connected and its apps sync
+// whenever something changes. hold() then tells how long the watch has to stay
+// awake.
 class SyncService : public QObject
 {
     Q_OBJECT
@@ -32,12 +37,19 @@ public:
 
     LinkChannel &link() { return m_link; }
     void setTiming(const SessionTracker::Timing &timing) { m_timing = timing; }
+    void setBattery(int percent);
     void start(const PowerdClient::Terms &terms);
+    // Lets go of the phone; finished() follows.
+    void stop() { finish(QStringLiteral("incomplete")); }
+    void announceHealthData();
 
 signals:
-    // Result is SessionTracker's, or "failed". phoneKnown says whether there
-    // is a paired phone to wait for next time.
-    void finished(const QString &result, bool phoneKnown);
+    // Result is SessionTracker's, or "failed". Apps are those that have
+    // completed a sync with a phone that is still paired.
+    void finished(const QString &result, const QStringList &apps);
+    // Instant only: stay awake this much longer, and nobody is busy any more.
+    void hold(int ms);
+    void synced(const QStringList &apps);
 
 private:
     using Receiver = std::function<void(const QJsonObject &message)>;
@@ -47,6 +59,12 @@ private:
                 Receiver receive);
     bool accept(const GattCharacteristic::Request &request);
     void send(GattCharacteristic *characteristic, const QJsonObject &message);
+    bool isInstant() const
+    {
+        return m_terms.reason == QLatin1String("instant");
+    }
+    void stayAwake(int ms);
+    void onConnected(const QString &device);
     void onDisconnected(const QString &device);
     void onCompleted(const QString &channel);
     void finish(const QString &result);
@@ -67,6 +85,7 @@ private:
     QString m_phoneAddress;
     QString m_phone;
     int m_mtu = 0;
+    QDeadlineTimer m_awake{0};
     QHash<GattCharacteristic *, FrameAssembler> m_assemblers;
 };
 

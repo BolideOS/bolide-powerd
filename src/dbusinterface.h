@@ -188,12 +188,18 @@ public Q_SLOTS:
     // Sync with the phone. SyncNow turns Bluetooth on for it and returns
     // "started", "already_on", "running", "airplane" or "failed".
     QString SyncNow();
-    // {active, phone_known, last_result, last_ms, last_synced_ms}
+    // The same for five minutes in which a new phone can pair. A running sync
+    // is ended for it.
+    QString PairPhone();
+    // {active, paused, airplane, pairing, name, phone_known, apps, last_result,
+    // last_ms, last_synced_ms}
     QString GetPhoneSyncState();
     // For the bolide-syncd that powerd started, and refused to anyone else:
-    // what to do ({reason, opened, battery}), and how it ended.
+    // what to do ({reason, opened, live, battery}), and how it ended.
     QString BeginPhoneSync();
-    void FinishPhoneSync(const QString &result, bool phoneKnown);
+    void FinishPhoneSync(const QString &result, const QStringList &apps);
+    // Keeps the watch awake for an instant sync. Returns the battery level.
+    int HoldPhoneSync(int ms);
     // For bolide-syncd: Microcore's data messages and its acknowledgements.
     // An empty object for an unknown category.
     QString RequestPhoneHealth(const QString &category, qlonglong sinceMs);
@@ -225,6 +231,7 @@ Q_SIGNALS:
     void BandScheduleChanged();
     void HeartRateStrapChanged();
     void PhoneSyncChanged();
+    void PhoneHealthChanged();
     void DisplayTimeoutChanged(int ms);
 
 private Q_SLOTS:

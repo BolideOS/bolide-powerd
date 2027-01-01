@@ -6,6 +6,7 @@
 #include "subsystemcontroller.h"
 #include "userlifecyclecontroller.h"
 
+#include <QJsonArray>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -81,12 +82,28 @@ private slots:
     void testWifiSyncWindowIsLeftAlone();
     void testWakeLockLastsForTheSync();
     void testResultIsKept();
+    void testInstantStaysOn();
+    void testInstantHoldsOnlyForTraffic();
+    void testInstantPausesWithBluetoothAndAirplane();
+    void testInstantStartsAgainAfterACrash();
+    void testInstantMakesWay_data();
+    void testInstantMakesWay();
+    void testPairingEndsAnotherSync();
+    void testInstantTellsOfHealthData();
+    void testInstantEndsAProfileWindow();
     void testScheduleInWeek_data();
     void testScheduleInWeek();
 
 private:
     void create();
-    void finish(const QString &result) { m_sync->finish(kSyncd, result, true); }
+    void finish(const QString &result) { m_sync->finish(kSyncd, result, {QStringLiteral("link")}); }
+    void goLive();
+    // The unit has ended, as systemctl reports it.
+    void endService();
+    bool value(const char *key) const
+    {
+        return m_sync->toJson().value(QLatin1String(key)).toBool();
+    }
     bool bluetoothRequested() const;
     QString last() const;
     QString written(const char *name) const;
@@ -342,7 +359,7 @@ void TestPhoneSync::testOnlyTheServiceIsListenedTo()
     QVERIFY(m_sync->servedBy(kSyncd));
     QVERIFY(m_sync->begin(stranger).isEmpty());
     QVERIFY(m_sync->servedBy(kSyncd));
-    m_sync->finish(stranger, QStringLiteral("synced"), true);
+    m_sync->finish(stranger, QStringLiteral("synced"), {});
     QVERIFY(m_sync->active());
     finish(QStringLiteral("what an odd result"));
     QCOMPARE(last(), QStringLiteral("failed"));
@@ -538,6 +555,214 @@ void TestPhoneSync::testResultIsKept()
              before.value(QStringLiteral("last_synced_ms")));
     QVERIFY(after.value(QStringLiteral("last_ms")).toDouble() >
             before.value(QStringLiteral("last_ms")).toDouble());
+}
+
+void TestPhoneSync::goLive()
+{
+    m_sync->setLive(true);
+    QTRY_COMPARE(m_service, QStringList{QStringLiteral("start")});
+    QVERIFY(m_sync->begin(kSyncd).value(QStringLiteral("live")).toBool());
+}
+
+void TestPhoneSync::endService()
+{
+    const auto ended = m_serviceEnded;
+    ended();
+}
+
+void TestPhoneSync::testInstantStaysOn()
+{
+    RadioIdleWatch &idle = m_radios->bleIdle();
+    idle.setProbe([](RadioIdleWatch::Report report) {
+        report(HelperProbe::Activity::Idle);
+    });
+    idle.setTimeoutMs(1);
+    idle.setPollMs(5);
+    goLive();
+    QVERIFY(m_radios->bleRequested());
+    QTest::qWait(50);
+    QVERIFY(bluetoothRequested());
+    // A batch is done; the sync is not.
+    finish(QStringLiteral("synced"));
+    QCOMPARE(last(), QStringLiteral("synced"));
+    QVERIFY(!QFile::exists(m_dir->filePath("phone-sync.json")));
+    QVERIFY(m_sync->servedBy(kSyncd));
+    QCOMPARE(m_sync->request(QStringLiteral("scheduled")),
+             QStringLiteral("running"));
+
+    m_sync->setLive(false);
+    QCOMPARE(m_service.last(), QStringLiteral("stop"));
+    QVERIFY(!m_sync->servedBy(kSyncd));
+    endService();
+    QTRY_VERIFY(!bluetoothRequested());
+    QTest::qWait(20);
+    QCOMPARE(m_service.size(), 2);
+    QVERIFY(!value("paused"));
+    QVERIFY(QFile::exists(m_dir->filePath("phone-sync.json")));
+}
+
+void TestPhoneSync::testInstantHoldsOnlyForTraffic()
+{
+    goLive();
+    QVERIFY(m_sync->active());
+    QSignalSpy changed(m_sync.get(), &PhoneSync::changed);
+    m_sync->hold(1000);
+    QCOMPARE(changed.count(), 0);
+    QVERIFY(written("wake_unlock").isEmpty());
+    QTRY_VERIFY(!m_sync->active());
+    QCOMPARE(changed.count(), 1);
+    QVERIFY(!written("wake_unlock").isEmpty());
+    QVERIFY(m_sync->servedBy(kSyncd));
+    m_sync->hold(1000);
+    QVERIFY(m_sync->active());
+    QCOMPARE(changed.count(), 2);
+}
+
+void TestPhoneSync::testInstantPausesWithBluetoothAndAirplane()
+{
+    goLive();
+    QVERIFY(m_radios->setBleState(false));
+    QTRY_VERIFY(value("paused"));
+    QTRY_VERIFY(!bluetoothRequested());
+    QVERIFY(!m_sync->active());
+    m_service.clear();
+
+    // The radio coming on for something else is not the user's word.
+    QVERIFY(m_subsystems->setRequirements(
+        QStringLiteral("heart-rate-strap"), {kBluetooth},
+        QStringLiteral("workout")));
+    QTRY_VERIFY(bluetoothRequested());
+    QTest::qWait(20);
+    QVERIFY(m_service.isEmpty());
+    QVERIFY(m_radios->setBleState(true));
+    QTRY_COMPARE(m_service, QStringList{QStringLiteral("start")});
+    QVERIFY(!value("paused"));
+    m_sync->begin(kSyncd);
+
+    QVERIFY(m_radios->setAirplaneMode(true));
+    QTRY_VERIFY(value("paused"));
+    QVERIFY(value("airplane"));
+    // Switched on by hand all the same.
+    QVERIFY(m_radios->setBleState(true));
+    QTest::qWait(20);
+    QVERIFY(value("paused"));
+    QVERIFY(m_radios->setBleState(false));
+    m_service.clear();
+    QVERIFY(m_radios->setAirplaneMode(false));
+    QTRY_COMPARE(m_service, QStringList{QStringLiteral("start")});
+    QVERIFY(!value("paused"));
+}
+
+void TestPhoneSync::testInstantStartsAgainAfterACrash()
+{
+    PhoneSync::Timing timing;
+    timing.retryMs = 100;
+    m_sync->setTiming(timing);
+    goLive();
+    endService();
+    QCOMPARE(last(), QStringLiteral("failed"));
+    QVERIFY(!m_sync->active());
+    QVERIFY(!value("paused"));
+    QTRY_COMPARE(m_service.size(), 2);
+    // Longer the second time.
+    endService();
+    QTest::qWait(150);
+    QCOMPARE(m_service.size(), 2);
+    QTRY_COMPARE(m_service.size(), 3);
+    // Not once it is no longer wanted.
+    endService();
+    m_sync->setLive(false);
+    QTest::qWait(450);
+    QCOMPARE(m_service.size(), 3);
+}
+
+void TestPhoneSync::testInstantMakesWay_data()
+{
+    QTest::addColumn<QString>("reason");
+    QTest::newRow("sync now") << "manual";
+    QTest::newRow("pairing") << "pairing";
+}
+
+void TestPhoneSync::testInstantMakesWay()
+{
+    QFETCH(QString, reason);
+    goLive();
+    QCOMPARE(m_sync->request(reason), QStringLiteral("started"));
+    QCOMPARE(m_service.last(), QStringLiteral("stop"));
+    const bool pairing = reason == QLatin1String("pairing");
+    QCOMPARE(value("pairing"), pairing);
+    endService();
+    QTRY_COMPARE(m_service.size(), 3);
+    const QJsonObject terms = m_sync->begin(kSyncd);
+    QCOMPARE(terms.value(QStringLiteral("reason")).toString(), reason);
+    // The phone is to come back for the instant one.
+    QVERIFY(terms.value(QStringLiteral("live")).toBool());
+    QCOMPARE(value("pairing"), pairing);
+    finish(QStringLiteral("no_phone"));
+    QVERIFY(!value("pairing"));
+    QTRY_COMPARE(m_service.size(), 4);
+    QCOMPARE(m_sync->begin(kSyncd).value(QStringLiteral("reason")).toString(),
+             QStringLiteral("instant"));
+}
+
+void TestPhoneSync::testPairingEndsAnotherSync()
+{
+    m_sync->request(QStringLiteral("scheduled"));
+    QTRY_COMPARE(m_service.size(), 1);
+    m_sync->begin(kSyncd);
+    QCOMPARE(m_sync->request(QStringLiteral("pairing")),
+             QStringLiteral("started"));
+    QVERIFY(value("pairing"));
+    QTRY_COMPARE(m_service, (QStringList{QStringLiteral("start"),
+                                         QStringLiteral("stop"),
+                                         QStringLiteral("start")}));
+    const QJsonObject terms = m_sync->begin(kSyncd);
+    QCOMPARE(terms.value(QStringLiteral("reason")).toString(),
+             QStringLiteral("pairing"));
+    QVERIFY(!terms.value(QStringLiteral("live")).toBool());
+    QCOMPARE(m_sync->request(QStringLiteral("pairing")),
+             QStringLiteral("running"));
+    finish(QStringLiteral("synced"));
+    QVERIFY(!value("pairing"));
+    QCOMPARE(m_sync->toJson().value(QStringLiteral("apps")).toArray(),
+             QJsonArray{QStringLiteral("link")});
+    QTRY_VERIFY(!bluetoothRequested());
+}
+
+void TestPhoneSync::testInstantTellsOfHealthData()
+{
+    PhoneSync::Timing timing;
+    timing.healthMs = 200;
+    m_sync->setTiming(timing);
+    QSignalSpy told(m_sync.get(), &PhoneSync::healthChanged);
+    m_sync->noteHealthData(true);
+    QCOMPARE(told.count(), 0);
+    goLive();
+    m_sync->noteHealthData(false);
+    QCOMPARE(told.count(), 0);
+    m_sync->noteHealthData(true);
+    QCOMPARE(told.count(), 1);
+    QTest::qWait(250);
+    m_sync->noteHealthData(false);
+    m_sync->noteHealthData(false);
+    QCOMPARE(told.count(), 2);
+}
+
+void TestPhoneSync::testInstantEndsAProfileWindow()
+{
+    RadioConfig config;
+    config.ble.state = RadioState::On;
+    config.ble.sync_mode = SyncMode::Interval;
+    config.ble.interval_hours = 1;
+    config.ble.max_duration_minutes = 5;
+    QVERIFY(m_radios->applyConfig(config));
+    goLive();
+    QVERIFY(QMetaObject::invokeMethod(m_radios.get(), "onSyncTimer",
+                                      Qt::DirectConnection));
+    QTRY_VERIFY(!m_radios->diagnostics()
+                     .value(QStringLiteral("sync_window_active")).toBool());
+    QVERIFY(m_sync->servedBy(kSyncd));
+    QVERIFY(bluetoothRequested());
 }
 
 QTEST_GUILESS_MAIN(TestPhoneSync)

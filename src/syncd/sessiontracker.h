@@ -11,7 +11,8 @@
 #include <QString>
 #include <QTimer>
 
-// Decides when a sync is over.
+// Decides when a sync is over. Without start() it never is, and this only
+// knows who is busy.
 class SessionTracker : public QObject
 {
     Q_OBJECT
@@ -40,6 +41,7 @@ public:
     void noteDisconnection();
     void noteTraffic(const QString &channel);
     void noteCompleted(const QString &channel);
+    bool isBusy() const { return !m_busy.isEmpty(); }
 
 signals:
     // "synced", "incomplete" when an app that began is not done, or "no_phone".

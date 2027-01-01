@@ -317,6 +317,9 @@
     <method name="SyncNow">
       <arg name="result" type="s" direction="out"/>
     </method>
+    <method name="PairPhone">
+      <arg name="result" type="s" direction="out"/>
+    </method>
     <method name="GetPhoneSyncState">
       <arg name="result" type="s" direction="out"/>
     </method>
@@ -325,7 +328,11 @@
     </method>
     <method name="FinishPhoneSync">
       <arg name="result" type="s" direction="in"/>
-      <arg name="phoneKnown" type="b" direction="in"/>
+      <arg name="apps" type="as" direction="in"/>
+    </method>
+    <method name="HoldPhoneSync">
+      <arg name="ms" type="i" direction="in"/>
+      <arg name="battery" type="i" direction="out"/>
     </method>
     <method name="RequestPhoneHealth">
       <arg name="category" type="s" direction="in"/>
@@ -363,6 +370,7 @@
 
     <signal name="HeartRateStrapChanged"/>
     <signal name="PhoneSyncChanged"/>
+    <signal name="PhoneHealthChanged"/>
 
     <signal name="WorkoutStarted">
       <arg name="workoutType" type="s"/>

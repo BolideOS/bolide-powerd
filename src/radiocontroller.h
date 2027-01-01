@@ -69,6 +69,9 @@ public:
     void stop();
 
 signals:
+    void airplaneModeChanged(bool enabled);
+    // The user's own request, see bleRequested().
+    void bleRequestChanged(bool enabled);
     void radioError(const QString &radio, const QString &error);
     void syncTriggered();
     void syncWindowChanged(bool active);

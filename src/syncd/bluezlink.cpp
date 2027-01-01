@@ -80,8 +80,9 @@ void BluezLink::start()
     });
 }
 
-void BluezLink::publish(Pairing pairing)
+void BluezLink::publish(Pairing pairing, bool quiet)
 {
+    m_quiet = quiet;
     m_pairing = pairing;
     set(QStringLiteral("Powered"), true, [this] {
         if (m_pairing == Pairing::Keep)
@@ -99,7 +100,8 @@ void BluezLink::registerServices()
           QVariantMap()},
          [this](const QDBusMessage &reply) {
         if (succeeded(reply))
-            advertise(m_server->advertisementPaths(), false);
+            advertise(m_server->advertisementPaths().mid(0, m_quiet ? 1 : -1),
+                      false);
         else
             emit failed();
     });

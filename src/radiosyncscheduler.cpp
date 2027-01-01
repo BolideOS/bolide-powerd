@@ -132,17 +132,25 @@ RadioSyncScheduler::Schedule RadioSyncScheduler::schedule(
     return m_schedules.value(radio);
 }
 
+bool RadioSyncScheduler::isAllowed(const QString &radio,
+                                   const Schedule &schedule) const
+{
+    const int interval = schedule.intervalMinutes;
+    return isRadio(radio) && schedule.startMinute >= 0 &&
+        schedule.startMinute < 24 * 60 &&
+        (interval == 0 || intervals().contains(interval) ||
+         (interval == INSTANT && m_instantAllowed && radio == kBluetooth));
+}
+
 bool RadioSyncScheduler::setSchedule(const QString &radio, int intervalMinutes,
                                      int startMinute)
 {
-    if (!isRadio(radio) || startMinute < 0 || startMinute >= 24 * 60 ||
-        (intervalMinutes != 0 && !intervals().contains(intervalMinutes)))
-        return false;
-
-    const Schedule previous = m_schedules.value(radio);
     Schedule next;
     next.intervalMinutes = intervalMinutes;
     next.startMinute = startMinute;
+    if (!isAllowed(radio, next))
+        return false;
+    const Schedule previous = m_schedules.value(radio);
     m_schedules[radio] = next;
     if (!save()) {
         m_schedules[radio] = previous;
@@ -203,15 +211,13 @@ void RadioSyncScheduler::load()
     const QJsonObject root = doc.object();
     for (const QString &radio : {kBluetooth, kWifi}) {
         const QJsonObject entry = root.value(radio).toObject();
-        const int interval = entry.value(QStringLiteral("interval_minutes")).toInt(0);
-        const int start = entry.value(QStringLiteral("start_minute")).toInt(0);
-        if (start < 0 || start >= 24 * 60 ||
-            (interval != 0 && !intervals().contains(interval)))
-            continue;
         Schedule schedule;
-        schedule.intervalMinutes = interval;
-        schedule.startMinute = start;
-        m_schedules[radio] = schedule;
+        schedule.intervalMinutes =
+            entry.value(QStringLiteral("interval_minutes")).toInt(0);
+        schedule.startMinute =
+            entry.value(QStringLiteral("start_minute")).toInt(0);
+        if (isAllowed(radio, schedule))
+            m_schedules[radio] = schedule;
     }
 }
 

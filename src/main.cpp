@@ -573,7 +573,15 @@ int main(int argc, char *argv[])
             ? phoneSync.request(QStringLiteral("scheduled"))
             : radioController.startScheduledSync(radio);
     });
+    radioSync.setInstantAllowed();
     radioSync.start();
+    const auto updateLive = [&radioSync, &phoneSync] {
+        phoneSync.setLive(
+            radioSync.schedule(QStringLiteral("bluetooth")).intervalMinutes ==
+            RadioSyncScheduler::INSTANT);
+    };
+    QObject::connect(&radioSync, &RadioSyncScheduler::scheduleChanged,
+                     &phoneSync, updateLive);
 
     // The reverse of the above: Bluetooth or Wi-Fi goes off at the chosen
     // time (for example overnight), the same way the sync schedule nudges a
@@ -722,6 +730,8 @@ int main(int argc, char *argv[])
         userLifecycle.setActiveProfile(profileManager.activeProfileId());
     }
 
+    updateLive();
+
     qInfo() << "bolide-powerd started";
     qInfo() << "Active profile:" << profileManager.activeProfileId();
     qInfo() << "Total profiles:" << profileManager.profiles().size();
@@ -787,6 +797,19 @@ int main(int argc, char *argv[])
             mcuHistory.abort();
     });
     dbusIface.setMcuHistorySync(&mcuHistory);
+    const auto newHealthData = [&phoneSync] {
+        phoneSync.noteHealthData(false);
+    };
+    QObject::connect(&healthMonitor, &HealthMonitor::samplesStored,
+                     &phoneSync, newHealthData);
+    QObject::connect(&mcuHistory, &McuHistorySync::dataImported,
+                     &phoneSync, newHealthData);
+    QObject::connect(&workoutController,
+                     &WorkoutController::workoutActiveChanged, &phoneSync,
+                     [&phoneSync](bool active) {
+        if (!active)
+            phoneSync.noteHealthData(true);
+    });
 
     HeartRateStrap strap(&subsystems,
                          configDir + QStringLiteral("/heart-rate-strap.json"),

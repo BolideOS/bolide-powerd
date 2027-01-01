@@ -251,8 +251,10 @@ bool RadioController::setAirplaneMode(bool enabled)
         applyAirplaneDenial();
         setupSyncSchedule(m_profileConfig.ble, m_profileConfig.wifi);
     }
-    if (changed)
+    if (changed) {
         persistAirplaneMode();
+        emit airplaneModeChanged(enabled);
+    }
     return ok;
 }
 
@@ -267,6 +269,7 @@ bool RadioController::setBleState(bool enabled)
         m_lastSyncError = QStringLiteral("subsystem controller unavailable");
         return false;
     }
+    const bool changed = m_manualBleRequested != enabled;
     m_manualBleRequested = enabled;
     m_bleIdle->sync(enabled);
     QSet<QString> requirements;
@@ -280,6 +283,8 @@ bool RadioController::setBleState(bool enabled)
     if (applied)
         m_currentConfig.ble.state =
             enabled ? RadioState::On : RadioState::Off;
+    if (changed)
+        emit bleRequestChanged(enabled);
     return applied;
 }
 

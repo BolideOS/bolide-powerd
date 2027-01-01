@@ -322,6 +322,8 @@ private slots:
     void testSecondPhoneIsRefused();
     void testDisconnectMidMessageThenAgain();
     void testBluezGoesAway();
+    void testLiveGoesOn();
+    void testPairingEndsWithTheFirstApp();
 
     void testNotificationsFollowTheSnapshot();
     void testDismissedStayAway();
@@ -336,7 +338,8 @@ public slots:
 
 private:
     void start(const QString &reason = QStringLiteral("manual"),
-               int afterCompletionMs = 300, bool opened = true);
+               int afterCompletionMs = 300, bool opened = true,
+               bool live = false);
     // The bus error, empty when the write was accepted.
     QString write(const char *id, const QByteArray &frame,
                   const QString &device = kPhone);
@@ -355,6 +358,7 @@ private:
     // By characteristic.
     QMap<QString, QList<QJsonObject>> m_heard;
     int m_largestFrame = 0;
+    QList<int> m_holds;
 };
 
 void TestSyncService::initTestCase()
@@ -411,7 +415,7 @@ void TestSyncService::cleanup()
 }
 
 void TestSyncService::start(const QString &reason, int afterCompletionMs,
-                            bool opened)
+                            bool opened, bool live)
 {
     m_service.reset();
     m_service.reset(new SyncService(QDBusConnection::sessionBus(),
@@ -424,6 +428,10 @@ void TestSyncService::start(const QString &reason, int afterCompletionMs,
     terms.reason = reason;
     terms.battery = 70;
     terms.opened = opened;
+    terms.live = live;
+    m_holds.clear();
+    connect(m_service.get(), &SyncService::hold, this,
+            [this](int ms) { m_holds << ms; });
     m_service->start(terms);
 }
 
@@ -477,7 +485,7 @@ void TestSyncService::onValue(const QDBusMessage &message)
 
 void TestSyncService::testPublishesBothServices()
 {
-    start();
+    start(QStringLiteral("pairing"));
     QTRY_COMPARE(m_bluez->advertisements.size(), 2);
     QCOMPARE(m_bluez->set, QStringList());
     QCOMPARE(m_bluez->characteristics.size(), 5);
@@ -532,7 +540,7 @@ void TestSyncService::testBluetoothAloneNeedsAKnownPhone()
     start(QStringLiteral("bluetooth"));
     QTRY_COMPARE(m_finished->count(), 1);
     QCOMPARE(m_finished->first(),
-             (QVariantList{QStringLiteral("no_phone"), false}));
+             (QVariantList{QStringLiteral("no_phone"), QStringList()}));
     QVERIFY(!m_bluez->calls.contains(QStringLiteral("RegisterApplication")));
 
     SyncState(m_dir->filePath("state.json"))
@@ -545,7 +553,7 @@ void TestSyncService::testBluetoothAloneNeedsAKnownPhone()
     start(QStringLiteral("bluetooth"));
     QTRY_COMPARE(m_finished->count(), 1);
     QCOMPARE(m_finished->first(),
-             (QVariantList{QStringLiteral("no_phone"), false}));
+             (QVariantList{QStringLiteral("no_phone"), QStringList()}));
 }
 
 void TestSyncService::testBothAppsAtOnce()
@@ -584,8 +592,8 @@ void TestSyncService::testBothAppsAtOnce()
     QCOMPARE(m_finished->count(), 0);
     say("a002", json("{'type':'sync_complete'}"));
     QTRY_COMPARE(m_finished->count(), 1);
-    QCOMPARE(m_finished->first(),
-             (QVariantList{QStringLiteral("synced"), true}));
+    QCOMPARE(m_finished->first().first().toString(), QStringLiteral("synced"));
+    QCOMPARE(m_finished->first().last().toStringList().size(), 2);
 
     // Next time the digest is known, and both being done ends it at once.
     m_bluez->advertisements.clear();
@@ -612,8 +620,9 @@ void TestSyncService::testPairingOnlyWhenAsked_data()
     const QStringList none;
     const QStringList on{QStringLiteral("Pairable on")};
     const QStringList off{QStringLiteral("Pairable off")};
-    QTest::newRow("sync now") << "manual" << true << false << on << off;
-    QTest::newRow("already") << "manual" << true << true << none << none;
+    QTest::newRow("pairing") << "pairing" << true << false << on << off;
+    QTest::newRow("already") << "pairing" << true << true << none << none;
+    QTest::newRow("sync now") << "manual" << true << true << off << on;
     QTest::newRow("schedule") << "scheduled" << true << true << off << on;
     // Headphones may be pairing just now.
     QTest::newRow("in use") << "scheduled" << false << true << none << none;
@@ -713,6 +722,95 @@ void TestSyncService::testBluezGoesAway()
     m_bluezBus.unregisterService(QStringLiteral("org.bluez"));
     QTRY_COMPARE(m_finished->count(), 1);
     QCOMPARE(m_finished->first().first().toString(), QStringLiteral("failed"));
+}
+
+void TestSyncService::testLiveGoesOn()
+{
+    start(QStringLiteral("instant"), 1, false, true);
+    QSignalSpy synced(m_service.get(), &SyncService::synced);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 1);
+    QVERIFY(m_bluez->set.isEmpty());
+    m_bluez->setConnected(kPhone, true);
+    say("b002", json("{'type':'hello','v':1}"));
+    QTRY_COMPARE(m_heard.value("b003").size(), 1);
+    QVERIFY(m_heard.value("b003").first()
+                .value(QStringLiteral("live")).toBool());
+    say("a002", json("{'type':'request_data','category':'hr'}"));
+    say("b002", json("{'type':'sync_complete'}"));
+    // The other app is still at it.
+    QCOMPARE(synced.count(), 0);
+    say("a002", json("{'type':'sync_complete'}"));
+    QCOMPARE(synced.count(), 1);
+    QCOMPARE(m_holds, (QList<int>{30000}));
+
+    // Later sets need no new hello, and vibrate like the first.
+    for (const char *id : {"1", "2"}) {
+        m_heard.clear();
+        m_holds.clear();
+        say("b002", {{QStringLiteral("type"), QStringLiteral("notifications")},
+                     {QStringLiteral("digest"), QLatin1String(id)},
+                     {QStringLiteral("items"), QJsonArray{QJsonObject{
+                         {QStringLiteral("id"), QLatin1String(id)},
+                         {QStringLiteral("app"), QStringLiteral("A")},
+                         {QStringLiteral("title"), QLatin1String(id)},
+                         {QStringLiteral("text"), QStringLiteral("x")}}}}});
+        QTRY_COMPARE(m_lipstick->titles(), QStringList{QLatin1String(id)});
+        QTRY_COMPARE(m_heard.value("b003").size(), 1);
+        QCOMPARE(m_lipstick->vibrating(), 1);
+        say("b002", json("{'type':'sync_complete'}"));
+        // All that powerd hears of it.
+        QCOMPARE(m_holds, (QList<int>{30000}));
+        QTRY_COMPARE(m_heard.value("b003").size(), 2);
+    }
+    QCOMPARE(synced.count(), 3);
+
+    m_heard.clear();
+    m_service->announceHealthData();
+    QTRY_COMPARE(m_heard.value("a002").size(), 1);
+    QCOMPARE(m_heard.value("a002").first(),
+             json("{'type':'data_changed'}"));
+
+    // Away, and nobody to tell.
+    m_heard.clear();
+    m_bluez->setConnected(kPhone, false);
+    QTest::qWait(100);
+    m_service->announceHealthData();
+    // Back at once to set the clock. It has nothing new.
+    m_lipstick->calls.clear();
+    m_bluez->setConnected(kPhone, true);
+    say("b002", json("{'type':'hello','v':1}"));
+    QTRY_COMPARE(m_heard.value("b003").size(), 1);
+    QCOMPARE(m_heard.value("b003").first()
+                 .value(QStringLiteral("digests")).toObject(),
+             json("{'notifications':'2'}"));
+    say("b002", json("{'type':'sync_complete'}"));
+    QVERIFY(m_lipstick->calls.isEmpty());
+    QVERIFY(!m_heard.contains("a002"));
+    QCOMPARE(m_finished->count(), 0);
+    m_service->stop();
+    QTRY_COMPARE(m_finished->count(), 1);
+    QVERIFY(m_bluez->calls.contains(QStringLiteral("Disconnect")));
+}
+
+void TestSyncService::testPairingEndsWithTheFirstApp()
+{
+    // Instant follows, so the phone is told to stay, and let go of.
+    start(QStringLiteral("pairing"), 20000, false, true);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    for (const QVariantMap &advertisement : qAsConst(m_bluez->advertisements))
+        QCOMPARE(advertisement.value(QStringLiteral("LocalName")).toString(),
+                 QSysInfo::machineHostName().left(29));
+    say("b002", json("{'type':'hello','v':1}"));
+    QTRY_COMPARE(m_heard.value("b003").size(), 1);
+    QVERIFY(m_heard.value("b003").first()
+                .value(QStringLiteral("live")).toBool());
+    say("b002", json("{'type':'sync_complete'}"));
+    QTRY_COMPARE(m_finished->count(), 1);
+    QCOMPARE(m_finished->first(),
+             (QVariantList{QStringLiteral("synced"),
+                           QStringList{QStringLiteral("link")}}));
+    QVERIFY(m_bluez->calls.contains(QStringLiteral("Disconnect")));
+    QVERIFY(m_holds.isEmpty());
 }
 
 bool TestSyncService::showSnapshot(const QJsonArray &items)

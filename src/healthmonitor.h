@@ -148,6 +148,8 @@ signals:
 
     // Emitted when new health data is available (for UI refresh)
     void healthDataUpdated(const QString &metric);
+    // Samples reached the store.
+    void samplesStored();
     void settingsChanged(const HealthSettings &settings);
 
 public slots:

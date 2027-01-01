@@ -20,12 +20,16 @@ class QSocketNotifier;
 // start time. Every interval divides the day evenly, so the radio comes on at
 // the start time and at each interval from it, every day. The alarm is a
 // wall-clock one that wakes the system from suspend.
+//
+// Bluetooth can be INSTANT instead: no alarm at all, PhoneSync stays connected.
 class RadioSyncScheduler : public QObject
 {
     Q_OBJECT
     Q_DISABLE_COPY(RadioSyncScheduler)
 
 public:
+    static constexpr int INSTANT = -1;
+
     struct Schedule {
         // Zero means off.
         int intervalMinutes = 0;
@@ -51,6 +55,8 @@ public:
 
     void setStarter(Starter starter);
     void setClock(Clock clock);
+    // Accept INSTANT for Bluetooth. To be called before start().
+    void setInstantAllowed() { m_instantAllowed = true; }
     // Arms the alarm for the schedules read from the state file.
     void start();
     // The clock or the time zone changed: work the fire times out again.
@@ -74,6 +80,7 @@ private:
         QString result;
     };
 
+    bool isAllowed(const QString &radio, const Schedule &schedule) const;
     void load();
     bool save() const;
     void arm();
@@ -85,6 +92,7 @@ private:
     QString m_statePath;
     Starter m_starter;
     Clock m_clock;
+    bool m_instantAllowed = false;
     QMap<QString, Schedule> m_schedules;
     QMap<QString, qint64> m_nextMs;
     QMap<QString, Outcome> m_lastOutcome;

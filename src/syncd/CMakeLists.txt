@@ -44,8 +44,10 @@ if(KF5CalendarCore_FOUND AND MKCAL_FOUND AND TIMED_FOUND)
     target_link_libraries(syncd-calendar PUBLIC
         Qt5::Core ${MKCAL_LIBRARIES} KF5::CalendarCore)
 
-    add_executable(bolide-syncd main.cpp systemclock.cpp systemclock.h)
-    target_include_directories(bolide-syncd PRIVATE ${TIMED_INCLUDE_DIRS})
+    add_executable(bolide-syncd main.cpp systemclock.cpp systemclock.h
+        ../unixsignalnotifier.cpp ../unixsignalnotifier.h)
+    target_include_directories(bolide-syncd PRIVATE
+        ${CMAKE_SOURCE_DIR}/src ${TIMED_INCLUDE_DIRS})
     target_link_libraries(bolide-syncd PRIVATE
         syncd-core syncd-calendar ${TIMED_LIBRARIES})
     install(TARGETS bolide-syncd DESTINATION ${CMAKE_INSTALL_BINDIR})

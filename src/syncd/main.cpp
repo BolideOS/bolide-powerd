@@ -9,13 +9,15 @@
 #include "powerdclient.h"
 #include "syncservice.h"
 #include "systemclock.h"
+#include "unixsignalnotifier.h"
 
 #include <QCoreApplication>
 #include <QDebug>
 #include <QStandardPaths>
 
 // Runs for one sync with the phone. powerd starts it once Bluetooth is up and
-// hears from it when Bluetooth is no longer needed.
+// hears from it when Bluetooth is no longer needed; it ends an instant sync
+// itself.
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -36,9 +38,24 @@ int main(int argc, char **argv)
     service.link().setSink(QStringLiteral("contacts"), &contacts);
 
     QObject::connect(&service, &SyncService::finished, &powerd,
-                     [&powerd](const QString &result, bool phoneKnown) {
-        powerd.finish(result, phoneKnown, [] { QCoreApplication::quit(); });
+                     [&powerd](const QString &result, const QStringList &apps) {
+        powerd.finish(result, apps, [] { QCoreApplication::quit(); });
     });
+    QObject::connect(&service, &SyncService::synced, &powerd,
+                     [&powerd](const QStringList &apps) {
+        powerd.finish(QStringLiteral("synced"), apps, [] {});
+    });
+    QObject::connect(&service, &SyncService::hold, &powerd,
+                     [&powerd, &service](int ms) {
+        powerd.hold(ms, [&service](int battery) {
+            service.setBattery(battery);
+        });
+    });
+    QObject::connect(&powerd, &PowerdClient::healthChanged,
+                     &service, &SyncService::announceHealthData);
+    UnixSignalNotifier termination;
+    QObject::connect(&termination, &UnixSignalNotifier::shutdownRequested,
+                     &service, &SyncService::stop);
     powerd.begin([&service](const PowerdClient::Terms *terms) {
         if (terms)
             service.start(*terms);

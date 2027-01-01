@@ -68,14 +68,21 @@ void MicrocoreChannel::receiveData(const QJsonObject &message)
 
 QByteArray MicrocoreChannel::watchState() const
 {
-    return QJsonDocument(QJsonObject{
+    QJsonObject state{
         {QStringLiteral("bat"), m_battery},
         // The phone app expects the key but shows nothing for it.
         {QStringLiteral("uptime"),
          static_cast<double>(QDateTime::currentSecsSinceEpoch())},
         {QStringLiteral("pending"),
-         QJsonObject{{QStringLiteral("hr"), 0}}}})
-        .toJson(QJsonDocument::Compact);
+         QJsonObject{{QStringLiteral("hr"), 0}}}};
+    if (m_live)
+        state.insert(QStringLiteral("live"), true);
+    return QJsonDocument(state).toJson(QJsonDocument::Compact);
+}
+
+void MicrocoreChannel::announceData()
+{
+    emit sendControl({{kType, QStringLiteral("data_changed")}});
 }
 
 void MicrocoreChannel::reset()

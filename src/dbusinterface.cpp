@@ -688,9 +688,12 @@ void DBusInterface::setPhoneSync(PhoneSync *sync, PhoneHealth *health)
 {
     m_phoneSync = sync;
     m_phoneHealth = health;
-    if (m_phoneSync)
+    if (m_phoneSync) {
         connect(m_phoneSync, &PhoneSync::changed,
                 this, &DBusInterface::PhoneSyncChanged);
+        connect(m_phoneSync, &PhoneSync::healthChanged,
+                this, &DBusInterface::PhoneHealthChanged);
+    }
 }
 
 void DBusInterface::onProfileManagerActiveProfileChanged(const QString &id, const QString &name)
@@ -1246,6 +1249,12 @@ QString DBusInterface::SyncNow()
                        : QStringLiteral("failed");
 }
 
+QString DBusInterface::PairPhone()
+{
+    return m_phoneSync ? m_phoneSync->request(QStringLiteral("pairing"))
+                       : QStringLiteral("failed");
+}
+
 QString DBusInterface::GetPhoneSyncState()
 {
     return compactJson(m_phoneSync ? m_phoneSync->toJson() : QJsonObject());
@@ -1263,10 +1272,18 @@ QString DBusInterface::BeginPhoneSync()
     return compactJson(terms);
 }
 
-void DBusInterface::FinishPhoneSync(const QString &result, bool phoneKnown)
+void DBusInterface::FinishPhoneSync(const QString &result,
+                                    const QStringList &apps)
 {
     if (servesPhoneSync())
-        m_phoneSync->finish(requestCaller(), result, phoneKnown);
+        m_phoneSync->finish(requestCaller(), result, apps);
+}
+
+int DBusInterface::HoldPhoneSync(int ms)
+{
+    if (servesPhoneSync())
+        m_phoneSync->hold(ms);
+    return m_batteryMonitor->level();
 }
 
 QString DBusInterface::RequestPhoneHealth(const QString &category,

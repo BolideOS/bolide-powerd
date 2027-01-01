@@ -13,6 +13,7 @@ private slots:
     void testNextFireIsOffWithoutAValidSchedule();
     void testNextFireSurvivesClockChanges();
     void testSettingsAreCheckedAndSurviveARestart();
+    void testInstantIsForBluetoothWhereAllowed();
     void testAFailedSaveChangesNothing();
     void testFiringStartsOnlyTheDueRadioAndMovesOn();
     void testRescheduleFollowsTheTimeZone();
@@ -228,6 +229,34 @@ void TestRadioSyncScheduler::testSettingsAreCheckedAndSurviveARestart()
         broken.start();
         QVERIFY(!broken.schedule(QStringLiteral("bluetooth")).enabled());
     }
+}
+
+void TestRadioSyncScheduler::testInstantIsForBluetoothWhereAllowed()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath("radio-sync.json");
+    const int instant = RadioSyncScheduler::INSTANT;
+    {
+        RadioSyncScheduler plain(path);
+        QVERIFY(!plain.setSchedule("bluetooth", instant, 0));
+    }
+    {
+        RadioSyncScheduler scheduler(path);
+        scheduler.setInstantAllowed();
+        scheduler.start();
+        QVERIFY(!scheduler.setSchedule("wifi", instant, 0));
+        QVERIFY(!scheduler.setSchedule("bluetooth", -2, 0));
+        QVERIFY(scheduler.setSchedule("bluetooth", instant, 90));
+        QVERIFY(!scheduler.diagnostics().value("armed").toBool());
+    }
+    RadioSyncScheduler scheduler(path);
+    scheduler.setInstantAllowed();
+    scheduler.start();
+    const QJsonObject entry =
+        scheduler.toJson().value("bluetooth").toObject();
+    QCOMPARE(entry.value("interval_minutes").toInt(), instant);
+    QCOMPARE(entry.value("start_minute").toInt(), 90);
+    QCOMPARE(entry.value("next_fire").toInt(), -1);
 }
 
 void TestRadioSyncScheduler::testAFailedSaveChangesNothing()

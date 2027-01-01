@@ -1303,7 +1303,7 @@ and `to_ms` moves on by a millisecond.
 
 `bolide-syncd` syncs with the phone over Bluetooth LE. It runs only while a
 sync may happen: powerd starts it once Bluetooth is up, for the schedule, for
-`SyncNow`, or when the user turns Bluetooth on and a phone has synced before.
+`SyncNow` or `PairPhone`, or when the user turns Bluetooth on and a phone has synced before.
 Headphones alone never start it. The schedule works in every profile. While a
 sync runs, powerd holds the `sync` lifecycle demand, which brings back or keeps
 the user's session with the display as it is; afterwards Week idle returns. The
@@ -1325,8 +1325,9 @@ It offers two GATT services through BlueZ, for two independent phone apps:
   again. `hello` also sets the clock and the time zone.
 
 Both need a paired, encrypted connection, and each UUID has an advertisement of
-its own because two do not fit in one. A new phone pairs while "Sync now" is
-running. Writes need a response: where BlueZ 5.79 may take writes without one, it
+its own because two do not fit in one. A new phone pairs only after
+`PairPhone`, which keeps the watch open for it for 5 minutes, shows it under its
+host name and ends 2 s after an app has synced. It works without any polling. Writes need a response: where BlueZ 5.79 may take writes without one, it
 never answers the others. The first phone to write is the only one served until
 the sync ends, and no health data is sent while another phone is connected.
 
@@ -1334,6 +1335,42 @@ A sync ends 2 s after every app that has synced before is done, 20 s after the
 last one when another may still come, after 2 minutes of silence, or after 10
 minutes. Its results are `synced`, `incomplete` (an app that began is not done),
 `no_phone` and `failed`.
+
+### Instant
+
+With a Bluetooth `interval_minutes` of -1 there is one sync without an end.
+Bluetooth is then on as the user's own request, and its idle shutdown is off.
+`hello_ack` and the state of `a001` say `"live": true`, which asks the phone to
+stay connected: SilentPulse sends each set that changes, ended by
+`sync_complete` as always, and Microcore syncs when it hears
+`{"type":"data_changed"}` on `a002`. powerd causes that right after a workout,
+and otherwise when health samples are stored, at most every 15 minutes.
+
+powerd decides everything about power. The sync is paused in airplane mode and
+while the user's Bluetooth request is off, whether by hand or by the off
+schedule, and goes on once that is over. If `bolide-syncd` or Bluetooth fails, it
+starts again after 5 s, then 10 s and so on up to 15 minutes. `SyncNow` and
+`PairPhone` interrupt it for a sync of their own, in which the phone is told
+`live` as well so that it comes back. When instant is switched off,
+`bolide-syncd` disconnects the phone, and Bluetooth goes off through the idle
+shutdown.
+
+The watch suspends while it is connected. Waking it is up to the controller and
+the kernel; then `bolide-syncd` calls `HoldPhoneSync` once for a batch, which
+takes a timed wake lock and the `sync` demand for 30 s (10 s after a connection or
+`data_changed`), and `FinishPhoneSync("synced")` cuts that to 2 s. What runs
+besides, with nothing going on:
+
+- `bolide-syncd`: no timer at all. While the user's session is not up, showing
+  notifications is tried again every second for up to 15 s.
+- powerd: no timer either. One ends each hold, and one waits before a restart.
+- kernel: a timer every 2 s while the watch is awake, for the advertisement; it does
+  not wake the watch. One advertisement is enough here, as phones that know the
+  watch look for its address. BlueZ leaves the interval at the kernel's 1.28 s.
+
+BlueZ has no way for a peripheral to ask for a connection interval or a latency,
+and the kernel asks only when the one it gets is outside 50 to 70 ms. The phone
+app has to choose a low-power connection once it has nothing to send.
 
 Notifications go to lipstick, at most one of them vibrates, and those dismissed
 on the watch stay away. Events go to a read-only calendar of their own, "Phone".
@@ -1582,8 +1619,8 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `RenewWakeLease` | `leaseId, ttlMs` | JSON result string | Extend a wake lease to `now + ttlMs` |
 | `ReleaseWakeLease` | `leaseId` | JSON result string | Release a wake lease |
 | `GetWakeLeaseState` | none | JSON string | Whether wake leases exist and each lease's expiry |
-| `GetRadioSyncSchedule` | none | JSON string | Scheduled radio sync per radio (`bluetooth`, `wifi`): `interval_minutes` (0 = off), `start_minute` of the day, and the `next_fire` epoch second (-1 when off) |
-| `SetRadioSyncSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Turn the radio on at the start time and every 30 min, 1, 2, 4, 6, 8, 12 or 24 h after it. Bluetooth goes off when the [phone sync](#phone-sync) is done, Wi-Fi through the 2 minute idle shutdown; 0 switches the schedule off |
+| `GetRadioSyncSchedule` | none | JSON string | Scheduled radio sync per radio (`bluetooth`, `wifi`): `interval_minutes` (0 = off, -1 = [instant](#instant)), `start_minute` of the day, and the `next_fire` epoch second (-1 when off) |
+| `SetRadioSyncSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Turn the radio on at the start time and every 30 min, 1, 2, 4, 6, 8, 12 or 24 h after it. Bluetooth goes off when the [phone sync](#phone-sync) is done, Wi-Fi through the 2 minute idle shutdown; 0 switches the schedule off, -1 (Bluetooth only) is [instant](#instant) |
 | `GetRadioOffSchedule` | none | JSON string | Scheduled radio *off* nudge per radio (`bluetooth`, `wifi`): same `interval_minutes`/`start_minute`/`next_fire` shape as the sync schedule, reusing the identical `RadioSyncScheduler` mechanism (one-shot `CLOCK_REALTIME_ALARM` timers, no polling) for the opposite direction |
 | `SetRadioOffSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Switch the radio off at the start time and every interval after it (e.g. "Bluetooth off from 23:00, every 8 h"); this is a nudge, not a lock — the user, a profile, or the sync schedule can still switch the radio back on inside the window; 0 switches the schedule off |
 | `GetBandSchedule` | none | JSON string | Bedtime Power Saver (BAND) policy, state, vetoes and the last entry; see [Bedtime Power Saver](#bedtime-power-saver-band-schedule) |
@@ -1591,8 +1628,9 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `EnterBand` | `reason: string` | JSON string | Manual entry (`"manual"` or `"manual:<seconds>"`); runs the same vetoes, works while the schedule is disabled, never bypasses a veto. `"idle[:<seconds>]"` is for a button on a lit screen (Settings' **Start now**): when `display_on` is the only veto, it turns the panel off and enters once it reports off, dropping the request after 10 s; the reply detail is then `waiting_display_off`. Returns `{"ok":bool,"detail":"..."}` |
 | `CancelBand` | none | bool | Remove a pending request file and stop an entry that is not committed yet; false when there was nothing to cancel |
 | `SyncNow` | none | string | Turn Bluetooth on for a [phone sync](#phone-sync): `started`, `already_on`, `running`, `airplane` or `failed` |
-| `GetPhoneSyncState` | none | JSON string | `{active, phone_known, last_result, last_ms, last_synced_ms}`; `PhoneSyncChanged` follows it |
-| `BeginPhoneSync`, `FinishPhoneSync`, `RequestPhoneHealth`, `AcknowledgePhoneHealth` | see the XML | | For `bolide-syncd` only |
+| `PairPhone` | none | string | The same, and a new phone can pair; ends any other sync first. Same answers |
+| `GetPhoneSyncState` | none | JSON string | `{active, paused, airplane, pairing, name, phone_known, apps, last_result, last_ms, last_synced_ms}`; `apps` are those that have completed a sync (`link` is SilentPulse, `microcore`); `PhoneSyncChanged` follows it |
+| `BeginPhoneSync`, `FinishPhoneSync`, `HoldPhoneSync`, `RequestPhoneHealth`, `AcknowledgePhoneHealth` | see the XML | | For `bolide-syncd` only |
 | `GetHeartRateStrap` | none | JSON string | The saved Bluetooth heart rate strap and its state; `{}` without the feature; see [Bluetooth heart rate strap](#bluetooth-heart-rate-strap) |
 | `SetHeartRateStrap` | `address: string, name: string` | bool | Save the strap to use in workouts and check it. An empty address forgets it. An invalid address returns false and changes nothing |
 | `CheckHeartRateStrap` | none | bool | Look for the saved strap for up to a minute and show its reading; false without a saved strap |

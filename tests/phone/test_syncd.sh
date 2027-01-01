@@ -46,6 +46,7 @@ sync_once()
     # shellcheck disable=SC2086
     python3 "$HERE/phone_sim.py" --now-ms "$NOW" $arguments \
         > "$TMP/$name.log" 2>&1 || fail "$name: $(cat "$TMP/$name.log")"
+    [ -z "${SYNCD_TEST_LIVE:-}" ] || kill -TERM "$syncd"
     wait "$syncd" || fail "$name: bolide-syncd ended with an error"
     wait "$fake"
     echo "--- $name"
@@ -70,7 +71,8 @@ events()
 }
 
 sync_once first "--set full" "$@"
-expect first 'log["finished"] == ["synced", True]'
+expect first 'log["finished"][0] == "synced"
+    and sorted(log["finished"][1]) == ["link", "microcore"]'
 expect first 'log["shown"] == 50 and log["vibrations"] == 1'
 expect first 'sorted(log["advertised"]) == ["a001", "b001"]'
 expect first 'all("encrypt" in f for flags in log["flags"].values()
@@ -92,6 +94,13 @@ sync_once smaller "--only link" "$@"
 [ "$(events)" = 3 ] || fail "events: $(events)"
 sync_once empty "--set empty --only link" "$@"
 [ "$(events)" = 0 ] || fail "events: $(events)"
+
+# An instant sync goes on until powerd stops it, and lets go of the phone.
+export SYNCD_TEST_LIVE=1
+sync_once live "--set full" "$@"
+unset SYNCD_TEST_LIVE
+expect live 'log["finished"][0] == "incomplete" and log["set"] == []'
+expect live 'log["holds"][0] == 30000 and log["disconnects"] == 1'
 
 # No message text or names in the log.
 for name in "Test " "Not bold" +1000; do

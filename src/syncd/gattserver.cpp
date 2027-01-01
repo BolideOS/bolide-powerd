@@ -105,7 +105,7 @@ void GattServer::addService(const QString &uuid)
     const QString path =
         QStringLiteral("%1/advertisement%2").arg(kRoot).arg(index);
     auto *object = new QObject(this);
-    new AdvertisementAdaptor(uuid, object);
+    new AdvertisementAdaptor(uuid, this, object);
     m_bus.registerObject(path, object);
     m_advertisements.append(path);
 }

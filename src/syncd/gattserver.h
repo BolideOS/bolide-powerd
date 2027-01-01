@@ -89,6 +89,10 @@ public:
                                           const QStringList &flags);
 
     QString rootPath() const;
+    // Shown where a phone is chosen. To be set before the advertisements are
+    // registered.
+    void setAdvertisedName(const QString &name) { m_name = name; }
+    QString advertisedName() const { return m_name; }
     QStringList advertisementPaths() const { return m_advertisements; }
     BluezObjects objects() const;
 
@@ -102,6 +106,7 @@ private:
     QDBusConnection m_bus;
     QList<Service> m_services;
     QStringList m_advertisements;
+    QString m_name;
 };
 
 #endif // GATTSERVER_H

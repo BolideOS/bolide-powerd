@@ -548,6 +548,10 @@ void TestSyncProtocol::testMicrocoreRequestsAndAcks()
     channel.setBattery(55);
     const QJsonObject state =
         QJsonDocument::fromJson(channel.watchState()).object();
+    QVERIFY(!state.contains(QStringLiteral("live")));
+    channel.setLive(true);
+    QVERIFY(QJsonDocument::fromJson(channel.watchState()).object()
+                .value(QStringLiteral("live")).toBool());
     QCOMPARE(state.value(QStringLiteral("bat")).toInt(), 55);
 }
 

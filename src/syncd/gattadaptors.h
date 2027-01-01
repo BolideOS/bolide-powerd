@@ -62,23 +62,30 @@ class AdvertisementAdaptor : public QDBusAbstractAdaptor
     Q_CLASSINFO("D-Bus Interface", "org.bluez.LEAdvertisement1")
     Q_PROPERTY(QString Type READ type)
     Q_PROPERTY(QStringList ServiceUUIDs READ serviceUuids)
+    Q_PROPERTY(QString LocalName READ localName)
     Q_PROPERTY(bool Discoverable READ discoverable)
 
 public:
-    AdvertisementAdaptor(const QString &uuid, QObject *parent)
+    AdvertisementAdaptor(const QString &uuid, const GattServer *server,
+                         QObject *parent)
         : QDBusAbstractAdaptor(parent)
+        , m_server(server)
         , m_uuid(uuid)
     {
     }
 
     QString type() const { return QStringLiteral("peripheral"); }
     QStringList serviceUuids() const { return {m_uuid}; }
+    // It goes in the scan response, which holds 29 bytes of it. BlueZ leaves
+    // out an empty one.
+    QString localName() const { return m_server->advertisedName().left(29); }
     bool discoverable() const { return true; }
 
 public Q_SLOTS:
     void Release() {}
 
 private:
+    const GattServer *m_server;
     QString m_uuid;
 };
 
