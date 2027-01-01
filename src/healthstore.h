@@ -180,7 +180,7 @@ public:
 
 private:
     bool createTables();
-    bool findCompleteSteps();
+    bool findCompleteSteps(bool again);
     bool noteUnsentSamples(const QVector<Sample> &samples);
     bool runUpdate(const char *sql,
                    const std::function<void(sqlite3_stmt *)> &bind);

@@ -42,6 +42,7 @@ private slots:
     void testStepsFollowTheTimeZone();
     void testPruningLeavesWholeDays();
     void testUpgradeOfThePreviousVersion();
+    void testAnOlderVersionRanInBetween();
     void testPruningIsAllOrNothing();
 
 private:
@@ -812,6 +813,73 @@ void TestPhoneHealth::testUpgradeOfThePreviousVersion()
     fresh.close();
     PhoneHealth freshHealth(&fresh);
     QCOMPARE(takeSteps(freshHealth), (Totals{{day(1), 3}, {day(0), 0}}));
+}
+
+// An older powerd was installed over this one, and then this one again.
+void TestPhoneHealth::testAnOlderVersionRanInBetween()
+{
+    const QString path = m_tempDir.path() + QStringLiteral("/older-between.db");
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const auto run = [&path](const QByteArray &sql) {
+        sqlite3 *db = nullptr;
+        const bool ok =
+            sqlite3_open(path.toUtf8().constData(), &db) == SQLITE_OK &&
+            sqlite3_exec(db, sql.constData(), nullptr, nullptr, nullptr) ==
+                SQLITE_OK;
+        sqlite3_close(db);
+        return ok;
+    };
+    HealthStore store(path);
+    QVERIFY(store.open());
+    QVERIFY(store.writeSamples({row("steps", at(9, 8), 9),
+                                row("steps", at(6, 8), 10),
+                                row("steps", at(6, 20), 20),
+                                row("steps", at(5, 8), 100),
+                                row("steps", at(1, 8), 200),
+                                row("hr", at(1, 8), 60)}));
+    QVERIFY(store.pruneOlderThan(7));
+    QVERIFY(store.saveWorkoutState(
+        workout(QStringLiteral("known"), at(1, 9), at(1, 9))));
+    PhoneHealth health(&store);
+    QCOMPARE(takeSteps(health).value(day(6)), 30);
+    qint64 hrMark = 0, workoutMark = 0;
+    QCOMPARE(sync(health, "hr", hrMark).size(), 1);
+    QCOMPARE(sync(health, "workout_sessions", workoutMark).size(), 1);
+    QCOMPARE(sync(health, "hr", hrMark).size(), 0);
+
+    // It stores behind the marks without a note, and prunes to the minute.
+    store.close();
+    QVERIFY(run("CREATE TABLE kept AS SELECT * FROM phone_unsent"));
+    QVERIFY(store.open());
+    QVERIFY(store.writeSamples({row("steps", at(3, 8), 50),
+                                row("hr", at(2, 8), 61)}));
+    QVERIFY(store.saveWorkoutState(
+        workout(QStringLiteral("between"), at(2, 9), at(2, 9))));
+    store.close();
+    QVERIFY(run("DELETE FROM phone_unsent;"
+                "INSERT INTO phone_unsent SELECT * FROM kept;"
+                "DROP TABLE kept;"
+                "CREATE TABLE sync_backfill (category TEXT PRIMARY KEY,"
+                " from_ms INTEGER NOT NULL, noted_ms INTEGER NOT NULL);"
+                "DELETE FROM health_samples WHERE ts < " +
+                QByteArray::number(at(6, 12))));
+
+    QVERIFY(store.open());
+    const Totals totals = takeSteps(health, nowMs);
+    // Cut, so the phone keeps the total it has.
+    QVERIFY(!totals.contains(day(6)));
+    QCOMPARE(totals.value(day(5)), 100);
+    QCOMPARE(totals.value(day(3)), 50);
+    QCOMPARE(totals.value(day(1)), 200);
+    QCOMPARE(sync(health, "hr", hrMark).size(), 2);
+    QCOMPARE(sync(health, "workout_sessions", workoutMark).size(), 2);
+
+    // Only once.
+    store.close();
+    QVERIFY(store.open());
+    QCOMPARE(sync(health, "hr", hrMark).size(), 0);
+    QCOMPARE(sync(health, "workout_sessions", workoutMark).size(), 0);
+    QCOMPARE(takeSteps(health, nowMs), (Totals{{day(0), 0}}));
 }
 
 void TestPhoneHealth::testPruningIsAllOrNothing()

@@ -1297,7 +1297,8 @@ stored for the same one the last counts, on the watch and on the phone.
 Every entry of `data_steps` is the complete total of that local day so far, 0
 included, and replaces what the phone had. A day that pruning may have cut is never
 sent; after an update from a version that did not note this, that is the oldest
-one. After a change of the time zone all
+one. If such a version ran in between, everything is sent once more, as it did not
+note what it stored either. After a change of the time zone all
 days are sent again. Workouts go out in the order they were stored, oldest first;
 where several stored at once do not fit one reply, `to_ms` moves on by a
 millisecond. The watch keeps the time and id of the last acknowledged one in the
