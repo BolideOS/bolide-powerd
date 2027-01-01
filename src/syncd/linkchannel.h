@@ -1,0 +1,77 @@
+/*
+ * Copyright (C) 2026 BolideOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#ifndef LINKCHANNEL_H
+#define LINKCHANNEL_H
+
+#include "snapshotsink.h"
+
+#include <QJsonObject>
+#include <QMap>
+#include <QObject>
+#include <QQueue>
+#include <functional>
+
+class SyncState;
+
+// Version 1 of the link protocol: SilentPulse sends complete sets
+// (notifications, calendar, contacts), each with a digest. The digest is kept
+// once the set is stored and named in hello_ack, so the phone can skip a set
+// the watch already has.
+class LinkChannel : public QObject
+{
+    Q_OBJECT
+    Q_DISABLE_COPY(LinkChannel)
+
+public:
+    using SetClock = std::function<void(qint64 timeMs, const QString &zone)>;
+
+    LinkChannel(SyncState *state, const QString &watchName,
+                QObject *parent = nullptr);
+
+    // The sink stays with the caller.
+    void setSink(const QString &set, SnapshotSink *sink);
+    void setClock(SetClock setClock) { m_setClock = std::move(setClock); }
+    void setBattery(int percent) { m_battery = percent; }
+
+    void receive(const QJsonObject &message);
+    // The phone is gone: forget everything that was not complete.
+    void reset();
+
+signals:
+    void send(const QJsonObject &message);
+    void completed();
+
+private:
+    struct Incoming {
+        QString digest;
+        int pages = 0;
+        int nextPage = 0;
+        QJsonArray items;
+    };
+
+    void handleNext();
+    void handle(const QString &type, const QJsonObject &message);
+    void handleHello(const QJsonObject &message);
+    void handleSet(const QString &set, const QJsonObject &message);
+    void store(const QString &set, const Incoming &incoming);
+    void sendAck(const QString &of, const QString &digest,
+                 const QString &error = QString());
+
+    SyncState *m_state;
+    QString m_watchName;
+    int m_battery = -1;
+    SetClock m_setClock;
+    QMap<QString, SnapshotSink *> m_sinks;
+
+    bool m_greeted = false;
+    QMap<QString, Incoming> m_incoming;
+    // Messages wait here while a set is being stored.
+    QQueue<QJsonObject> m_queue;
+    bool m_storing = false;
+    quint64 m_session = 0;
+};
+
+#endif // LINKCHANNEL_H

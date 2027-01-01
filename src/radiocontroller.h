@@ -46,6 +46,9 @@ public:
     // "started", "already_on", "airplane" or "failed"; airplane mode keeps
     // the schedule from starting anything.
     QString startScheduledSync(const QString &radio);
+    // Switches the radio off again, but only if startScheduledSync switched it
+    // on and the user has not touched it since. Returns whether it did.
+    bool endScheduledSync(const QString &radio);
 
     // Airplane mode shuts Wi-Fi, Bluetooth and the modem down whatever the
     // profile or its sync schedule says, and keeps policy from starting them
@@ -70,8 +73,8 @@ signals:
     void radioError(const QString &radio, const QString &error);
     void syncTriggered();
     void syncWindowChanged(bool active);
-    // The idle shutdown switched the user's request for a radio ("bluetooth"
-    // or "wifi") off.
+    // The idle shutdown, or the end of a scheduled sync, switched the user's
+    // request for a radio ("bluetooth" or "wifi") off.
     void radioIdleShutdown(const QString &subsystem);
     // A scheduled sync switched the user's request for a radio on.
     void radioScheduledStart(const QString &subsystem);
@@ -122,6 +125,8 @@ private:
     bool m_neardAvailable;
     bool m_manualBleRequested;
     bool m_manualWifiRequested;
+    // The radios whose request came from a scheduled sync.
+    QSet<QString> m_scheduledOn;
     bool m_syncRequirementRequested;
     bool m_syncWindowActive;
     QString m_syncSubsystem;

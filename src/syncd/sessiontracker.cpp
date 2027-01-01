@@ -1,0 +1,73 @@
+/*
+ * Copyright (C) 2026 BolideOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#include "sessiontracker.h"
+
+SessionTracker::SessionTracker(const QSet<QString> &expected, QObject *parent)
+    : QObject(parent)
+    , m_expected(expected)
+{
+    m_idle.setSingleShot(true);
+    m_limit.setSingleShot(true);
+    connect(&m_idle, &QTimer::timeout, this, &SessionTracker::finish);
+    connect(&m_limit, &QTimer::timeout, this, &SessionTracker::finish);
+}
+
+void SessionTracker::start()
+{
+    m_limit.start(m_timing.limitMs);
+    restart();
+}
+
+void SessionTracker::noteConnection()
+{
+    restart();
+}
+
+void SessionTracker::noteDisconnection()
+{
+    m_busy.clear();
+    restart();
+}
+
+void SessionTracker::noteTraffic(const QString &channel)
+{
+    m_seen.insert(channel);
+    m_busy.insert(channel);
+    // An app that starts over is done only when it says so again.
+    m_completed.remove(channel);
+    restart();
+}
+
+void SessionTracker::noteCompleted(const QString &channel)
+{
+    m_seen.insert(channel);
+    m_busy.remove(channel);
+    m_completed.insert(channel);
+    m_synced = true;
+    restart();
+}
+
+void SessionTracker::restart()
+{
+    if (!m_limit.isActive())
+        return;
+    const QSet<QString> needed = m_expected + m_seen;
+    if (!m_synced || !m_busy.isEmpty())
+        m_idle.start(m_timing.silenceMs);
+    else if (!m_expected.isEmpty() && m_completed.contains(needed))
+        m_idle.start(m_timing.settleMs);
+    else
+        m_idle.start(m_timing.afterCompletionMs);
+}
+
+void SessionTracker::finish()
+{
+    m_idle.stop();
+    m_limit.stop();
+    emit finished(m_synced ? QStringLiteral("synced")
+                  : m_seen.isEmpty() ? QStringLiteral("no_phone")
+                                     : QStringLiteral("incomplete"));
+}

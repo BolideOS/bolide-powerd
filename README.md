@@ -1284,10 +1284,50 @@ Microcore data replies now include `category`, `range_id`, `from_ms`, `to_ms`,
 `category`, `range_id`, `to_ms` and `checksum`; powerd advances a category
 watermark only after all four fields exactly match a still-pending response.
 The phone can still use its own local cursor, but an arbitrary ISO `before`
-timestamp no longer advances the watch watermark. A transport failure, bad
+timestamp no longer advances the watch watermark. Every entry of `data_steps` is
+the complete total of that local day so far, for each day since the earlier of
+the watermark and the oldest row stored behind it, and replaces what the phone
+had. A capped `data_hr` page holds its last second completely. A transport failure, bad
 checksum, unknown range or DB write failure leaves the prior watermark intact.
 Workout history is exported from the same `workout_state` table as recent
 authoritative daemon-owned and imported sessions.
+
+## Phone sync
+
+`bolide-syncd` syncs with the phone over Bluetooth LE. It runs only while a
+sync may happen: powerd starts it once Bluetooth is up, for the schedule, for
+`SyncNow`, or when the user turns Bluetooth on and a phone has synced before.
+Headphones alone never start it. When it is done powerd turns Bluetooth off
+again, but only if the sync turned it on, nobody has asked for it since and no
+audio lease or heart rate strap uses it. Otherwise the idle shutdown does.
+
+It offers two GATT services through BlueZ, for two independent phone apps:
+
+- `a001`, Microcore: pulls health data (see above) and pushes its profile,
+  workouts and weather. powerd keeps the health data and the watermarks
+  (`PhoneHealth`); `bolide-syncd` only carries the messages.
+- `b001`, SilentPulse: sends complete sets of notifications, calendar events
+  and contacts, each with a digest. A set the watch has already is not sent
+  again. `hello` also sets the clock and the time zone.
+
+Both need a paired, encrypted connection, and each UUID has an advertisement of
+its own because two do not fit in one. A new phone pairs while "Sync now" is
+running.
+
+A sync ends 2 s after every app that has synced before is done, 20 s after the
+last one when another may still come, after 2 minutes of silence, or after 10
+minutes. Its results are `synced`, `incomplete`, `no_phone` and `failed`.
+
+Notifications go to lipstick, at most one of them vibrates, and those dismissed
+on the watch stay away. Events go to a read-only calendar of their own, "Phone".
+The rest is in `~/.local/share/bolide-syncd`, readable by the user only:
+`contacts.json` (`{v, contacts: [{name, numbers}]}`), `microcore-inbox/`,
+`state.json` and `seen.json`. powerd keeps the last result in
+`phone-sync.json`.
+
+Without a watch, `tests/phone/test_syncd.sh` runs the program against a fake
+BlueZ. `tests/phone/phone_sim.py` plays the phone from a computer with
+Bluetooth.
 
 ## Bluetooth heart rate strap
 
@@ -1526,13 +1566,16 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `ReleaseWakeLease` | `leaseId` | JSON result string | Release a wake lease |
 | `GetWakeLeaseState` | none | JSON string | Whether wake leases exist and each lease's expiry |
 | `GetRadioSyncSchedule` | none | JSON string | Scheduled radio sync per radio (`bluetooth`, `wifi`): `interval_minutes` (0 = off), `start_minute` of the day, and the `next_fire` epoch second (-1 when off) |
-| `SetRadioSyncSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Turn the radio on at the start time and every 30 min, 1, 2, 4, 8, 12 or 24 h after it, until the 2 minute idle shutdown turns it off again; 0 switches the schedule off |
+| `SetRadioSyncSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Turn the radio on at the start time and every 30 min, 1, 2, 4, 6, 8, 12 or 24 h after it. Bluetooth goes off when the [phone sync](#phone-sync) is done, Wi-Fi through the 2 minute idle shutdown; 0 switches the schedule off |
 | `GetRadioOffSchedule` | none | JSON string | Scheduled radio *off* nudge per radio (`bluetooth`, `wifi`): same `interval_minutes`/`start_minute`/`next_fire` shape as the sync schedule, reusing the identical `RadioSyncScheduler` mechanism (one-shot `CLOCK_REALTIME_ALARM` timers, no polling) for the opposite direction |
 | `SetRadioOffSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Switch the radio off at the start time and every interval after it (e.g. "Bluetooth off from 23:00, every 8 h"); this is a nudge, not a lock — the user, a profile, or the sync schedule can still switch the radio back on inside the window; 0 switches the schedule off |
 | `GetBandSchedule` | none | JSON string | Bedtime Power Saver (BAND) policy, state, vetoes and the last entry; see [Bedtime Power Saver](#bedtime-power-saver-band-schedule) |
 | `SetBandSchedule` | `json: string` | bool | Partial update of `enabled`, `bedtime_minute`, `wake_minute`, `min_battery_percent`, `heart_rate`; anything unknown or out of range returns false and changes nothing |
 | `EnterBand` | `reason: string` | JSON string | Manual entry (`"manual"` or `"manual:<seconds>"`); runs the same vetoes, works while the schedule is disabled, never bypasses a veto. `"idle[:<seconds>]"` is for a button on a lit screen (Settings' **Start now**): when `display_on` is the only veto, it turns the panel off and enters once it reports off, dropping the request after 10 s; the reply detail is then `waiting_display_off`. Returns `{"ok":bool,"detail":"..."}` |
 | `CancelBand` | none | bool | Remove a pending request file and stop an entry that is not committed yet; false when there was nothing to cancel |
+| `SyncNow` | none | string | Turn Bluetooth on for a [phone sync](#phone-sync): `started`, `already_on`, `running`, `airplane` or `failed` |
+| `GetPhoneSyncState` | none | JSON string | `{active, phone_known, last_result, last_ms, last_synced_ms}`; `PhoneSyncChanged` follows it |
+| `BeginPhoneSync`, `FinishPhoneSync`, `RequestPhoneHealth`, `AcknowledgePhoneHealth` | see the XML | | For `bolide-syncd` only |
 | `GetHeartRateStrap` | none | JSON string | The saved Bluetooth heart rate strap and its state; `{}` without the feature; see [Bluetooth heart rate strap](#bluetooth-heart-rate-strap) |
 | `SetHeartRateStrap` | `address: string, name: string` | bool | Save the strap to use in workouts and check it. An empty address forgets it. An invalid address returns false and changes nothing |
 | `CheckHeartRateStrap` | none | bool | Look for the saved strap for up to a minute and show its reading; false without a saved strap |

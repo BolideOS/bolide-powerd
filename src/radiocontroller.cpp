@@ -236,6 +236,7 @@ bool RadioController::setAirplaneMode(bool enabled)
         stopSyncSchedule();
         m_syncSubsystem.clear();
         applyAirplaneDenial();
+        m_scheduledOn.clear();
         if (m_manualBleRequested || m_manualWifiRequested) {
             m_manualBleRequested = false;
             m_manualWifiRequested = false;
@@ -267,6 +268,7 @@ bool RadioController::setBleState(bool enabled)
         m_lastSyncError = QStringLiteral("subsystem controller unavailable");
         return false;
     }
+    m_scheduledOn.remove(QStringLiteral("bluetooth"));
     m_manualBleRequested = enabled;
     m_bleIdle->sync(enabled);
     QSet<QString> requirements;
@@ -289,6 +291,7 @@ bool RadioController::setWifiState(bool enabled)
         m_lastSyncError = QStringLiteral("subsystem controller unavailable");
         return false;
     }
+    m_scheduledOn.remove(QStringLiteral("wifi"));
     m_manualWifiRequested = enabled;
     m_wifiIdle->sync(enabled);
     QSet<QString> requirements;
@@ -316,8 +319,19 @@ QString RadioController::startScheduledSync(const QString &radio)
         return QStringLiteral("already_on");
     if (!(ble ? setBleState(true) : setWifiState(true)))
         return QStringLiteral("failed");
+    m_scheduledOn.insert(radio);
     emit radioScheduledStart(radio);
     return QStringLiteral("started");
+}
+
+bool RadioController::endScheduledSync(const QString &radio)
+{
+    if (!m_scheduledOn.contains(radio))
+        return false;
+    const bool ble = radio == QLatin1String("bluetooth");
+    const bool ok = ble ? setBleState(false) : setWifiState(false);
+    emit radioIdleShutdown(radio);
+    return ok;
 }
 
 bool RadioController::setLteState(const QString &state)

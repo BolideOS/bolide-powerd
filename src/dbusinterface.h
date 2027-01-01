@@ -26,6 +26,8 @@ class RadioSyncScheduler;
 class BandController;
 class HeartRateStrap;
 class McuHistorySync;
+class PhoneHealth;
+class PhoneSync;
 
 class DBusInterface : public QDBusAbstractAdaptor
 {
@@ -51,6 +53,7 @@ public:
     // history, and relays its imports as HealthDataUpdated.
     void setMcuHistorySync(McuHistorySync *sync);
     void setHeartRateStrap(HeartRateStrap *strap);
+    void setPhoneSync(PhoneSync *sync, PhoneHealth *health);
 
 public Q_SLOTS:
     // Profile management
@@ -182,6 +185,19 @@ public Q_SLOTS:
     // Connects for a minute. False without a strap.
     bool CheckHeartRateStrap();
 
+    // Sync with the phone. SyncNow turns Bluetooth on for it and returns
+    // "started", "already_on", "running", "airplane" or "failed".
+    QString SyncNow();
+    // {active, phone_known, last_result, last_ms, last_synced_ms}
+    QString GetPhoneSyncState();
+    // For bolide-syncd: what to do ({reason, battery}), and how it ended.
+    QString BeginPhoneSync();
+    void FinishPhoneSync(const QString &result, bool phoneKnown);
+    // For bolide-syncd: Microcore's data messages and its acknowledgements.
+    // An empty object for an unknown category.
+    QString RequestPhoneHealth(const QString &category, qlonglong sinceMs);
+    bool AcknowledgePhoneHealth(const QString &messageJson);
+
     // Screen inactivity timeout, in milliseconds, before the panel blanks
     // with no interaction leases held. See
     // DisplayController::inactivityTimeoutChoicesMs() for the allowed values.
@@ -207,6 +223,7 @@ Q_SIGNALS:
     void RadioOffScheduleChanged();
     void BandScheduleChanged();
     void HeartRateStrapChanged();
+    void PhoneSyncChanged();
     void DisplayTimeoutChanged(int ms);
 
 private Q_SLOTS:
@@ -251,6 +268,8 @@ private:
     BandController *m_band;
     McuHistorySync *m_mcuSync = nullptr;
     HeartRateStrap *m_strap = nullptr;
+    PhoneSync *m_phoneSync = nullptr;
+    PhoneHealth *m_phoneHealth = nullptr;
     QHash<quint64, PendingDisplayReply> m_pendingDisplayReplies;
     QString m_cachedProfilesJson;  // Invalidated on ProfilesChanged
 

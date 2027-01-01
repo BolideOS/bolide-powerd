@@ -61,7 +61,7 @@ RadioSyncScheduler::~RadioSyncScheduler()
 
 QList<int> RadioSyncScheduler::intervals()
 {
-    return {30, 60, 120, 240, 480, 720, 1440};
+    return {30, 60, 120, 240, 360, 480, 720, 1440};
 }
 
 bool RadioSyncScheduler::isRadio(const QString &radio)

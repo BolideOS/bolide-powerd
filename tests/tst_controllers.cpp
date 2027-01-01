@@ -15,7 +15,6 @@
 #include "sysfsbackend.h"
 #include "radiocontroller.h"
 #include "systemcontroller.h"
-#include "microcoresync.h"
 #include "healthstore.h"
 #include "profilemodel.h"
 
@@ -48,10 +47,6 @@ private slots:
     void testSysfsBackendDiscovery();
     void testSysfsBackendEnableDisable();
     void testSensorModeToIntervalMapping();
-    void testMicrocoreAdvertisingAndSyncCompletion();
-    void testMicrocoreAckCommitsOnlyExactRange();
-    void testMicrocoreResendsLateAndCutOffData();
-    void testMicrocoreStopCleansPartialStartWhenNotRunning();
 
     // RadioController tests
     void testRadioControllerBleState();
@@ -765,145 +760,6 @@ void TestControllers::testSensorModeToIntervalMapping()
     
     QCOMPARE(alsLow, 30000);
     QCOMPARE(alsHigh, 5000);
-}
-
-void TestControllers::testMicrocoreAdvertisingAndSyncCompletion()
-{
-    MicrocoreSync sync(nullptr, nullptr, m_tempDir->path());
-    sync.m_advertising = true;
-    sync.onControllerStateChanged(
-        QLowEnergyController::ConnectedState);
-    QVERIFY(!sync.m_advertising);
-    sync.onControllerStateChanged(
-        QLowEnergyController::AdvertisingState);
-    QVERIFY(sync.m_advertising);
-
-    QSignalSpy completed(&sync, &MicrocoreSync::syncCompleted);
-    sync.handleControlMessage(QJsonObject{
-        {QStringLiteral("type"), QStringLiteral("sync_complete")}});
-    QCOMPARE(completed.count(), 1);
-}
-
-void TestControllers::testMicrocoreStopCleansPartialStartWhenNotRunning()
-{
-    MicrocoreSync sync(nullptr, nullptr, m_tempDir->path());
-    for (int cycle = 0; cycle < 5; ++cycle) {
-        // Partial start: controller exists but start() never reached running.
-        QLowEnergyController *controller =
-            QLowEnergyController::createPeripheral(&sync);
-        if (!controller)
-            QSKIP("Qt cannot create a BLE peripheral controller here");
-        QPointer<QLowEnergyController> guard(controller);
-        sync.m_controller = controller;
-        sync.m_running = false;
-        sync.m_advertising = true;
-        sync.m_clientConnected = true;
-        sync.m_controlReasm.buffer = QByteArray("partial");
-        sync.m_controlReasm.active = true;
-        sync.m_dataReasm.buffer = QByteArray("partial");
-        sync.m_dataReasm.active = true;
-        MicrocoreSync::SyncRange range;
-        range.category = QStringLiteral("hr");
-        sync.m_pendingSyncRanges.insert(QStringLiteral("r1"), range);
-
-        sync.stop();
-        QVERIFY(guard.isNull());
-        QVERIFY(!sync.m_controller);
-        QVERIFY(!sync.m_service);
-        QVERIFY(!sync.m_advertising);
-        QVERIFY(!sync.m_clientConnected);
-        QVERIFY(sync.m_controlReasm.buffer.isEmpty());
-        QVERIFY(!sync.m_controlReasm.active);
-        QVERIFY(sync.m_dataReasm.buffer.isEmpty());
-        QVERIFY(!sync.m_dataReasm.active);
-        QVERIFY(sync.m_pendingSyncRanges.isEmpty());
-
-        sync.stop();
-        QVERIFY(!sync.m_controller);
-        QVERIFY(sync.findChildren<QLowEnergyController *>().isEmpty());
-    }
-}
-
-void TestControllers::testMicrocoreAckCommitsOnlyExactRange()
-{
-    HealthStore store(m_tempDir->path() + QStringLiteral("/health.db"));
-    QVERIFY(store.open());
-    HealthStore::Sample sample;
-    sample.ts = QDateTime::currentMSecsSinceEpoch();
-    sample.metric = QStringLiteral("hr");
-    sample.value = 72;
-    sample.quality = 0;
-    sample.source = QStringLiteral("sensorfw");
-    sample.sourceTs = sample.ts;
-    QVERIFY(store.writeSamples({sample}));
-
-    MicrocoreSync sync(&store, nullptr, m_tempDir->path());
-    sync.handleRequestData(QJsonObject{
-        {QStringLiteral("category"), QStringLiteral("hr")},
-        {QStringLiteral("since"), QStringLiteral("1970-01-01T00:00:00Z")}});
-    QVERIFY(!sync.m_pendingSyncRanges.isEmpty());
-    const QString rangeId = sync.m_pendingSyncRanges.firstKey();
-    const MicrocoreSync::SyncRange range =
-        sync.m_pendingSyncRanges.first();
-    QCOMPARE(store.syncWatermark(QStringLiteral("hr")),
-             static_cast<qint64>(0));
-
-    sync.handleAck(QJsonObject{
-        {QStringLiteral("category"), QStringLiteral("hr")},
-        {QStringLiteral("range_id"), rangeId},
-        {QStringLiteral("to_ms"), static_cast<double>(range.toMs)},
-        {QStringLiteral("checksum"), QStringLiteral("wrong")}});
-    QCOMPARE(store.syncWatermark(QStringLiteral("hr")),
-             static_cast<qint64>(0));
-
-    sync.handleAck(QJsonObject{
-        {QStringLiteral("category"), QStringLiteral("hr")},
-        {QStringLiteral("range_id"), rangeId},
-        {QStringLiteral("to_ms"), static_cast<double>(range.toMs)},
-        {QStringLiteral("checksum"), range.checksum}});
-    QCOMPARE(store.syncWatermark(QStringLiteral("hr")), range.toMs);
-    QVERIFY(!sync.m_pendingSyncRanges.contains(rangeId));
-}
-
-void TestControllers::testMicrocoreResendsLateAndCutOffData()
-{
-    HealthStore store(m_tempDir->path() + QStringLiteral("/late.db"));
-    QVERIFY(store.open());
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    const qint64 lateMs = nowMs - 3600000;
-    QVector<HealthStore::Sample> rows(5001);
-    for (int i = 0; i < rows.size(); ++i) {
-        rows[i].ts = lateMs + i;
-        rows[i].metric = QStringLiteral("hr");
-        rows[i].value = 70;
-        rows[i].source = QStringLiteral("mcu_hist");
-    }
-    QVERIFY(store.importMcuRange(
-        QStringLiteral("hr"), lateMs, lateMs + rows.size(), rows).ok);
-    QCOMPARE(store.syncBackfill(QStringLiteral("hr")), lateMs);
-
-    // The phone's own mark is newer than the late rows.
-    MicrocoreSync sync(&store, nullptr, m_tempDir->path());
-    const QJsonObject request{
-        {QStringLiteral("category"), QStringLiteral("hr")},
-        {QStringLiteral("since"),
-         QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}};
-    const QJsonObject legacyAck{
-        {QStringLiteral("category"), QStringLiteral("hr")}};
-    sync.handleRequestData(request);
-    QCOMPARE(sync.m_pendingSyncRanges.first().fromMs, lateMs);
-    QVERIFY(sync.m_pendingSyncRanges.first().truncated);
-    QTest::qWait(5);
-
-    // The legacy ACK keeps the part the full response did not reach.
-    sync.handleAck(legacyAck);
-    QCOMPARE(store.syncBackfill(QStringLiteral("hr")), lateMs + 4999);
-    QCOMPARE(store.syncWatermark(QStringLiteral("hr")), qint64(0));
-
-    sync.handleRequestData(request);
-    QTest::qWait(5);
-    sync.handleAck(legacyAck);
-    QCOMPARE(store.syncBackfill(QStringLiteral("hr")), qint64(0));
 }
 
 // ============================================================================

@@ -2,6 +2,7 @@
 #include <QDBusConnection>
 #include <QDBusError>
 #include <QDir>
+#include <QProcess>
 #include <QDateTime>
 #include <QDebug>
 #include <QTimer>
@@ -38,7 +39,8 @@
 #include "heartratestrap.h"
 #include "workoutcontroller.h"
 #include "userlifecyclecontroller.h"
-#include "microcoresync.h"
+#include "phonehealth.h"
+#include "phonesync.h"
 #include "displaybrightness.h"
 #include "mcecompatibilitybridge.h"
 #include "renderdisplaybackend.h"
@@ -490,11 +492,33 @@ int main(int argc, char *argv[])
     wakeLeases.setWakeLockDirectory(QStringLiteral("/sys/power"));
     workoutController.setWakeLockDirectory(QStringLiteral("/sys/power"));
 
+    // bolide-syncd runs for the length of a sync with the phone.
+    PhoneSync phoneSync(&radioController, &subsystems,
+                        configDir + QLatin1String("/phone-sync.json"), &app);
+    phoneSync.setService([](const QString &action) {
+        QProcess::startDetached(
+            QStringLiteral("/bin/systemctl"),
+            {action, QStringLiteral("--no-block"),
+             QStringLiteral("bolide-syncd.service")});
+    });
+    phoneSync.setBusConnection(bus);
+    phoneSync.setBusyGuard(
+        [&audioLeases] { return audioLeases.leaseCount() > 0; });
+    phoneSync.setWakeLockDirectory(QStringLiteral("/sys/power"));
+    // The idle watch takes over whatever the sync leaves on.
+    QObject::connect(&phoneSync, &PhoneSync::finished, &radioController,
+                     [&radioController] {
+        radioController.bleIdle().activityMayHaveChanged();
+    });
+    PhoneHealth phoneHealth(&healthStore);
+
     // A radio the user switched on does not stay on for good: with nothing
     // connected or scanning (and, for Bluetooth, no audio lease) it goes off
     // again.
     radioController.bleIdle().setBusyGuard(
-        [&audioLeases] { return audioLeases.leaseCount() > 0; });
+        [&audioLeases, &phoneSync] {
+        return audioLeases.leaseCount() > 0 || phoneSync.active();
+    });
     radioController.bleIdle().setWakeLockDirectory(
         QStringLiteral("/sys/power"));
     radioController.bleIdle().setHelper(
@@ -511,11 +535,14 @@ int main(int argc, char *argv[])
     });
 
     // Bluetooth or Wi-Fi comes on at the times the user scheduled, so the
-    // watch can sync; the idle shutdown above turns it off again.
+    // watch can sync. It goes off when the phone sync is done or, for Wi-Fi,
+    // through the idle shutdown above.
     RadioSyncScheduler radioSync(
         configDir + QLatin1String("/radio-sync.json"), &app);
-    radioSync.setStarter([&radioController](const QString &radio) {
-        return radioController.startScheduledSync(radio);
+    radioSync.setStarter([&radioController, &phoneSync](const QString &radio) {
+        return radio == QLatin1String("bluetooth")
+            ? phoneSync.request(QStringLiteral("scheduled"))
+            : radioController.startScheduledSync(radio);
     });
     radioSync.start();
 
@@ -598,6 +625,7 @@ int main(int argc, char *argv[])
                             &displayController, &systemController,
                             &audioLeases, &wakeLeases, &radioSync,
                             &radioOffSchedule, &band);
+    dbusIface.setPhoneSync(&phoneSync, &phoneHealth);
 
     // Relay battery changes to D-Bus signal (must be after dbusIface construction)
     QObject::connect(&batteryMonitor, &BatteryMonitor::significantChange,
@@ -749,51 +777,6 @@ int main(int argc, char *argv[])
         mcuHistory.setEnabled(true);
         mcuHistory.requestSync(QStringLiteral("boot"));
     });
-    // ── Microcore phone-companion GATT server ──────────────────────────────
-    // Constructed lazily so a Week profile never probes the Bluetooth adapter.
-    MicrocoreSync microcoreSync(&healthStore, &batteryMonitor, configDir);
-    QObject::connect(&microcoreSync, &MicrocoreSync::syncCompleted,
-                     &radioController, &RadioController::syncCompleted);
-    bool microcoreStarted = false;
-    auto applyBleGate = [&]() {
-        const PowerProfile p =
-            profileManager.profile(profileManager.activeProfileId());
-        const bool bleAllowed =
-            p.radios.ble.state == RadioState::On &&
-            subsystems.isActive(QStringLiteral("bluetooth"));
-        if (!bleAllowed) {
-            microcoreSync.setBleAllowed(false);
-            if (microcoreStarted) {
-                microcoreSync.stop();
-                microcoreStarted = false;
-            }
-            return;
-        }
-        if (!microcoreStarted) {
-            microcoreStarted = microcoreSync.start();
-            if (!microcoreStarted) {
-                qWarning() << "MicrocoreSync: failed to start for active"
-                           << "Bluetooth window";
-                return;
-            }
-        }
-        microcoreSync.setBleAllowed(true);
-    };
-    applyBleGate();
-
-    QObject::connect(&profileManager, &ProfileManager::activeProfileChanged,
-                     &microcoreSync, applyBleGate);
-    QObject::connect(&profileManager, &ProfileManager::profilesChanged,
-                     &microcoreSync, applyBleGate);
-    QObject::connect(&subsystems,
-                     &SubsystemController::subsystemStateChanged,
-                     &microcoreSync,
-                     [&](const QString &subsystem, const QString &,
-                         const QString &) {
-        if (subsystem == QLatin1String("bluetooth"))
-            applyBleGate();
-    });
-
     // Physical buttons control wake/toggle. Pointer devices are observed only
     // while active to extend the current on-screen interaction window; their
     // key edges never wake a powered-off display.
@@ -940,8 +923,6 @@ int main(int argc, char *argv[])
 
     // Cleanup
     automationEngine.stop();
-    microcoreSync.setBleAllowed(false);
-    microcoreSync.stop();
     radioController.stop();
     const auto healthStop = healthMonitor.stop();
     if (healthStop != HealthMonitor::StopResult::Flushed) {

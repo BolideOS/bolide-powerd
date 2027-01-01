@@ -29,7 +29,8 @@ set(POWERD_CORE_SOURCES
     bandstepsimport.cpp
     mcuhistorysync.cpp
     healthmonitor.cpp
-    microcoresync.cpp
+    phonehealth.cpp
+    phonesync.cpp
     mcedisplayadapter.cpp
     mcecompatibilitybridge.cpp
     kernelwakelock.cpp
@@ -76,7 +77,8 @@ set(POWERD_CORE_HEADERS
     bandstepsimport.h
     mcuhistorysync.h
     healthmonitor.h
-    microcoresync.h
+    phonehealth.h
+    phonesync.h
     mcedisplayadapter.h
     mcecompatibilitybridge.h
     kernelwakelock.h
@@ -92,10 +94,6 @@ set(POWERD_CORE_HEADERS
     physicalinputreader.h
 )
 
-# Qt5Bluetooth is required for the phone-companion GATT peripheral. It is a
-# stock Qt 5 module shipped in meta-qt5 (qtconnectivity). Keep it in the core
-# library so unit tests can exercise the sync code without the daemon.
-find_package(Qt5Bluetooth REQUIRED)
 find_package(Threads REQUIRED)
 
 add_library(powerd-core STATIC ${POWERD_CORE_SOURCES} ${POWERD_CORE_HEADERS})
@@ -105,7 +103,7 @@ string(TIMESTAMP POWERD_BUILD_EPOCH "%s" UTC)
 target_compile_definitions(powerd-core PRIVATE
     POWERD_BUILD_EPOCH=${POWERD_BUILD_EPOCH})
 target_link_libraries(powerd-core PUBLIC
-    Qt5::Core Qt5::DBus Qt5::Network Qt5::Bluetooth Threads::Threads
+    Qt5::Core Qt5::DBus Qt5::Network Threads::Threads
     ${SQLITE3_LIBRARIES})
 target_include_directories(powerd-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${SQLITE3_INCLUDE_DIRS})
 
@@ -117,6 +115,8 @@ add_executable(bolide-powerd
 )
 target_link_libraries(bolide-powerd PRIVATE powerd-core Qt5::Core Qt5::DBus)
 install(TARGETS bolide-powerd DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+add_subdirectory(syncd)
 
 # Binder client that reads the sensor-hub MCU history (steps, heart rate, sleep)
 # for McuHistorySync. Plain C; it needs only the kernel binder uapi header.

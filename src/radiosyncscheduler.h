@@ -16,7 +16,7 @@ class QSocketNotifier;
 // shutdown takes it off again once it has been idle for two minutes; nothing
 // here ever forces a radio off.
 //
-// A schedule is an interval (30 min, 1 h, 2 h, 4 h, 8 h, 12 h or 24 h) and a
+// A schedule is an interval (30 min, 1 h, 2 h, 4 h, 6 h, 8 h, 12 h or 24 h) and a
 // start time. Every interval divides the day evenly, so the radio comes on at
 // the start time and at each interval from it, every day. The alarm is a
 // wall-clock one that wakes the system from suspend.

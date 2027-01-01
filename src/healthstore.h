@@ -66,6 +66,11 @@ public:
     QJsonArray querySamples(const QString &metric, qint64 fromTs, qint64 toTs,
                             int maxResults = 1000) const;
 
+    // The same steps the watch shows, for every local calendar day from the
+    // one that contains fromTs to today: [{date, steps}]. A day without step
+    // data is left out; one whose steps turned out to be counted twice is 0.
+    QJsonArray dailySteps(qint64 fromTs) const;
+
     // Returns latest N samples for a metric
     QJsonArray queryLatest(const QString &metric, int count = 1) const;
 
@@ -111,6 +116,7 @@ public:
     qint64 syncWatermark(const QString &category) const;
     bool setSyncWatermark(const QString &category, qint64 ackedTs);
     // Data older than the phone's watermark that it still has to receive.
+    // Noted for every heart rate and steps row that is stored behind it.
     bool noteSyncBackfill(const QString &category, qint64 fromMs);
     qint64 syncBackfill(const QString &category) const;
     // Drops the mark once a response from sentFromMs, sent at sentAtMs, is
@@ -138,11 +144,13 @@ public:
 
     // ─── Maintenance ────────────────────────────────────────────────────
 
+    // Whole local days, so the oldest one that is left stays complete.
     bool pruneOlderThan(int days);
     qint64 databaseSizeBytes() const;
 
 private:
     bool createTables();
+    bool noteLateSamples(const QVector<Sample> &samples);
     bool columnExists(const QString &table, const QString &column) const;
     bool writeSamplesInternal(const QVector<Sample> &samples,
                               const StepCounterState *state,

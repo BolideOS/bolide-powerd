@@ -313,6 +313,29 @@
     <method name="CancelBand">
       <arg name="cancelled" type="b" direction="out"/>
     </method>
+    <!-- Sync with the phone, see the README. -->
+    <method name="SyncNow">
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="GetPhoneSyncState">
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="BeginPhoneSync">
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="FinishPhoneSync">
+      <arg name="result" type="s" direction="in"/>
+      <arg name="phoneKnown" type="b" direction="in"/>
+    </method>
+    <method name="RequestPhoneHealth">
+      <arg name="category" type="s" direction="in"/>
+      <arg name="sinceMs" type="x" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="AcknowledgePhoneHealth">
+      <arg name="messageJson" type="s" direction="in"/>
+      <arg name="accepted" type="b" direction="out"/>
+    </method>
     <!-- Bluetooth chest strap for workouts. The JSON is in the README. -->
     <method name="GetHeartRateStrap">
       <arg name="result" type="s" direction="out"/>
@@ -339,6 +362,7 @@
     <signal name="BandScheduleChanged"/>
 
     <signal name="HeartRateStrapChanged"/>
+    <signal name="PhoneSyncChanged"/>
 
     <signal name="WorkoutStarted">
       <arg name="workoutType" type="s"/>

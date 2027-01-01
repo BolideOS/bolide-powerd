@@ -8,6 +8,7 @@
 #include <QCryptographicHash>
 #include <QtMath>
 #include <climits>
+#include <functional>
 
 constexpr int HealthStore::MAX_WORKOUT_READ_RESULTS;
 constexpr int HealthStore::MAX_WORKOUT_SAMPLE_PAGE_RESULTS;
@@ -439,7 +440,7 @@ bool HealthStore::writeSamplesInternal(
 
     bool insertedAll = true;
     if (!samples.isEmpty()) {
-        if (!insertSampleRows(samples)) {
+        if (!insertSampleRows(samples) || !noteLateSamples(samples)) {
             exec("ROLLBACK");
             return false;
         }
@@ -571,6 +572,22 @@ bool HealthStore::insertSampleRows(const QVector<Sample> &samples)
     return ok;
 }
 
+bool HealthStore::noteLateSamples(const QVector<Sample> &samples)
+{
+    for (const QString &metric : {QStringLiteral("hr"),
+                                  QStringLiteral("steps")}) {
+        qint64 oldest = 0;
+        for (const Sample &sample : samples) {
+            if (sample.metric == metric && (oldest == 0 || sample.ts < oldest))
+                oldest = sample.ts;
+        }
+        if (oldest > 0 && oldest <= syncWatermark(metric) &&
+            !noteSyncBackfill(metric, oldest))
+            return false;
+    }
+    return true;
+}
+
 HealthStore::McuRangeResult HealthStore::importMcuRange(
     const QString &kind, qint64 fromMs, qint64 toMs,
     const QVector<Sample> &samples)
@@ -653,6 +670,9 @@ HealthStore::McuRangeResult HealthStore::importMcuRange(
             "UPDATE health_samples SET metric='steps_superseded' "
             "WHERE metric='steps' AND source<>'mcu_hist' "
             "AND ts>=? AND ts<?", false, &result.superseded);
+        // The days they counted in have another total now.
+        if (ok && result.superseded > 0)
+            ok = noteSyncBackfill(metric, fromMs);
         // A BAND window whose steps were unknown is no longer unknown.
         ok = ok && runRange(
             "UPDATE health_samples SET metric='steps_gap_resolved' "
@@ -747,6 +767,57 @@ QJsonArray HealthStore::querySamples(const QString &metric, qint64 fromTs, qint6
 
     sqlite3_finalize(stmt);
     return result;
+}
+
+QJsonArray HealthStore::dailySteps(qint64 fromTs) const
+{
+    QJsonArray days;
+    if (!m_db)
+        return days;
+
+    const auto run = [this](const char *sql, qint64 from, qint64 to,
+                            const std::function<void(sqlite3_stmt *)> &read) {
+        sqlite3_stmt *stmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, from);
+            sqlite3_bind_int64(stmt, 2, to);
+            if (sqlite3_step(stmt) == SQLITE_ROW)
+                read(stmt);
+        }
+        sqlite3_finalize(stmt);
+    };
+    const QDate today = QDate::currentDate();
+    const auto startOf = [](const QDate &day) {
+        return day.startOfDay().toMSecsSinceEpoch();
+    };
+
+    // From the first day that has any, however far back the phone asks.
+    qint64 oldest = 0;
+    run("SELECT MIN(ts) FROM health_samples "
+        "WHERE metric IN ('steps','steps_superseded') AND ts>=? AND ts<?",
+        startOf(QDateTime::fromMSecsSinceEpoch(fromTs).date()),
+        startOf(today.addDays(1)),
+        [&oldest](sqlite3_stmt *stmt) {
+        oldest = sqlite3_column_int64(stmt, 0);
+    });
+    if (oldest == 0)
+        return days;
+    for (QDate day = QDateTime::fromMSecsSinceEpoch(oldest).date();
+         day <= today; day = day.addDays(1)) {
+        run("SELECT COUNT(*),"
+            "COALESCE(SUM(CASE WHEN metric='steps' THEN value END),0) "
+            "FROM health_samples WHERE metric IN ('steps','steps_superseded') "
+            "AND quality=0 AND ts>=? AND ts<?",
+            startOf(day), startOf(day.addDays(1)),
+            [&days, day](sqlite3_stmt *stmt) {
+            if (sqlite3_column_int(stmt, 0) > 0)
+                days.append(QJsonObject{
+                    {QStringLiteral("date"), day.toString(Qt::ISODate)},
+                    {QStringLiteral("steps"),
+                     qRound(sqlite3_column_double(stmt, 1))}});
+        });
+    }
+    return days;
 }
 
 QJsonArray HealthStore::queryLatest(const QString &metric, int count) const
@@ -4579,7 +4650,8 @@ bool HealthStore::pruneOlderThan(int days)
 {
     if (!m_db) return false;
 
-    qint64 cutoff = QDateTime::currentMSecsSinceEpoch() - (qint64)days * 24 * 3600 * 1000;
+    const qint64 cutoff = QDate::currentDate().addDays(-days)
+                              .startOfDay().toMSecsSinceEpoch();
 
     sqlite3_stmt *stmt = nullptr;
     int rc = sqlite3_prepare_v2(m_db,

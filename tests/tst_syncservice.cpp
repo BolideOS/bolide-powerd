@@ -1,0 +1,692 @@
+// bolide-syncd's service against a fake org.bluez and a fake notification
+// server on a private bus. The fake BlueZ plays the phone.
+
+#include "framer.h"
+#include "notificationsink.h"
+#include "powerdclient.h"
+#include "syncservice.h"
+
+#include <QDBusArgument>
+#include <QDBusConnection>
+#include <QDBusConnectionInterface>
+#include <QDBusMessage>
+#include <QDBusMetaType>
+#include <QDBusPendingCallWatcher>
+#include <QDBusVariant>
+#include <QDBusVirtualObject>
+#include <QJsonDocument>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include <memory>
+
+namespace {
+
+const QString kAdapterPath = QStringLiteral("/org/bluez/hci0");
+const QString kDevice = QStringLiteral("org.bluez.Device1");
+const QString kCharacteristic = QStringLiteral("org.bluez.GattCharacteristic1");
+const QString kPhone = kAdapterPath + QStringLiteral("/dev_AA");
+const QString kOther = kAdapterPath + QStringLiteral("/dev_BB");
+
+QString uuid(const char *number)
+{
+    return QStringLiteral("0000%1-0000-0000-0000-00a57e401d05")
+        .arg(QLatin1String(number));
+}
+
+QJsonObject json(const char *text)
+{
+    return QJsonDocument::fromJson(QByteArray(text).replace('\'', '"'))
+        .object();
+}
+
+class FakeBluez : public QDBusVirtualObject
+{
+public:
+    explicit FakeBluez(const QDBusConnection &bus) : m_bus(bus)
+    {
+        objects[QDBusObjectPath(kAdapterPath)] = {
+            {QStringLiteral("org.bluez.Adapter1"),
+             {{QStringLiteral("Powered"), true},
+              {QStringLiteral("Pairable"), false}}},
+            {QStringLiteral("org.bluez.GattManager1"), {}},
+            {QStringLiteral("org.bluez.LEAdvertisingManager1"), {}}};
+    }
+
+    QString introspect(const QString &) const override { return QString(); }
+
+    bool handleMessage(const QDBusMessage &message,
+                       const QDBusConnection &) override
+    {
+        const QString member = message.member();
+        if (message.type() == QDBusMessage::SignalMessage)
+            return false;
+        calls << member;
+        if (refused.contains(member) ||
+            refused.contains(member + QString::number(calls.count(member)))) {
+            m_bus.send(message.createErrorReply(
+                QStringLiteral("org.bluez.Error.Failed"), QString()));
+            return true;
+        }
+        if (member == QLatin1String("GetManagedObjects")) {
+            m_bus.send(message.createReply(QVariant::fromValue(objects)));
+            return true;
+        }
+        if (member == QLatin1String("Set"))
+            set << message.arguments().value(1).toString();
+        if (member == QLatin1String("RegisterApplication"))
+            readApplication(message);
+        else if (member == QLatin1String("RegisterAdvertisement"))
+            readAdvertisement(message);
+        else
+            m_bus.send(message.createReply());
+        return true;
+    }
+
+    void addPhone(const QString &path, bool paired)
+    {
+        objects[QDBusObjectPath(path)] = {{kDevice,
+            {{QStringLiteral("Address"), path.right(2)},
+             {QStringLiteral("Paired"), paired},
+             {QStringLiteral("Connected"), false}}}};
+    }
+
+    void setConnected(const QString &path, bool connected)
+    {
+        QDBusMessage signal = QDBusMessage::createSignal(
+            path, QStringLiteral("org.freedesktop.DBus.Properties"),
+            QStringLiteral("PropertiesChanged"));
+        signal << kDevice
+               << QVariantMap{{QStringLiteral("Connected"), connected}}
+               << QStringList();
+        m_bus.send(signal);
+    }
+
+    BluezObjects objects;
+    QStringList calls;
+    QStringList refused;
+    QStringList set;
+    // What the program registered, by UUID.
+    QString client;
+    QMap<QString, QString> characteristics;
+    QMap<QString, QStringList> flags;
+    QList<QVariantMap> advertisements;
+
+private:
+    // Like BlueZ, asks for the objects before it answers.
+    void readApplication(const QDBusMessage &message)
+    {
+        client = message.service();
+        ask(message, QStringLiteral("org.freedesktop.DBus.ObjectManager"),
+            QStringLiteral("GetManagedObjects"), {},
+            [this](const QDBusMessage &reply) {
+            const auto found =
+                qdbus_cast<BluezObjects>(reply.arguments().value(0));
+            for (auto it = found.cbegin(); it != found.cend(); ++it) {
+                const QVariantMap values = it.value().value(kCharacteristic);
+                if (values.isEmpty())
+                    continue;
+                const QString id =
+                    values.value(QStringLiteral("UUID")).toString();
+                characteristics[id] = it.key().path();
+                flags[id] =
+                    values.value(QStringLiteral("Flags")).toStringList();
+            }
+        });
+    }
+
+    void readAdvertisement(const QDBusMessage &message)
+    {
+        ask(message, QStringLiteral("org.freedesktop.DBus.Properties"),
+            QStringLiteral("GetAll"),
+            {QStringLiteral("org.bluez.LEAdvertisement1")},
+            [this](const QDBusMessage &reply) {
+            advertisements <<
+                qdbus_cast<QVariantMap>(reply.arguments().value(0));
+        });
+    }
+
+    void ask(const QDBusMessage &request, const QString &interface,
+             const QString &method, const QVariantList &arguments,
+             std::function<void(const QDBusMessage &)> read)
+    {
+        QDBusMessage call = QDBusMessage::createMethodCall(
+            request.service(),
+            request.arguments().value(0).value<QDBusObjectPath>().path(),
+            interface, method);
+        call.setArguments(arguments);
+        auto *watcher =
+            new QDBusPendingCallWatcher(m_bus.asyncCall(call), this);
+        connect(watcher, &QDBusPendingCallWatcher::finished, this,
+                [this, request, read](QDBusPendingCallWatcher *finished) {
+            finished->deleteLater();
+            read(finished->reply());
+            m_bus.send(request.createReply());
+        });
+    }
+
+    QDBusConnection m_bus;
+};
+
+// Lipstick's side of org.freedesktop.Notifications.
+class FakeLipstick : public QDBusVirtualObject
+{
+public:
+    struct Entry {
+        uint id;
+        QString app;
+        QString title;
+        QString text;
+        QVariantMap hints;
+    };
+
+    QString introspect(const QString &) const override { return QString(); }
+
+    bool handleMessage(const QDBusMessage &message,
+                       const QDBusConnection &bus) override
+    {
+        const QVariantList arguments = message.arguments();
+        calls << message.member();
+        if (message.member() == refused) {
+            bus.send(message.createErrorReply(QStringLiteral("x.Failed"),
+                                              QString()));
+        } else if (message.member() == QLatin1String("Notify")) {
+            const uint replaces = arguments.value(1).toUInt();
+            Entry entry{replaces ? replaces : ++m_lastId,
+                        arguments.value(0).toString(),
+                        arguments.value(3).toString(),
+                        arguments.value(4).toString(),
+                        qdbus_cast<QVariantMap>(arguments.value(6))};
+            dismiss(entry.id);
+            entries << entry;
+            bus.send(message.createReply(entry.id));
+        } else if (message.member() == QLatin1String("CloseNotification")) {
+            dismiss(arguments.value(0).toUInt());
+            bus.send(message.createReply());
+        } else {
+            bus.send(message.createReply(QVariant::fromValue(entries)));
+        }
+        return true;
+    }
+
+    void dismiss(uint id)
+    {
+        for (int i = entries.size() - 1; i >= 0; --i) {
+            if (entries.at(i).id == id)
+                entries.removeAt(i);
+        }
+    }
+    QStringList titles() const
+    {
+        QStringList titles;
+        for (const Entry &entry : entries)
+            titles << entry.title;
+        return titles;
+    }
+    int vibrating() const
+    {
+        int count = 0;
+        for (const Entry &entry : entries)
+            count += entry.hints.contains(QStringLiteral("x-nemo-feedback"));
+        return count;
+    }
+
+    QList<Entry> entries;
+    QStringList calls;
+    QString refused;
+
+private:
+    uint m_lastId = 0;
+};
+
+QDBusArgument &operator<<(QDBusArgument &argument,
+                          const FakeLipstick::Entry &entry)
+{
+    argument.beginStructure();
+    argument << entry.app << entry.id << QString() << entry.title
+             << entry.text << QStringList() << entry.hints << -1;
+    argument.endStructure();
+    return argument;
+}
+
+const QDBusArgument &operator>>(const QDBusArgument &argument,
+                                FakeLipstick::Entry &)
+{
+    return argument;
+}
+
+class FakeHealth : public HealthSource
+{
+public:
+    void request(const QString &category, qint64, Reply reply) override
+    {
+        reply({{QStringLiteral("type"), QStringLiteral("data_hr")},
+               {QStringLiteral("category"), category},
+               {QStringLiteral("pad"), QString(3000, QLatin1Char('x'))}});
+    }
+    void acknowledge(const QJsonObject &) override { ++acks; }
+    int acks = 0;
+};
+
+} // namespace
+
+Q_DECLARE_METATYPE(FakeLipstick::Entry)
+
+class TestSyncService : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void initTestCase();
+    void init();
+    void cleanup();
+
+    void testPublishesBothServices();
+    void testOneAdvertisementIsEnough();
+    void testRefusedServicesFail();
+    void testBluetoothAloneNeedsAKnownPhone();
+    void testBothAppsAtOnce();
+    void testSecondPhoneIsRefused();
+    void testDisconnectMidMessageThenAgain();
+    void testBluezGoesAway();
+
+    void testNotificationsFollowTheSnapshot();
+    void testDismissedStayAway();
+    void testNotificationLimits();
+    void testNotificationFailureIsReported();
+
+public slots:
+    void onValue(const QDBusMessage &message);
+
+private:
+    void start(const QString &reason = QStringLiteral("manual"),
+               int afterCompletionMs = 300);
+    // The bus error, empty when the write was accepted.
+    QString write(const char *id, const QByteArray &frame,
+                  const QString &device = kPhone);
+    void say(const char *id, const QJsonObject &message);
+    bool showSnapshot(const QJsonArray &items);
+
+    QDBusConnection m_bluezBus{QString()};
+    std::unique_ptr<FakeBluez> m_bluez;
+    std::unique_ptr<FakeLipstick> m_lipstick;
+    std::unique_ptr<QTemporaryDir> m_dir;
+    std::unique_ptr<FakeHealth> m_health;
+    std::unique_ptr<NotificationSink> m_sink;
+    std::unique_ptr<SyncService> m_service;
+    std::unique_ptr<QSignalSpy> m_finished;
+    QMap<QString, FrameAssembler> m_assemblers;
+    // By characteristic.
+    QMap<QString, QList<QJsonObject>> m_heard;
+    int m_largestFrame = 0;
+};
+
+void TestSyncService::initTestCase()
+{
+    QVERIFY(QDBusConnection::sessionBus().isConnected());
+    qDBusRegisterMetaType<BluezInterfaces>();
+    qDBusRegisterMetaType<BluezObjects>();
+    qDBusRegisterMetaType<FakeLipstick::Entry>();
+    qDBusRegisterMetaType<QList<FakeLipstick::Entry>>();
+}
+
+void TestSyncService::init()
+{
+    m_bluezBus = QDBusConnection::connectToBus(QDBusConnection::SessionBus,
+                                               QStringLiteral("bluez"));
+    QVERIFY(m_bluezBus.registerService(QStringLiteral("org.bluez")));
+    QVERIFY(m_bluezBus.registerService(
+        QStringLiteral("org.freedesktop.Notifications")));
+    m_bluez.reset(new FakeBluez(m_bluezBus));
+    m_bluez->addPhone(kPhone, true);
+    m_bluez->addPhone(kOther, true);
+    QVERIFY(m_bluezBus.registerVirtualObject(
+        QStringLiteral("/"), m_bluez.get()));
+    QVERIFY(m_bluezBus.registerVirtualObject(
+        kAdapterPath, m_bluez.get()));
+    m_lipstick.reset(new FakeLipstick);
+    QVERIFY(m_bluezBus.registerVirtualObject(
+        QStringLiteral("/org/freedesktop/Notifications"), m_lipstick.get()));
+    m_bluezBus.connect(QString(), QString(),
+                       QStringLiteral("org.freedesktop.DBus.Properties"),
+                       QStringLiteral("PropertiesChanged"), this,
+                       SLOT(onValue(QDBusMessage)));
+    m_dir.reset(new QTemporaryDir);
+    m_health.reset(new FakeHealth);
+    m_sink.reset(new NotificationSink(QDBusConnection::sessionBus(),
+                                      m_dir->filePath("seen.json")));
+    m_assemblers.clear();
+    m_heard.clear();
+    m_largestFrame = 0;
+}
+
+void TestSyncService::cleanup()
+{
+    m_service.reset();
+    m_sink.reset();
+    m_bluez.reset();
+    m_lipstick.reset();
+    m_bluezBus = QDBusConnection(QString());
+    QDBusConnection::disconnectFromBus(QStringLiteral("bluez"));
+    QTRY_VERIFY(!QDBusConnection::sessionBus().interface()
+                     ->isServiceRegistered(QStringLiteral("org.bluez")));
+}
+
+void TestSyncService::start(const QString &reason, int afterCompletionMs)
+{
+    m_service.reset();
+    m_service.reset(new SyncService(QDBusConnection::sessionBus(),
+                                    m_dir->path(), m_health.get()));
+    m_service->link().setSink(QStringLiteral("notifications"), m_sink.get());
+    m_service->setTiming({20000, afterCompletionMs, 50, 30000});
+    m_finished.reset(
+        new QSignalSpy(m_service.get(), &SyncService::finished));
+    PowerdClient::Terms terms;
+    terms.reason = reason;
+    terms.battery = 70;
+    m_service->start(terms);
+}
+
+QString TestSyncService::write(const char *id, const QByteArray &frame,
+                               const QString &device)
+{
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        m_bluez->client, m_bluez->characteristics.value(uuid(id)),
+        kCharacteristic, QStringLiteral("WriteValue"));
+    call << frame << QVariantMap{
+        {QStringLiteral("device"),
+         QVariant::fromValue(QDBusObjectPath(device))},
+        {QStringLiteral("mtu"), QVariant::fromValue(quint16(100))},
+        {QStringLiteral("offset"), QVariant::fromValue(quint16(0))}};
+    QDBusPendingCallWatcher watcher(m_bluezBus.asyncCall(call));
+    QSignalSpy done(&watcher, &QDBusPendingCallWatcher::finished);
+    if (!watcher.isFinished())
+        done.wait();
+    return watcher.error().name();
+}
+
+void TestSyncService::say(const char *id, const QJsonObject &message)
+{
+    for (const QByteArray &frame : Framer::encode(message, 97))
+        QCOMPARE(write(id, frame), QString());
+}
+
+void TestSyncService::onValue(const QDBusMessage &message)
+{
+    if (message.arguments().value(0).toString() != kCharacteristic)
+        return;
+    const QString id = m_bluez->characteristics.key(message.path());
+    const QByteArray frame =
+        qdbus_cast<QVariantMap>(message.arguments().value(1))
+            .value(QStringLiteral("Value")).toByteArray();
+    m_largestFrame = qMax(m_largestFrame, frame.size());
+    const QJsonObject whole = m_assemblers[id].add(frame);
+    if (!whole.isEmpty())
+        m_heard[id.mid(4, 4)] << whole;
+}
+
+void TestSyncService::testPublishesBothServices()
+{
+    start();
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    // Only what was off is switched on.
+    QCOMPARE(m_bluez->set, QStringList{QStringLiteral("Pairable")});
+    QCOMPARE(m_bluez->characteristics.size(), 5);
+    for (const char *id : {"a002", "a003"})
+        QCOMPARE(m_bluez->flags.value(uuid(id)),
+                 (QStringList{QStringLiteral("encrypt-write"),
+                              QStringLiteral("write-without-response"),
+                              QStringLiteral("encrypt-notify")}));
+    for (const QStringList &flags : qAsConst(m_bluez->flags)) {
+        for (const char *open : {"read", "write", "notify"})
+            QVERIFY(!flags.contains(QLatin1String(open)));
+    }
+    QStringList advertised;
+    for (const QVariantMap &advertisement : qAsConst(m_bluez->advertisements)) {
+        QCOMPARE(advertisement.value(QStringLiteral("Type")).toString(),
+                 QStringLiteral("peripheral"));
+        advertised += advertisement.value(QStringLiteral("ServiceUUIDs"))
+                          .toStringList();
+    }
+    QCOMPARE(advertised, (QStringList{uuid("a001"), uuid("b001")}));
+
+    QDBusMessage read = QDBusMessage::createMethodCall(
+        m_bluez->client, m_bluez->characteristics.value(uuid("a004")),
+        kCharacteristic, QStringLiteral("ReadValue"));
+    read << QVariantMap();
+    QDBusPendingCallWatcher watcher(m_bluezBus.asyncCall(read));
+    QSignalSpy done(&watcher, &QDBusPendingCallWatcher::finished);
+    QVERIFY(done.wait());
+    QCOMPARE(QJsonDocument::fromJson(
+                 watcher.reply().arguments().value(0).toByteArray())
+                 .object().value(QStringLiteral("bat")).toInt(), 70);
+}
+
+void TestSyncService::testOneAdvertisementIsEnough()
+{
+    m_bluez->refused << QStringLiteral("RegisterAdvertisement1");
+    start();
+    QTRY_COMPARE(m_bluez->advertisements.size(), 1);
+    QTest::qWait(50);
+    QCOMPARE(m_finished->count(), 0);
+}
+
+void TestSyncService::testRefusedServicesFail()
+{
+    m_bluez->refused << QStringLiteral("RegisterApplication");
+    start();
+    QTRY_COMPARE(m_finished->count(), 1);
+    QCOMPARE(m_finished->first().first().toString(), QStringLiteral("failed"));
+}
+
+void TestSyncService::testBluetoothAloneNeedsAKnownPhone()
+{
+    start(QStringLiteral("bluetooth"));
+    QTRY_COMPARE(m_finished->count(), 1);
+    QCOMPARE(m_finished->first(),
+             (QVariantList{QStringLiteral("no_phone"), false}));
+    QVERIFY(!m_bluez->calls.contains(QStringLiteral("RegisterApplication")));
+
+    SyncState(m_dir->filePath("state.json"))
+        .noteCompleted(QStringLiteral("link"), QStringLiteral("AA"));
+    start(QStringLiteral("bluetooth"));
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+
+    // Unpaired since: forgotten.
+    m_bluez->addPhone(kPhone, false);
+    start(QStringLiteral("bluetooth"));
+    QTRY_COMPARE(m_finished->count(), 1);
+    QCOMPARE(m_finished->first(),
+             (QVariantList{QStringLiteral("no_phone"), false}));
+}
+
+void TestSyncService::testBothAppsAtOnce()
+{
+    start();
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    m_bluez->setConnected(kPhone, true);
+    // Two apps of one phone write in turns.
+    const auto hello = Framer::encode(
+        json("{'type':'hello','v':1,'app':'SilentPulse','time_ms':0}"), 20);
+    const auto request = Framer::encode(
+        json("{'type':'request_data','category':'hr','since':'x'}"), 20);
+    for (int i = 0; i < qMax(hello.size(), request.size()); ++i) {
+        if (i < hello.size())
+            QCOMPARE(write("b002", hello.at(i)), QString());
+        if (i < request.size())
+            QCOMPARE(write("a002", request.at(i)), QString());
+    }
+    QTRY_COMPARE(m_heard.value("b003").size(), 1);
+    QCOMPARE(m_heard.value("b003").first()
+                 .value(QStringLiteral("battery")).toInt(), 70);
+    QTRY_COMPARE(m_heard.value("a003").size(), 1);
+    // The MTU of the writes, less the header.
+    QCOMPARE(m_largestFrame, 97);
+
+    say("b002", json("{'type':'notifications','digest':'d','items':["
+                     "{'id':'1','app':'A','title':'T','text':'x'}]}"));
+    QTRY_COMPARE(m_heard.value("b003").size(), 2);
+    QCOMPARE(m_heard.value("b003").last(),
+             json("{'type':'ack','of':'notifications','digest':'d',"
+                  "'ok':true}"));
+    QCOMPARE(m_lipstick->entries.size(), 1);
+    say("b002", json("{'type':'sync_complete'}"));
+    say("a002", json("{'type':'ack','category':'hr'}"));
+    QCOMPARE(m_health->acks, 1);
+    QCOMPARE(m_finished->count(), 0);
+    say("a002", json("{'type':'sync_complete'}"));
+    QTRY_COMPARE(m_finished->count(), 1);
+    QCOMPARE(m_finished->first(),
+             (QVariantList{QStringLiteral("synced"), true}));
+
+    // Next time the digest is known, and both being done ends it at once.
+    m_bluez->advertisements.clear();
+    m_heard.clear();
+    start(QStringLiteral("scheduled"), 20000);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    say("b002", json("{'type':'hello','v':1}"));
+    QTRY_COMPARE(m_heard.value("b003").size(), 1);
+    QCOMPARE(m_heard.value("b003").first()
+                 .value(QStringLiteral("digests")).toObject(),
+             json("{'notifications':'d'}"));
+    say("b002", json("{'type':'sync_complete'}"));
+    say("a002", json("{'type':'sync_complete'}"));
+    QTRY_COMPARE(m_finished->count(), 1);
+}
+
+void TestSyncService::testSecondPhoneIsRefused()
+{
+    start();
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    say("b002", json("{'type':'hello','v':1}"));
+    QCOMPARE(write("b002", QByteArray(1, '\0') + "{}", kOther),
+             QStringLiteral("org.bluez.Error.NotPermitted"));
+    m_bluez->setConnected(kPhone, false);
+    QTRY_COMPARE(write("b002", QByteArray(1, '\0') + "{}", kOther),
+                 QString());
+}
+
+void TestSyncService::testDisconnectMidMessageThenAgain()
+{
+    start();
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    say("b002", json("{'type':'hello','v':1}"));
+    QCOMPARE(write("b002", QByteArray("\x01{\"type\":")), QString());
+    m_bluez->setConnected(kPhone, false);
+    QTest::qWait(50);
+    // The rest of it means nothing now, and the phone must greet again.
+    QCOMPARE(write("b002", QByteArray("\x03\"sync_complete\"}")), QString());
+    say("b002", json("{'type':'sync_complete'}"));
+    QTRY_COMPARE(m_heard.value("b003").size(), 2);
+    QCOMPARE(m_heard.value("b003").last()
+                 .value(QStringLiteral("error")).toString(),
+             QStringLiteral("hello_expected"));
+    say("b002", json("{'type':'hello','v':1}"));
+    say("b002", json("{'type':'sync_complete'}"));
+    QTRY_COMPARE(m_finished->count(), 1);
+}
+
+void TestSyncService::testBluezGoesAway()
+{
+    start();
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    m_bluezBus.unregisterService(QStringLiteral("org.bluez"));
+    QTRY_COMPARE(m_finished->count(), 1);
+    QCOMPARE(m_finished->first().first().toString(), QStringLiteral("failed"));
+}
+
+bool TestSyncService::showSnapshot(const QJsonArray &items)
+{
+    int answers = 0;
+    bool ok = false;
+    m_sink->replace(items, [&](bool result) {
+        ++answers;
+        ok = result;
+    });
+    const bool answered = QTest::qWaitFor([&] { return answers > 0; }, 2000);
+    QTest::qWait(20);
+    return answered && answers == 1 && ok;
+}
+
+static QJsonObject item(const char *id, const QString &title,
+                        bool silent = false)
+{
+    return {{QStringLiteral("id"), QLatin1String(id)},
+            {QStringLiteral("app"), QStringLiteral("Chat")},
+            {QStringLiteral("title"), title},
+            {QStringLiteral("text"), QStringLiteral("t")},
+            {QStringLiteral("time_ms"), 1798797875307.0},
+            {QStringLiteral("silent"), silent}};
+}
+
+void TestSyncService::testNotificationsFollowTheSnapshot()
+{
+    const QString a = QStringLiteral("A");
+    const QString b = QStringLiteral("B");
+    const QString c = QStringLiteral("C");
+    QVERIFY(showSnapshot({item("c", c, true), item("b", b), item("a", a)}));
+    // Oldest first; the newest that is not silent vibrates.
+    QCOMPARE(m_lipstick->titles(), (QStringList{a, b, c}));
+    QCOMPARE(m_lipstick->vibrating(), 1);
+    QVERIFY(m_lipstick->entries.at(1).hints.contains(
+        QStringLiteral("x-nemo-feedback")));
+
+    // The same again changes nothing.
+    m_lipstick->calls.clear();
+    QVERIFY(showSnapshot({item("c", c, true), item("b", b), item("a", a)}));
+    QCOMPARE(m_lipstick->calls, QStringList{QStringLiteral("GetNotifications")});
+
+    // One changed, in place and without a vibration, and one gone.
+    const uint bId = m_lipstick->entries.at(1).id;
+    QVERIFY(showSnapshot(
+        {item("c", c, true), item("b", QStringLiteral("B2"))}));
+    QCOMPARE(m_lipstick->titles(), (QStringList{c, QStringLiteral("B2")}));
+    QCOMPARE(m_lipstick->entries.at(1).id, bId);
+    QCOMPARE(m_lipstick->vibrating(), 0);
+
+    QVERIFY(showSnapshot({}));
+    QVERIFY(m_lipstick->entries.isEmpty());
+}
+
+void TestSyncService::testDismissedStayAway()
+{
+    const QString a = QStringLiteral("A");
+    QVERIFY(showSnapshot({item("a", a)}));
+    m_lipstick->entries.clear();
+    QVERIFY(showSnapshot({item("a", a)}));
+    QVERIFY(m_lipstick->entries.isEmpty());
+    // Something new in it brings it back, quietly.
+    QVERIFY(showSnapshot({item("a", QStringLiteral("A2"))}));
+    QCOMPARE(m_lipstick->entries.size(), 1);
+    QCOMPARE(m_lipstick->vibrating(), 0);
+}
+
+void TestSyncService::testNotificationLimits()
+{
+    QJsonArray items;
+    for (int i = 0; i < 60; ++i)
+        items.append(item(QByteArray::number(i).constData(),
+                          QString::fromUtf8("👍").repeated(300)));
+    items.insert(1, item("0", QStringLiteral("same id")));
+    items.insert(1, QStringLiteral("not an object"));
+    QVERIFY(showSnapshot(items));
+    QCOMPARE(m_lipstick->entries.size(), 50);
+    QCOMPARE(m_lipstick->vibrating(), 1);
+    QCOMPARE(m_lipstick->entries.last().title,
+             QString::fromUtf8("👍").repeated(250));
+}
+
+void TestSyncService::testNotificationFailureIsReported()
+{
+    m_lipstick->refused = QStringLiteral("GetNotifications");
+    QVERIFY(!showSnapshot({item("a", QStringLiteral("A"))}));
+    m_lipstick->refused = QStringLiteral("Notify");
+    QVERIFY(!showSnapshot({item("a", QStringLiteral("A"))}));
+    m_lipstick->refused.clear();
+    QVERIFY(showSnapshot({item("a", QStringLiteral("A"))}));
+    QCOMPARE(m_lipstick->entries.size(), 1);
+}
+
+QTEST_GUILESS_MAIN(TestSyncService)
+#include "tst_syncservice.moc"

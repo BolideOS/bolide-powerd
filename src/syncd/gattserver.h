@@ -1,0 +1,100 @@
+/*
+ * Copyright (C) 2026 BolideOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+#ifndef GATTSERVER_H
+#define GATTSERVER_H
+
+#include <QByteArray>
+#include <QDBusConnection>
+#include <QDBusObjectPath>
+#include <QList>
+#include <QMap>
+#include <QObject>
+#include <QString>
+#include <QStringList>
+#include <QVariantMap>
+#include <functional>
+
+using BluezInterfaces = QMap<QString, QVariantMap>;
+using BluezObjects = QMap<QDBusObjectPath, BluezInterfaces>;
+Q_DECLARE_METATYPE(BluezInterfaces)
+Q_DECLARE_METATYPE(BluezObjects)
+
+// A characteristic BlueZ serves for us. It has no opinion on the values.
+class GattCharacteristic : public QObject
+{
+    Q_OBJECT
+    Q_DISABLE_COPY(GattCharacteristic)
+
+public:
+    struct Request {
+        // BlueZ's object path for the device on the other end.
+        QString device;
+        // 0 when BlueZ does not say.
+        int mtu = 0;
+    };
+    // False refuses the request.
+    using Writer = std::function<bool(const QByteArray &value,
+                                      const Request &request)>;
+    using Reader = std::function<QByteArray()>;
+
+    GattCharacteristic(const QDBusConnection &bus, const QString &path,
+                       const QString &uuid, const QStringList &flags,
+                       QObject *parent);
+
+    void setWriter(Writer writer) { m_writer = std::move(writer); }
+    void setReader(Reader reader) { m_reader = std::move(reader); }
+    // Sends a notification to the connected device.
+    void notify(const QByteArray &value);
+
+    QString path() const { return m_path; }
+    QVariantMap properties(const QString &servicePath) const;
+
+private:
+    friend class GattCharacteristicAdaptor;
+
+    QDBusConnection m_bus;
+    QString m_path;
+    QString m_uuid;
+    QStringList m_flags;
+    Writer m_writer;
+    Reader m_reader;
+};
+
+// The services and advertisements this process offers, as objects on the bus.
+class GattServer : public QObject
+{
+    Q_OBJECT
+    Q_DISABLE_COPY(GattServer)
+
+public:
+    explicit GattServer(const QDBusConnection &bus, QObject *parent = nullptr);
+    ~GattServer() override;
+
+    // Adds a service and an advertisement for it. Two 128-bit UUIDs do not
+    // fit in one advertisement, and this BlueZ cannot put the second one in
+    // the scan response, so each service has its own; the kernel takes turns.
+    void addService(const QString &uuid);
+    // Adds to the service added last.
+    GattCharacteristic *addCharacteristic(const QString &uuid,
+                                          const QStringList &flags);
+
+    QString rootPath() const;
+    QStringList advertisementPaths() const { return m_advertisements; }
+    BluezObjects objects() const;
+
+private:
+    struct Service {
+        QString path;
+        QString uuid;
+        QList<GattCharacteristic *> characteristics;
+    };
+
+    QDBusConnection m_bus;
+    QList<Service> m_services;
+    QStringList m_advertisements;
+};
+
+#endif // GATTSERVER_H

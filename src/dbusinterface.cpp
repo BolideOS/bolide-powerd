@@ -11,6 +11,8 @@
 #include "displaycontroller.h"
 #include "systemcontroller.h"
 #include "heartratestrap.h"
+#include "phonehealth.h"
+#include "phonesync.h"
 #include "mcuhistorysync.h"
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -682,6 +684,15 @@ void DBusInterface::setHeartRateStrap(HeartRateStrap *strap)
                 this, &DBusInterface::HeartRateStrapChanged);
 }
 
+void DBusInterface::setPhoneSync(PhoneSync *sync, PhoneHealth *health)
+{
+    m_phoneSync = sync;
+    m_phoneHealth = health;
+    if (m_phoneSync)
+        connect(m_phoneSync, &PhoneSync::changed,
+                this, &DBusInterface::PhoneSyncChanged);
+}
+
 void DBusInterface::onProfileManagerActiveProfileChanged(const QString &id, const QString &name)
 {
     emit ActiveProfileChanged(id, name);
@@ -1227,6 +1238,45 @@ bool DBusInterface::SetHeartRateStrap(const QString &address,
 bool DBusInterface::CheckHeartRateStrap()
 {
     return m_strap && m_strap->check();
+}
+
+QString DBusInterface::SyncNow()
+{
+    return m_phoneSync ? m_phoneSync->request(QStringLiteral("manual"))
+                       : QStringLiteral("failed");
+}
+
+QString DBusInterface::GetPhoneSyncState()
+{
+    return compactJson(m_phoneSync ? m_phoneSync->toJson() : QJsonObject());
+}
+
+QString DBusInterface::BeginPhoneSync()
+{
+    if (!m_phoneSync)
+        return QStringLiteral("{}");
+    QJsonObject terms = m_phoneSync->begin(requestCaller());
+    terms.insert(QStringLiteral("battery"), m_batteryMonitor->level());
+    return compactJson(terms);
+}
+
+void DBusInterface::FinishPhoneSync(const QString &result, bool phoneKnown)
+{
+    if (m_phoneSync)
+        m_phoneSync->finish(result, phoneKnown);
+}
+
+QString DBusInterface::RequestPhoneHealth(const QString &category,
+                                          qlonglong sinceMs)
+{
+    return compactJson(m_phoneHealth
+        ? m_phoneHealth->request(category, sinceMs) : QJsonObject());
+}
+
+bool DBusInterface::AcknowledgePhoneHealth(const QString &messageJson)
+{
+    return m_phoneHealth && m_phoneHealth->acknowledge(
+        QJsonDocument::fromJson(messageJson.toUtf8()).object());
 }
 
 int DBusInterface::GetDisplayTimeoutMs()
