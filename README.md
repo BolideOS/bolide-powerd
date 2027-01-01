@@ -1321,7 +1321,8 @@ phone until the next sync, and everything else is synced. The sync has a
 Bluetooth requirement of its own
 (`phone-sync`), so Bluetooth goes off afterwards unless the user, a workout or a
 profile wants it. If something else is connected by then, such as headphones, it
-is left to the idle shutdown. Only the main process of `bolide-syncd.service`
+is left to the idle shutdown. That is checked once `bolide-syncd` has let go of
+the phone, up to 3 times if the answer is unclear; then Bluetooth goes off. Only the main process of `bolide-syncd.service`
 may begin a sync, fetch health data or end it; powerd asks the bus and systemd
 who is calling.
 
@@ -1341,8 +1342,10 @@ A new phone pairs only after `PairPhone`, which only the user's session may call
 powerd then starts one timer of 5 minutes that nothing extends. Pairing ends with
 it, 2 s after an app or phone has synced for the first time, with
 `CancelPairPhone` (the page was left), in airplane mode, and when `bolide-syncd`
-fails or dies. Each time powerd itself sets BlueZ's `Pairable` to false; should
-powerd fail as well, `PairableTimeout` does it after the same 5 minutes.
+fails or dies. powerd alone opens and closes BlueZ's `Pairable` for it
+(`PairingWindow`), one step at a time. BlueZ gets the same 5 minutes as
+`PairableTimeout` first, which is lifted only after BlueZ has confirmed that
+pairing is closed. It ends pairing if powerd dies or BlueZ refuses 5 times.
 
 Being paired is not enough to be served: a phone must have paired in that time, or
 have completed a sync before. All others are refused, such as one that was paired
@@ -1350,7 +1353,13 @@ in some other way; remove that pairing on both sides and pair it again here.
 
 Writes need a response: where BlueZ 5.79 may take writes without one, it never
 answers the others. The first phone to write is the only one served until
-the sync ends, and no health data is sent while another phone is connected.
+the sync ends.
+
+BlueZ sends a value to every connected device that has subscribed, and restores
+subscriptions of paired devices without a word. So no health data is sent, or
+announced, while another device is connected. The exception is headphones and heart
+rate straps that the watch itself has connected to, which the kernel tells. Ones
+that connected by themselves hold health data back until they are gone.
 
 A sync ends 2 s after every app that has synced before is done, 20 s after the
 last one when another may still come, after 2 minutes of silence, or after 10
@@ -1377,7 +1386,8 @@ stay connected: SilentPulse sends each set that changes, ended by
 `bolide-syncd` (`PhoneHealthChanged`), which keeps one mark for it. Microcore is
 told at once after a workout or `SyncNow`, and otherwise at most every 15
 minutes, but only while it is subscribed and not syncing. The mark is gone once it
-comes for its data. Without Microcore this holds nothing awake.
+has finished a sync that began after that, with at least one `ack` powerd
+accepted. Without Microcore this holds nothing awake.
 
 powerd decides everything about power. The sync has Bluetooth through its own
 requirement (`phone-sync`), not through the user's switch, which does show it as
@@ -1394,8 +1404,10 @@ lock. The sync is paused, and its requirement gone, while:
   the screen comes on or Bluetooth comes up for something else, and three after
   `SyncNow`, `PairPhone`, or switching Bluetooth on. No timer waits for that.
 
-After a failure Bluetooth is switched off and on. When instant is switched off,
-Bluetooth goes off at once unless something else wants it. `SyncNow` keeps the
+After a failure Bluetooth is switched off and on, unless something else uses it.
+When instant is switched off or paused, Bluetooth goes off as after any other
+sync, so headphones keep it on. If the user switched Bluetooth off, it goes off
+at once. `SyncNow` keeps the
 connection and asks Microcore to sync. `PairPhone` interrupts instant; the phone
 is told `live` in it as well, so that it comes back.
 

@@ -28,6 +28,7 @@ constexpr int kLongestHoldMs = 2 * 60 * 1000;
 constexpr int kSettleMs = 2000;
 // An instant sync then waits until the watch is used.
 constexpr int kMostFailures = 3;
+constexpr int kProbes = 3;
 const QString kInstant = QStringLiteral("instant");
 const QString kManual = QStringLiteral("manual");
 const QString kPairing = QStringLiteral("pairing");
@@ -79,6 +80,8 @@ PhoneSync::PhoneSync(RadioController *radios, SubsystemController *subsystems,
         m_opened = !m_radios->bleRequested();
     });
     connect(m_radios, &RadioController::bleSwitched, this, [this](bool on) {
+        if (m_handingOver)
+            return;
         m_switchedOff = !on;
         if (on)
             m_failures = 0;
@@ -259,7 +262,10 @@ void PhoneSync::onLimit()
         return;
     case Stage::Closing:
         qWarning() << "Phone sync: slow to end";
-        close();
+        if (m_serviceRuns)
+            serviceEnded();
+        else
+            close();
         return;
     default:
         break;
@@ -279,11 +285,17 @@ QJsonObject PhoneSync::begin(const QString &caller)
                   ? m_pairing.remainingTime() + m_timing.closingMs
                   : m_timing.syncMs);
     m_caller = caller;
+    if (m_reason == kPairing && m_service.openPairing) {
+        QPointer<PhoneSync> self(this);
+        m_service.openPairing(m_pairing.remainingTime() / 1000, [self] {
+            if (self && self->m_pairing.isActive())
+                self->endPairing(kFailed);
+        });
+    }
     emit changed();
     return {{QStringLiteral("reason"), m_reason},
             {QStringLiteral("opened"), m_opened},
-            {QStringLiteral("live"), canGoLive()},
-            {QStringLiteral("pairing_s"), m_pairing.remainingTime() / 1000}};
+            {QStringLiteral("live"), canGoLive()}};
 }
 
 void PhoneSync::hold(int ms)
@@ -391,20 +403,20 @@ void PhoneSync::enter(Stage stage, int limitMs)
 void PhoneSync::startService()
 {
     enter(Stage::Starting, m_timing.beginMs);
-    const quint64 run = ++m_run;
+    const quint64 serial = ++m_serial;
     m_serviceRuns = true;
     QPointer<PhoneSync> self(this);
     if (m_service.start)
-        m_service.start([self, run] {
-            if (!self || run != self->m_run)
+        m_service.start([self, serial] {
+            if (!self || serial != self->m_serial || !self->m_serviceRuns)
                 return;
+            if (self->m_stage == Stage::Closing) {
+                self->serviceEnded();
+                return;
+            }
             self->m_serviceRuns = false;
-            if (self->m_stage == Stage::Starting ||
-                self->m_stage == Stage::Syncing ||
-                self->m_stage == Stage::Live)
+            if (self->m_stage != Stage::Idle)
                 self->fail("the sync service ended without a word");
-            else if (self->m_stage == Stage::Closing && self->m_bluetoothStays)
-                self->close();
         });
     emit changed();
 }
@@ -440,41 +452,64 @@ void PhoneSync::end(const QString &result)
         ++m_failures;
     if (m_radios->syncSubsystem() == kBluetooth)
         m_radios->syncCompleted();
+    m_failed = result == kFailed;
+    if (!m_serviceRuns)
+        serviceEnded();
+}
+
+// By now it has let go of the phone, so what is still connected is something
+// else, such as headphones.
+void PhoneSync::serviceEnded()
+{
+    m_serviceRuns = false;
+    enter(Stage::Closing, m_timing.closingMs);
     // After a failure the radio starts afresh as well.
-    m_bluetoothStays =
-        m_pairing.isActive() || (canGoLive() && result != kFailed);
-    if (m_bluetoothStays) {
-        if (!m_serviceRuns)
-            close();
-        return;
-    }
-    // Nothing but this sync wanted Bluetooth for an instant one.
-    if (live || !m_probe || !m_subsystems->isActive(kBluetooth) ||
-        m_subsystems->isRequiredByOther(kBluetooth, {kOwner})) {
+    if (m_pairing.isActive() || (canGoLive() && !m_failed))
+        close();
+    else if (!m_probe || !m_subsystems->isActive(kBluetooth) ||
+             m_subsystems->isRequiredByOther(kBluetooth, {kOwner}) ||
+             (isLive() && m_switchedOff))
         releaseBluetooth(false);
-        return;
-    }
+    else
+        probe(kProbes);
+}
+
+void PhoneSync::probe(int triesLeft)
+{
     const quint64 serial = ++m_serial;
     QPointer<PhoneSync> self(this);
-    m_probe([self, serial](HelperProbe::Activity activity) {
-        if (self && serial == self->m_serial &&
-            self->m_stage == Stage::Closing)
-            self->releaseBluetooth(activity != HelperProbe::Activity::Idle);
+    m_probe([self, serial, triesLeft](HelperProbe::Activity activity) {
+        const auto current = [self, serial] {
+            return self && serial == self->m_serial &&
+                self->m_stage == Stage::Closing;
+        };
+        if (!current())
+            return;
+        if (activity != HelperProbe::Activity::Unknown || triesLeft == 1)
+            self->releaseBluetooth(activity == HelperProbe::Activity::Active);
+        else
+            QTimer::singleShot(self->m_timing.probeMs, self,
+                               [self, current, triesLeft] {
+                if (current())
+                    self->probe(triesLeft - 1);
+            });
     });
 }
 
 void PhoneSync::releaseBluetooth(bool inUse)
 {
-    // As if the user had asked for it: the idle shutdown takes over.
-    if (inUse)
+    // As if the user had asked for it: the idle shutdown takes over. It is not
+    // the user's word for an instant sync, though.
+    if (inUse) {
+        m_handingOver = true;
         m_radios->startScheduledSync(kBluetooth);
+        m_handingOver = false;
+    }
     m_subsystems->requestRequirements(
         kOwner, {}, QStringLiteral("phone sync ended"));
-    if (m_stage != Stage::Closing)
-        return;
-    m_bluetoothStays = m_subsystems->isRequiredByOther(kBluetooth, {kOwner});
-    if (!m_subsystems->isActive(kBluetooth) ||
-        (m_bluetoothStays && !m_serviceRuns))
+    if (m_stage == Stage::Closing &&
+        (!m_subsystems->isActive(kBluetooth) ||
+         m_subsystems->isRequiredByOther(kBluetooth, {kOwner})))
         close();
 }
 
@@ -493,7 +528,7 @@ void PhoneSync::close()
     else
         updateLive();
     // Kept for a sync that is not wanted any more.
-    if (m_stage == Stage::Idle && m_bluetoothStays)
+    if (m_stage == Stage::Idle)
         m_subsystems->requestRequirements(
             kOwner, {}, QStringLiteral("phone sync ended"));
 }

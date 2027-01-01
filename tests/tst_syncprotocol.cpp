@@ -48,7 +48,7 @@ public:
         requests.append({category, sinceMs});
         last = reply;
     }
-    void acknowledge(const QJsonObject &message) override
+    void acknowledge(const QJsonObject &message, Accepted) override
     {
         acks.append(message);
     }

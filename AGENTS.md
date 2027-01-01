@@ -22,6 +22,7 @@ protocol, the limits and the results.
 |---|---|
 | `RadioSyncScheduler` | wakes the watch at the times the user chose |
 | `PhoneSync` | turns Bluetooth on, starts and stops `bolide-syncd`, turns Bluetooth off |
+| `PairingWindow` | lets new phones pair, and closes that again |
 | `PhoneHealth`, `HealthStore` | own the health data and what the phone still lacks |
 | `src/syncd/` (`bolide-syncd`) | carries the messages; runs only during a sync or while Instant is on, as the user, not as root |
 

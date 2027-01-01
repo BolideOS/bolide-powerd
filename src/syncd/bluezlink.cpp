@@ -5,6 +5,8 @@
 
 #include "bluezlink.h"
 
+#include "hcilinks.h"
+
 #include <QDBusArgument>
 #include <QDBusPendingCallWatcher>
 #include <QDBusVariant>
@@ -42,6 +44,7 @@ BluezLink::BluezLink(const QDBusConnection &bus, GattServer *server,
     : QObject(parent)
     , m_bus(bus)
     , m_server(server)
+    , m_connectedByWatch(isConnectedByWatch)
     , m_watcher(kService, bus, QDBusServiceWatcher::WatchForUnregistration)
 {
     connect(&m_watcher, &QDBusServiceWatcher::serviceUnregistered,
@@ -87,19 +90,8 @@ void BluezLink::publish(Pairing pairing, bool quiet)
     set(QStringLiteral("Powered"), true, [this] {
         if (m_pairing == Pairing::Keep)
             registerServices();
-        else if (m_pairing == Pairing::Off)
-            setPairable(false, [this] { registerServices(); });
         else
-            call(m_adapter, kProperties, QStringLiteral("Set"),
-                 {kAdapter, QStringLiteral("PairableTimeout"),
-                  QVariant::fromValue(QDBusVariant(
-                      QVariant::fromValue(quint32(m_pairingSeconds))))},
-                 [this](const QDBusMessage &reply) {
-                if (!succeeded(reply))
-                    emit failed();
-                else if (m_pairing == Pairing::On)
-                    setPairable(true, [this] { registerServices(); });
-            });
+            setPairable(false, [this] { registerServices(); });
     });
 }
 
@@ -120,10 +112,9 @@ void BluezLink::registerServices()
 void BluezLink::close(const QString &device, std::function<void()> done)
 {
     const auto restore = [this, done] {
-        const bool ends = m_pairing == Pairing::On;
         m_pairing = Pairing::Keep;
-        if (ends || m_pairableChanged)
-            set(kPairable, !ends, done);
+        if (m_pairableChanged)
+            set(kPairable, true, done);
         else
             done();
     };
@@ -160,7 +151,7 @@ bool BluezLink::hasOtherListener(const QString &device) const
         bool accessory = false;
         for (const QString &uuid : kAccessories)
             accessory = accessory || services.contains(uuid);
-        if (!accessory)
+        if (!accessory || !m_connectedByWatch(address(it.key())))
             return true;
     }
     return false;

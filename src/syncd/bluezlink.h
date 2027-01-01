@@ -27,18 +27,14 @@ public:
 
     // Looks for the adapter; ready() follows once BlueZ has one.
     void start();
-    enum class Pairing { Keep, On, Off };
+    enum class Pairing { Keep, Off };
     // Opens the watch to phones: registers the services and advertises. Until
-    // close() new phones can pair, cannot, or that stays as it is. A quiet one
+    // close() new phones cannot pair, or that stays as it is. A quiet one
     // has a single advertisement, which is enough for a phone that knows the
     // watch: with two, the kernel swaps them every 2 s while the watch is
     // awake.
     void publish(Pairing pairing, bool quiet = false);
-    // To be set before publish(Pairing::On): BlueZ closes it by itself after
-    // this, in case nobody else does.
-    void setPairingTime(int seconds) { m_pairingSeconds = seconds; }
-    // Puts pairing back as it was, or ends it after Pairing::On. Lets go of the
-    // device unless that is empty.
+    // Puts pairing back as it was and, unless empty, lets go of a device.
     void close(const QString &device, std::function<void()> done);
 
     // Of a device known to BlueZ, by its object path.
@@ -46,8 +42,13 @@ public:
     QStringList pairedAddresses() const;
     // Whether a device other than this one is connected and could have
     // subscribed to our values: BlueZ sends them to everyone who did.
-    // Headphones and heart rate straps do not.
+    // Headphones and heart rate straps do not, but anything can say that it is
+    // one: only those count that the watch itself has connected to.
     bool hasOtherListener(const QString &device) const;
+    void setConnectedByWatch(std::function<bool(const QString &address)> check)
+    {
+        m_connectedByWatch = std::move(check);
+    }
 
 signals:
     void ready();
@@ -79,12 +80,12 @@ private:
 
     QDBusConnection m_bus;
     GattServer *m_server;
+    std::function<bool(const QString &address)> m_connectedByWatch;
     QDBusServiceWatcher m_watcher;
     QString m_adapter;
     QVariantMap m_adapterProperties;
     Pairing m_pairing = Pairing::Keep;
     bool m_pairableChanged = false;
-    int m_pairingSeconds = 0;
     bool m_quiet = false;
     QHash<QString, QVariantMap> m_devices;
 };

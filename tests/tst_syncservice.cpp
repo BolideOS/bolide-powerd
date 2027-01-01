@@ -302,7 +302,12 @@ public:
                {QStringLiteral("category"), category},
                {QStringLiteral("pad"), QString(3000, QLatin1Char('x'))}});
     }
-    void acknowledge(const QJsonObject &) override { ++acks; }
+    void acknowledge(const QJsonObject &, Accepted done) override
+    {
+        ++acks;
+        done(accepts);
+    }
+    bool accepts = true;
     int acks = 0;
 };
 
@@ -451,7 +456,6 @@ void TestSyncService::start(const QString &reason, int afterCompletionMs,
     PowerdClient::Terms terms;
     terms.reason = reason;
     terms.battery = 70;
-    terms.pairingSeconds = 300;
     terms.opened = opened;
     terms.live = live;
     m_holds.clear();
@@ -645,11 +649,9 @@ void TestSyncService::testPairingOnlyWhenAsked_data()
     QTest::addColumn<QStringList>("after");
     const QStringList none;
     const QStringList on{QStringLiteral("Pairable on")};
-    // BlueZ ends it in time if nobody else does.
-    const QStringList timed{QStringLiteral("PairableTimeout 300")};
     const QStringList off{QStringLiteral("Pairable off")};
-    QTest::newRow("pairing") << "pairing" << true << false << timed + on << off;
-    QTest::newRow("already") << "pairing" << true << true << timed << off;
+    // powerd's to open and close.
+    QTest::newRow("pairing") << "pairing" << true << false << none << none;
     QTest::newRow("sync now") << "manual" << true << true << off << on;
     QTest::newRow("schedule") << "scheduled" << true << true << off << on;
     // Headphones may be pairing just now.
@@ -699,12 +701,26 @@ void TestSyncService::testHealthIsForOnePhone()
                  .value(QStringLiteral("type")).toString(),
              QStringLiteral("error"));
     QCOMPARE(m_heard.value("a003").size(), 1);
-    // Headphones do not.
+    // Something that says it is headphones may do so too.
     m_bluez->setConnected(kOther, false);
     m_bluez->setConnected(kHeadphones, true);
     QTest::qWait(20);
     say("a002", request);
+    QTRY_COMPARE(m_heard.value("a002").size(), 2);
+    QCOMPARE(m_heard.value("a003").size(), 1);
+    // Those that the watch has connected to do not.
+    m_service->setConnectedByWatch([](const QString &address) {
+        return address == QLatin1String("CC");
+    });
+    say("a002", request);
     QTRY_COMPARE(m_heard.value("a003").size(), 2);
+    // Another phone is none, even if the watch has connected to it.
+    m_service->setConnectedByWatch([](const QString &) { return true; });
+    m_bluez->setConnected(kOther, true);
+    QTest::qWait(20);
+    say("a002", request);
+    QTRY_COMPARE(m_heard.value("a002").size(), 3);
+    QCOMPARE(m_heard.value("a003").size(), 2);
 }
 
 void TestSyncService::testSecondPhoneIsRefused()
@@ -934,15 +950,48 @@ void TestSyncService::testHealthDataWaitsForMicrocore()
     // Not again within 15 minutes, unless it is urgent.
     m_service->noteHealthData(false);
     QCOMPARE(told(), 1);
-    // It comes for everything, so nothing is left to tell.
-    say("a002", json("{'type':'request_data','category':'hr'}"));
-    // Not while it is at it, but afterwards.
+    // Not while it is at it, but afterwards: this is newer than what it got.
+    const QJsonObject request =
+        json("{'type':'request_data','category':'hr'}");
+    const QJsonObject done = json("{'type':'sync_complete'}");
+    const QJsonObject ack = json("{'type':'ack','category':'hr'}");
+    say("a002", request);
+    say("a002", ack);
     m_service->noteHealthData(true);
     QCOMPARE(told(), 1);
-    say("a002", json("{'type':'sync_complete'}"));
+    say("a002", done);
     QCOMPARE(told(), 2);
-    say("a002", json("{'type':'sync_complete'}"));
-    QCOMPARE(told(), 2);
+    // Nothing confirmed, or not accepted: still to be told.
+    say("a002", request);
+    say("a002", done);
+    m_service->noteHealthData(true);
+    QCOMPARE(told(), 3);
+    m_health->accepts = false;
+    say("a002", request);
+    say("a002", ack);
+    say("a002", done);
+    m_health->accepts = true;
+    QVERIFY(m_service->hasHealthToTell());
+    // Cut short after the first confirmation.
+    say("a002", request);
+    say("a002", ack);
+    m_bluez->setConnected(kPhone, false);
+    QTest::qWait(20);
+    QVERIFY(m_service->hasHealthToTell());
+    m_bluez->setConnected(kPhone, true);
+    say("a002", request);
+    say("a002", ack);
+    say("a002", done);
+    QVERIFY(!m_service->hasHealthToTell());
+    QCOMPARE(told(), 3);
+
+    // It would be refused now, so it is told once the other is gone.
+    m_bluez->setConnected(kOther, true);
+    QTest::qWait(20);
+    m_service->noteHealthData(true);
+    QCOMPARE(told(), 3);
+    m_bluez->setConnected(kOther, false);
+    QTRY_COMPARE(told(), 4);
 }
 
 void TestSyncService::testCutTransferIsNoFailure_data()

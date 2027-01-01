@@ -27,8 +27,6 @@ public:
         bool opened = false;
         // Tell the phone to stay connected: an instant sync runs or follows.
         bool live = false;
-        // For "pairing": how long a phone can still pair.
-        int pairingSeconds = 0;
         int battery = -1;
     };
 
@@ -46,7 +44,7 @@ public:
 
     void request(const QString &category, qint64 sinceMs,
                  Reply reply) override;
-    void acknowledge(const QJsonObject &message) override;
+    void acknowledge(const QJsonObject &message, Accepted done) override;
 
 signals:
     // There is health data the phone has not seen.

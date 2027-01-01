@@ -70,12 +70,12 @@ events()
         where k.Name = 'Phone' and c.DateDeleted = 0"
 }
 
-# A phone syncs only after it has paired in the time for that. BlueZ gets the
-# limit first.
+# A phone syncs only after it has paired in the time for that, which is powerd's
+# to open and close.
 SYNCD_TEST_REASON=pairing
 sync_once paired "--set empty --only link" "$@"
 expect paired 'log["finished"] == ["synced", ["link"]]'
-expect paired 'log["set"] == [["PairableTimeout", 300], ["Pairable", False]]'
+expect paired 'log["set"] == []'
 SYNCD_TEST_REASON=scheduled
 
 sync_once first "--set full" "$@"

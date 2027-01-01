@@ -17,13 +17,14 @@ class HealthSource
 {
 public:
     using Reply = std::function<void(const QJsonObject &response)>;
+    using Accepted = std::function<void(bool accepted)>;
 
     virtual ~HealthSource() = default;
     // Always replies: with the data message, or an empty object when there is
     // none to be had, as for a category that does not exist.
     virtual void request(const QString &category, qint64 sinceMs,
                          Reply reply) = 0;
-    virtual void acknowledge(const QJsonObject &message) = 0;
+    virtual void acknowledge(const QJsonObject &message, Accepted done) = 0;
 };
 
 // The Microcore sync protocol, defined in the phone app's
@@ -58,6 +59,8 @@ public:
     QByteArray watchState() const;
 
 signals:
+    // The phone has confirmed some health data.
+    void acknowledged();
     void sendControl(const QJsonObject &message);
     void sendData(const QJsonObject &message);
     void completed();

@@ -10,6 +10,8 @@ add_library(syncd-core STATIC
     gattadaptors.h
     gattserver.cpp
     gattserver.h
+    hcilinks.cpp
+    hcilinks.h
     linkchannel.cpp
     linkchannel.h
     microcorechannel.cpp

@@ -245,7 +245,7 @@ class Fake:
     def BeginPhoneSync(self, _sender, _path, _arguments, invocation):
         invocation.return_value(GLib.Variant("(s)", (json.dumps(
             {"reason": REASON, "opened": not LIVE, "live": LIVE,
-             "pairing_s": 300, "battery": 64}),)))
+             "battery": 64}),)))
 
     def FinishPhoneSync(self, _sender, _path, arguments, invocation):
         self.log["finished"] = list(arguments.unpack())

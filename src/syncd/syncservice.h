@@ -46,6 +46,11 @@ public:
     // Microcore hears of it once it listens and is not busy: at once if it is
     // urgent, and otherwise not more often than every 15 minutes.
     void noteHealthData(bool urgent);
+    bool hasHealthToTell() const { return m_healthPending; }
+    void setConnectedByWatch(std::function<bool(const QString &address)> check)
+    {
+        m_bluez.setConnectedByWatch(std::move(check));
+    }
 
 signals:
     // Result is SessionTracker's, or "failed". Apps are those that have
@@ -98,8 +103,11 @@ private:
     QString m_phone;
     int m_mtu = 0;
     QDeadlineTimer m_awake{0};
-    // Microcore has not come for it yet.
+    // Microcore has not got it yet. It has once it finished a batch that began
+    // after that and confirmed some of it.
     bool m_healthPending = false;
+    bool m_healthAsked = false;
+    bool m_healthConfirmed = false;
     bool m_healthUrgent = false;
     QDeadlineTimer m_healthTold{0};
     GattCharacteristic *m_control = nullptr;

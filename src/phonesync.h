@@ -41,6 +41,9 @@ public:
         // not start.
         std::function<void(std::function<void()> ended)> start;
         std::function<void()> stop;
+        // A new phone can pair from now on, for this long at most.
+        std::function<void(int seconds, std::function<void()> failed)>
+            openPairing;
         // No new phone can pair any more, whatever the service did.
         std::function<void()> endPairing;
     };
@@ -53,8 +56,10 @@ public:
         int beginMs = 40 * 1000;
         // Past bolide-syncd's own limit of ten minutes.
         int syncMs = 11 * 60 * 1000;
-        // To turn Bluetooth off again.
+        // For the service to end, and then to turn Bluetooth off.
         int closingMs = 30 * 1000;
+        // Before asking again what uses Bluetooth, when that is not clear.
+        int probeMs = 2 * 1000;
         int pairingMs = 5 * 60 * 1000;
     };
 
@@ -86,8 +91,8 @@ public:
     // For bolide-syncd. Only the first to begin after the service was started
     // is listened to, by its unique bus name; begin() gives anyone else an
     // empty object. The terms are the reason ("instant" too), as "opened"
-    // whether Bluetooth is on only for this sync, as "live" whether an instant
-    // one runs or follows, and as "pairing_s" how long a phone can still pair.
+    // whether Bluetooth is on only for this sync, and as "live" whether an
+    // instant one runs or follows.
     QJsonObject begin(const QString &caller);
     // Whether the caller is in charge of the running sync.
     bool servedBy(const QString &caller) const;
@@ -132,6 +137,8 @@ private:
     QString whyPaused() const;
     bool canGoLive() const { return m_live && whyPaused().isEmpty(); }
     void updateLive();
+    void serviceEnded();
+    void probe(int triesLeft);
     void releaseBluetooth(bool inUse);
     void close();
     void onBluetoothState(const QString &state);
@@ -153,11 +160,8 @@ private:
     QString m_caller;
     // Tells an answer to this sync from one to an earlier sync.
     quint64 m_serial = 0;
-    // The same for the end of the service.
-    quint64 m_run = 0;
     bool m_serviceRuns = false;
-    // The end is the service's then, and not Bluetooth's.
-    bool m_bluetoothStays = false;
+    bool m_failed = false;
     bool m_bluetoothUp = false;
     bool m_opened = false;
 
@@ -165,6 +169,7 @@ private:
     QTimer m_pairing;
     bool m_live = false;
     bool m_switchedOff = false;
+    bool m_handingOver = false;
     QString m_yield;
     int m_failures = 0;
 

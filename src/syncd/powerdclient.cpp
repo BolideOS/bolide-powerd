@@ -49,8 +49,6 @@ void PowerdClient::begin(std::function<void(const Terms *)> handler)
         terms.reason = values.value(QStringLiteral("reason")).toString();
         terms.opened = values.value(QStringLiteral("opened")).toBool();
         terms.live = values.value(QStringLiteral("live")).toBool();
-        terms.pairingSeconds =
-            values.value(QStringLiteral("pairing_s")).toInt();
         terms.battery = values.value(QStringLiteral("battery")).toInt(-1);
         handler(&terms);
     });
@@ -81,12 +79,14 @@ void PowerdClient::request(const QString &category, qint64 sinceMs,
     });
 }
 
-void PowerdClient::acknowledge(const QJsonObject &message)
+void PowerdClient::acknowledge(const QJsonObject &message, Accepted done)
 {
     call(QStringLiteral("AcknowledgePhoneHealth"),
          {QString::fromUtf8(
              QJsonDocument(message).toJson(QJsonDocument::Compact))},
-         [](const QDBusMessage &) {});
+         [done](const QDBusMessage &reply) {
+        done(reply.arguments().value(0).toBool());
+    });
 }
 
 void PowerdClient::call(const QString &method, const QVariantList &arguments,

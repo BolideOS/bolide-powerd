@@ -41,6 +41,7 @@
 #include "userlifecyclecontroller.h"
 #include "phonehealth.h"
 #include "buscaller.h"
+#include "pairingwindow.h"
 #include "phonesync.h"
 #include "clocksettingswatcher.h"
 #include "displaybrightness.h"
@@ -506,6 +507,7 @@ int main(int argc, char *argv[])
         process->start(QStringLiteral("/bin/systemctl"), arguments);
     };
     const QString syncUnit = QStringLiteral("bolide-syncd.service");
+    PairingWindow pairing(QDBusConnection::systemBus());
     phoneSync.setService({
         [systemctl, syncUnit](std::function<void()> ended) {
             systemctl({QStringLiteral("start"), QStringLiteral("--wait"),
@@ -515,23 +517,10 @@ int main(int argc, char *argv[])
             systemctl({QStringLiteral("stop"), QStringLiteral("--no-block"),
                        syncUnit}, nullptr);
         },
-        [] {
-            const auto set = [](const char *property, const QVariant &value) {
-                QDBusMessage message = QDBusMessage::createMethodCall(
-                    QStringLiteral("org.bluez"),
-                    QStringLiteral("/org/bluez/hci0"),
-                    QStringLiteral("org.freedesktop.DBus.Properties"),
-                    QStringLiteral("Set"));
-                message << QStringLiteral("org.bluez.Adapter1")
-                        << QLatin1String(property)
-                        << QVariant::fromValue(QDBusVariant(value));
-                message.setAutoStartService(false);
-                QDBusConnection::systemBus().asyncCall(message);
-            };
-            set("Pairable", false);
-            // BlueZ remembers the limit bolide-syncd set for this time.
-            set("PairableTimeout", 0u);
-        }});
+        [&pairing](int seconds, std::function<void()> failed) {
+            pairing.open(seconds, std::move(failed));
+        },
+        [&pairing] { pairing.close(); }});
     phoneSync.setProbe([&app](std::function<void(HelperProbe::Activity)> report) {
         HelperProbe::run(
             &app, QStringLiteral("/usr/libexec/bolide-bluetooth-activity"),

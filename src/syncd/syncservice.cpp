@@ -87,6 +87,8 @@ SyncService::SyncService(const QDBusConnection &systemBus,
     connect(&m_link, &LinkChannel::completed, this,
             [this] { onCompleted(kLinkChannel); });
 
+    connect(&m_microcore, &MicrocoreChannel::acknowledged,
+            this, [this] { m_healthConfirmed = true; });
     connect(&m_bluez, &BluezLink::devicePaired, this, &SyncService::onPaired);
     connect(&m_bluez, &BluezLink::ready, this, &SyncService::onReady);
     connect(&m_bluez, &BluezLink::deviceDisconnected,
@@ -118,7 +120,6 @@ void SyncService::start(const PowerdClient::Terms &terms)
         // powerd says when it is over.
         timing.silenceMs = timing.afterCompletionMs = timing.limitMs;
         m_server.setAdvertisedName(QSysInfo::machineHostName());
-        m_bluez.setPairingTime(terms.pairingSeconds);
     }
     m_tracker->setTiming(timing);
     connect(m_tracker, &SessionTracker::finished, this, &SyncService::finish);
@@ -144,10 +145,11 @@ void SyncService::onReady()
     if (m_terms.reason == QLatin1String("bluetooth") &&
         m_state.phones().isEmpty())
         finish(QStringLiteral("no_phone"));
-    // Only someone at the watch can have a new phone to pair. Bluetooth that is
-    // on for other things keeps its setting: headphones need it to pair.
+    // Only someone at the watch can have a new phone to pair, and powerd lets it.
+    // Bluetooth that is on for other things keeps its setting: headphones need
+    // it to pair.
     else if (isPairing())
-        m_bluez.publish(BluezLink::Pairing::On);
+        m_bluez.publish(BluezLink::Pairing::Keep);
     else if (isInstant())
         m_bluez.publish(BluezLink::Pairing::Keep, true);
     else
@@ -164,9 +166,11 @@ void SyncService::attach(GattCharacteristic *characteristic,
         [this](const GattCharacteristic::Request &request) {
         return accept(request);
     }, [this, characteristic, channel, receive](const QByteArray &value) {
-        // It gets everything there is up to now.
-        if (channel == kMicrocoreChannel && !m_tracker->isBusy(channel))
-            m_healthPending = m_healthUrgent = false;
+        // It asks for everything there is up to now.
+        if (channel == kMicrocoreChannel && !m_tracker->isBusy(channel)) {
+            m_healthAsked = m_healthPending;
+            m_healthConfirmed = false;
+        }
         m_tracker->noteTraffic(channel);
         stayAwake(kTrafficMs);
         const QJsonObject message = m_assemblers[characteristic].add(value);
@@ -217,6 +221,7 @@ void SyncService::stayAwake(int ms)
 void SyncService::noteHealthData(bool urgent)
 {
     m_healthPending = true;
+    m_healthAsked = false;
     m_healthUrgent = m_healthUrgent || urgent;
     announceHealthData();
 }
@@ -226,7 +231,8 @@ void SyncService::announceHealthData()
 {
     if (!isInstant() || m_finished || !m_healthPending ||
         m_phone.isEmpty() || !m_control->hasListener() ||
-        m_tracker->isBusy() || (!m_healthUrgent && !m_healthTold.hasExpired()))
+        m_tracker->isBusy() || m_bluez.hasOtherListener(m_phone) ||
+        (!m_healthUrgent && !m_healthTold.hasExpired()))
         return;
     m_healthUrgent = false;
     m_healthTold.setRemainingTime(kHealthMs);
@@ -256,8 +262,11 @@ void SyncService::onConnected(const QString &device)
 
 void SyncService::onDisconnected(const QString &device)
 {
-    if (device != m_phone)
+    if (device != m_phone) {
+        // It may have been in the way.
+        announceHealthData();
         return;
+    }
     m_tracker->noteDisconnection();
     m_phone.clear();
     // Make way for another phone.
@@ -278,6 +287,8 @@ void SyncService::onCompleted(const QString &channel)
     const bool isNew =
         m_state.noteCompleted(channel) || m_newPhones.contains(m_phone);
     m_tracker->noteCompleted(channel);
+    if (channel == kMicrocoreChannel && m_healthAsked && m_healthConfirmed)
+        m_healthPending = m_healthUrgent = false;
     // One app is set up at a time.
     if (isPairing() && isNew)
         m_tracker->expectNoMore();

@@ -40,7 +40,10 @@ void MicrocoreChannel::receiveControl(const QJsonObject &message)
     if (type == QLatin1String("request_data")) {
         requestData(message);
     } else if (type == QLatin1String("ack")) {
-        m_health->acknowledge(message);
+        m_health->acknowledge(message, [this](bool accepted) {
+            if (accepted)
+                emit acknowledged();
+        });
     } else if (type == QLatin1String("sync_complete") ||
                type == QLatin1String("sync_completed")) {
         emit completed();
