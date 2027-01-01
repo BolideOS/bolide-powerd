@@ -24,6 +24,7 @@ class RadioIdleWatch : public QObject
 public:
     static constexpr int DEFAULT_TIMEOUT_MS = 2 * 60 * 1000;
     static constexpr int DEFAULT_POLL_MS = 15 * 1000;
+    static constexpr int SWITCH_OFF_MS = 60 * 1000;
     using Activity = HelperProbe::Activity;
     using Report = std::function<void(Activity)>;
     using Probe = std::function<void(Report)>;
@@ -61,8 +62,11 @@ public:
     void setWakeLockDirectory(const QString &directory);
 
     // The user's request changed: start or stop watching, optionally from a
-    // fresh clock.
+    // fresh clock. Switching off takes a while: the wake lock stays for that,
+    // until noteSettled() or for SWITCH_OFF_MS.
     void sync(bool restartClock);
+    // The radio is off, or could not be switched off.
+    void noteSettled();
     // Cue to look again right away, e.g. when an audio lease ends.
     void activityMayHaveChanged();
     QJsonObject diagnostics() const;

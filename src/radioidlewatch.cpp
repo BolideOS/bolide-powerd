@@ -20,6 +20,7 @@ qint64 nowMs()
 // qBound() binds these by reference, so C++14 needs a definition.
 constexpr int RadioIdleWatch::DEFAULT_TIMEOUT_MS;
 constexpr int RadioIdleWatch::DEFAULT_POLL_MS;
+constexpr int RadioIdleWatch::SWITCH_OFF_MS;
 
 RadioIdleWatch::RadioIdleWatch(const QString &radio,
                                const QByteArray &wakeLockName, Owner owner,
@@ -87,12 +88,18 @@ void RadioIdleWatch::setWakeLockDirectory(const QString &directory)
 void RadioIdleWatch::sync(bool restart)
 {
     if (!m_owner.requested() || !m_probe) {
+        const bool switchedOff = m_timer.isActive() && !m_owner.requested();
         m_timer.stop();
         m_probeInFlight = false;
         ++m_probeGeneration;
         m_idleSinceMs = -1;
         m_kickUntilMs = 0;
-        releaseWakeLock();
+        if (switchedOff) {
+            m_wakeLockUntilMs = 0;
+            holdWakeLock(SWITCH_OFF_MS);
+        } else if (m_owner.requested()) {
+            releaseWakeLock();
+        }
         return;
     }
     m_timer.setInterval(m_pollMs);
@@ -102,6 +109,12 @@ void RadioIdleWatch::sync(bool restart)
     }
     if (restart)
         restartClock();
+}
+
+void RadioIdleWatch::noteSettled()
+{
+    if (!m_timer.isActive())
+        releaseWakeLock();
 }
 
 void RadioIdleWatch::restartClock()

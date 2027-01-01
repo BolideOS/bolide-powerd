@@ -510,6 +510,8 @@ private slots:
     void testIdleShutdownAfterUnclearChecks();
     void testIdleShutdownHoldsAWakeLockOnlyWhileCounting_data();
     void testIdleShutdownHoldsAWakeLockOnlyWhileCounting();
+    void testWakeLockLastsUntilTheRadioIsOff_data();
+    void testWakeLockLastsUntilTheRadioIsOff();
     void testIdleShutdownCountsEachRadioSeparately();
     void testAirplaneModeOverridesPolicyButNotManualRadios();
     void testScheduledSyncStartsARadioTheIdleWatchThenStops_data();
@@ -2922,7 +2924,7 @@ void TestSubsystems::testIdleShutdownAfterUnclearChecks()
     answer = RadioIdleWatch::Activity::Unknown;
     poll(1);
     QVERIFY(!radio.bleRequested());
-    QVERIFY(!watch.m_wakeLockHeld);
+    QTRY_VERIFY(!watch.m_wakeLockHeld);
 }
 
 void TestSubsystems::testIdleShutdownHoldsAWakeLockOnlyWhileCounting_data()
@@ -2994,7 +2996,84 @@ void TestSubsystems::testIdleShutdownHoldsAWakeLockOnlyWhileCounting()
     QVERIFY(pollIdleWatch(watch));
     QVERIFY(held());
     QVERIFY(target.request(false));
-    QVERIFY(!held());
+    QTRY_VERIFY(!held());
+}
+
+void TestSubsystems::testWakeLockLastsUntilTheRadioIsOff_data()
+{
+    QTest::addColumn<bool>("ble");
+    QTest::addColumn<QString>("how");
+    for (const char *how : {"idle", "user", "airplane", "fails"}) {
+        for (bool ble : {true, false})
+            QTest::newRow(qPrintable(QStringLiteral("%1 %2").arg(
+                ble ? QStringLiteral("bluetooth") : QStringLiteral("wifi"),
+                QLatin1String(how)))) << ble << how;
+    }
+}
+
+void TestSubsystems::testWakeLockLastsUntilTheRadioIsOff()
+{
+    QFETCH(bool, ble);
+    QFETCH(QString, how);
+    QTemporaryDir dir;
+    for (const char *name : {"wake_lock", "wake_unlock"})
+        QFile(dir.filePath(QLatin1String(name))).open(QIODevice::WriteOnly);
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    RadioController radio(&controller);
+    const IdleTarget target{radio, ble};
+    RadioIdleWatch &watch = target.watch();
+    watch.setWakeLockDirectory(dir.path());
+    watch.setProbe([](RadioIdleWatch::Report report) {
+        report(RadioIdleWatch::Activity::Idle);
+    });
+    QVERIFY(target.request(true));
+    QTRY_VERIFY(controller.isActive(target.subsystem()) &&
+                !controller.isTransitioning());
+    QVERIFY(watch.m_wakeLockHeld);
+    if (how == QLatin1String("fails"))
+        runner.failStops = target.subsystem();
+    bool heldWhenOff = false;
+    connect(&controller, &SubsystemController::subsystemStateChanged, this,
+            [&](const QString &subsystem, const QString &state) {
+        if (subsystem == target.subsystem() &&
+            state == QLatin1String("inactive"))
+            heldWhenOff = watch.m_wakeLockHeld;
+    });
+    if (how == QLatin1String("user")) {
+        QVERIFY(target.request(false));
+    } else if (how == QLatin1String("airplane")) {
+        radio.setAirplaneMode(true);
+    } else {
+        watch.m_idleSinceMs = testNowMs() - 121000;
+        QVERIFY(pollIdleWatch(watch));
+    }
+    QVERIFY(!target.requested());
+    QVERIFY(controller.isActive(target.subsystem()));
+    QVERIFY(watch.m_wakeLockHeld);
+    QFile lock(dir.filePath(QStringLiteral("wake_lock")));
+    QVERIFY(lock.open(QIODevice::ReadOnly));
+    const qint64 heldMs = lock.readAll().split(' ').at(1).toLongLong() / 1000000;
+    QVERIFY(heldMs >= RadioIdleWatch::SWITCH_OFF_MS &&
+            heldMs <= RadioIdleWatch::SWITCH_OFF_MS + 3000);
+    if (how == QLatin1String("fails")) {
+        QSignalSpy tries(&controller,
+                         &SubsystemController::transitionStateChanged);
+        QTRY_VERIFY(!tries.isEmpty() &&
+                    !tries.last().first().toBool());
+        // It is tried again, so the lock stays.
+        QTest::qWait(20);
+        QVERIFY(controller.isTransitioning());
+        QVERIFY(watch.m_wakeLockHeld);
+        // As after the last try.
+        controller.requestShutdown();
+        emit controller.transitionStateChanged(false, QStringLiteral("test"));
+        QTRY_VERIFY(!watch.m_wakeLockHeld);
+        return;
+    }
+    QTRY_VERIFY(!watch.m_wakeLockHeld);
+    QVERIFY(heldWhenOff);
+    QVERIFY(!controller.isActive(target.subsystem()));
 }
 
 void TestSubsystems::testIdleShutdownCountsEachRadioSeparately()

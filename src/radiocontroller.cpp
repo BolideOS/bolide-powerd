@@ -49,6 +49,15 @@ RadioController::RadioController(SubsystemController *subsystems,
                                &RadioController::setWifiState))
 {
     qDebug() << "RadioController: Initializing radio control subsystem";
+    // Queued, so that a retry or a next transition is under way by then.
+    if (m_subsystems)
+        connect(m_subsystems, &SubsystemController::transitionStateChanged,
+                this, [this](bool transitioning) {
+            if (transitioning || m_subsystems->isTransitioning())
+                return;
+            m_bleIdle->noteSettled();
+            m_wifiIdle->noteSettled();
+        }, Qt::QueuedConnection);
     
     if (!m_subsystems) {
         QDBusConnection systemBus = QDBusConnection::systemBus();
@@ -168,6 +177,8 @@ void RadioController::stop()
     m_manualWifiRequested = false;
     m_bleIdle->sync(false);
     m_wifiIdle->sync(false);
+    m_bleIdle->noteSettled();
+    m_wifiIdle->noteSettled();
 }
 
 bool RadioController::applyConfig(const RadioConfig &config)
