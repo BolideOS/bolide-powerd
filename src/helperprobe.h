@@ -1,7 +1,7 @@
 #ifndef HELPERPROBE_H
 #define HELPERPROBE_H
 
-#include <QString>
+#include <QStringList>
 
 #include <functional>
 
@@ -17,7 +17,8 @@ enum class Activity { Active, Idle, Unknown };
 constexpr int kTimeoutMs = 5000;
 
 void run(QObject *parent, const QString &program,
-         std::function<void(Activity)> report);
+         std::function<void(Activity)> report,
+         const QStringList &arguments = {});
 
 } // namespace HelperProbe
 

@@ -1,10 +1,9 @@
 // The phone sync's lifecycle in powerd, with a fake subsystem helper and a
 // fake sync service.
 
+#include "bluetoothactivity.h"
 #include "buscaller.h"
-#include "heartratestrap.h"
 #include "pairingwindow.h"
-#include "phonedisconnect.h"
 #include "phonesync.h"
 #include "radioidlewatch.h"
 #include "radiocontroller.h"
@@ -12,7 +11,6 @@
 #include "userlifecyclecontroller.h"
 
 #include <QDBusConnectionInterface>
-#include <QDBusMetaType>
 #include <QDBusVirtualObject>
 #include <QJsonArray>
 #include <QSignalSpy>
@@ -96,8 +94,8 @@ private slots:
     void testLeavingInstantReleasesBluetooth();
     void testHeadphonesOutlastInstant_data();
     void testHeadphonesOutlastInstant();
-    void testPhoneLeftConnectedHoldsNothing_data();
-    void testPhoneLeftConnectedHoldsNothing();
+    void testPhonesLeftConnectedHoldNothing_data();
+    void testPhonesLeftConnectedHoldNothing();
     void testUnclearActivityIsAskedAgain_data();
     void testUnclearActivityIsAskedAgain();
     void testInstantHoldsOnlyForTraffic();
@@ -113,7 +111,6 @@ private slots:
     void testInstantTellsOfHealthData();
     void testWhoIsCalling();
     void testPairingWindow();
-    void testOnlyThePhoneIsDisconnected();
     void testPairingWindowThatDoesNotClose();
     void testPairingWindowThatDoesNotOpen();
     void testInstantEndsAProfileWindow();
@@ -153,7 +150,6 @@ private:
     int m_pairingSeconds = 0;
     std::function<void()> m_pairingFailed;
     bool m_slowToStop = false;
-    bool m_phoneConnected = false;
     int m_probes = 0;
     std::function<void()> m_serviceEnded;
     HelperProbe::Activity m_activity = HelperProbe::Activity::Idle;
@@ -188,7 +184,6 @@ void TestPhoneSync::create()
     m_service.clear();
     m_pairingsEnded = 0;
     m_slowToStop = false;
-    m_phoneConnected = false;
     m_probes = 0;
     m_subsystems.reset(new SubsystemController(&m_runner));
     m_radios.reset(new RadioController(m_subsystems.get()));
@@ -208,17 +203,10 @@ void TestPhoneSync::create()
             m_pairingSeconds = seconds;
             m_pairingFailed = failed;
         },
-        [this] { ++m_pairingsEnded; },
-        [this](std::function<void()> done) {
-            m_phoneConnected = false;
-            QTimer::singleShot(0, m_sync.get(), done);
-        }});
+        [this] { ++m_pairingsEnded; }});
     m_sync->setProbe([this](std::function<void(HelperProbe::Activity)> report) {
         ++m_probes;
-        m_answerProbe = [this, report] {
-            report(m_phoneConnected ? HelperProbe::Activity::Active
-                                    : m_activity);
-        };
+        m_answerProbe = [this, report] { report(m_activity); };
         if (!m_holdProbe)
             m_answerProbe();
     });
@@ -736,47 +724,73 @@ void TestPhoneSync::testHeadphonesOutlastInstant()
     QVERIFY(!m_radios->bleRequested());
 }
 
-void TestPhoneSync::testPhoneLeftConnectedHoldsNothing_data()
+void TestPhoneSync::testPhonesLeftConnectedHoldNothing_data()
 {
     QTest::addColumn<QString>("how");
-    QTest::addColumn<bool>("headphones");
-    QTest::newRow("crash") << "crash" << false;
-    QTest::newRow("crash, headphones") << "crash" << true;
-    QTest::newRow("crash of an instant one") << "instant" << false;
-    QTest::newRow("stop timeout") << "timeout" << false;
+    QTest::addColumn<QStringList>("connected");
+    const QStringList one{QStringLiteral("A1")};
+    const QStringList two{QStringLiteral("A1"), QStringLiteral("A2")};
+    const QStringList headphones = two + QStringList{QStringLiteral("CC")};
+    for (const char *how : {"crash", "instant", "timeout"}) {
+        const auto add = [how](const char *what, const QStringList &connected) {
+            QTest::newRow(qPrintable(QStringLiteral("%1, %2").arg(
+                QLatin1String(how), QLatin1String(what))))
+                << how << connected;
+        };
+        add("one phone", one);
+        add("two phones", two);
+        add("headphones too", headphones);
+    }
 }
 
-void TestPhoneSync::testPhoneLeftConnectedHoldsNothing()
+void TestPhoneSync::testPhonesLeftConnectedHoldNothing()
 {
     QFETCH(QString, how);
-    QFETCH(bool, headphones);
+    QFETCH(QStringList, connected);
+    const auto write = [this](const char *name, const QByteArray &content) {
+        QFile file(m_dir->filePath(QLatin1String(name)));
+        QVERIFY(file.open(QIODevice::WriteOnly) &&
+                file.write(content) == content.size());
+        file.setPermissions(file.permissions() | QFileDevice::ExeOwner);
+    };
+    write("state.json", "{\"phones\":[\"A1\",\"A2\"]}");
+    // As bolide-bluetooth-activity does it.
+    write("activity", "#!/bin/sh\n"
+          "for device in $(cat \"${0%/*}/connected\"); do\n"
+          "case \" $* \" in *\" $device \"*) ;; *) exit 0 ;; esac\n"
+          "done\nexit 1\n");
+    write("connected", connected.join(QLatin1Char(' ')).toUtf8());
+    const auto probe = [this](RadioIdleWatch::Report report) {
+        probeBluetooth(m_sync.get(), m_dir->filePath(QStringLiteral("activity")),
+                       m_dir->filePath(QStringLiteral("state.json")), report);
+    };
+    m_sync->setProbe(probe);
+    RadioIdleWatch &idle = m_radios->bleIdle();
+    idle.setTimeoutMs(50);
+    idle.setPollMs(10);
+    idle.setProbe(probe);
     PhoneSync::Timing timing;
-    timing.closingMs = 30;
+    if (how == QLatin1String("timeout"))
+        timing.closingMs = 200;
     m_sync->setTiming(timing);
-    m_activity = headphones ? HelperProbe::Activity::Active
-                            : HelperProbe::Activity::Idle;
-    m_phoneConnected = true;
     if (how == QLatin1String("crash")) {
         m_sync->request(QStringLiteral("scheduled"));
         QTRY_COMPARE(m_service.size(), 1);
         m_sync->begin(kSyncd);
         endService();
-    } else if (how == QLatin1String("instant")) {
-        goLive();
-        m_sync->setYield(QStringLiteral("low_battery"));
     } else {
-        m_slowToStop = true;
+        m_slowToStop = how == QLatin1String("timeout");
         goLive();
         m_sync->setLive(false);
     }
     QTRY_VERIFY(!m_sync->active());
-    QVERIFY(!m_phoneConnected);
+    const bool headphones = connected.contains(QStringLiteral("CC"));
+    QTest::qWait(150);
     QCOMPARE(m_radios->bleRequested(), headphones);
-    QTRY_COMPARE(bluetoothRequested(), headphones);
-    // A service that does not stop is told once more.
-    QCOMPARE(m_service.count(QStringLiteral("stop")),
-             how == QLatin1String("timeout") ? 2
-                 : how == QLatin1String("instant") ? 1 : 0);
+    QCOMPARE(bluetoothRequested(), headphones);
+    // The phones do not hold it once those are gone.
+    write("connected", "A1 A2");
+    QTRY_VERIFY(!bluetoothRequested());
 }
 
 void TestPhoneSync::testUnclearActivityIsAskedAgain_data()
@@ -1145,75 +1159,6 @@ public:
     // Of these values.
     QString refused = QStringLiteral("false");
 };
-
-// BlueZ's devices.
-class FakeDevices : public QDBusVirtualObject
-{
-public:
-    explicit FakeDevices(QDBusConnection connection) : bus(connection)
-    {
-        const auto add = [this](const char *name, bool connected) {
-            objects[QDBusObjectPath(QStringLiteral("/dev_%1")
-                                        .arg(QLatin1String(name)))] = {
-                {QStringLiteral("org.bluez.Device1"),
-                 {{QStringLiteral("Address"), QLatin1String(name)},
-                  {QStringLiteral("Connected"), connected}}}};
-        };
-        add("AA", true);
-        add("BB", true);
-        add("CC", false);
-        bus.registerVirtualObject(QStringLiteral("/"), this,
-                                  QDBusConnection::SubPath);
-        bus.registerService(QStringLiteral("org.bluez"));
-    }
-    ~FakeDevices() override
-    {
-        bus.unregisterObject(QStringLiteral("/"),
-                             QDBusConnection::UnregisterTree);
-        bus.unregisterService(QStringLiteral("org.bluez"));
-    }
-    QString introspect(const QString &) const override { return QString(); }
-    bool handleMessage(const QDBusMessage &message,
-                       const QDBusConnection &) override
-    {
-        if (message.member() == QLatin1String("Disconnect")) {
-            disconnected << message.path();
-            bus.send(message.createReply());
-        } else {
-            bus.send(message.createReply(QVariant::fromValue(objects)));
-        }
-        return true;
-    }
-
-    QDBusConnection bus;
-    StrapObjects objects;
-    QStringList disconnected;
-};
-
-void TestPhoneSync::testOnlyThePhoneIsDisconnected()
-{
-    const QString path = m_dir->filePath(QStringLiteral("state.json"));
-    QVERIFY(syncPhones(path).isEmpty());
-    QFile file(path);
-    QVERIFY(file.open(QIODevice::WriteOnly));
-    file.write("{\"digests\":{},\"phones\":[\"AA\",\"CC\"]}");
-    file.close();
-    const QStringList phones = syncPhones(path);
-    QCOMPARE(phones, (QStringList{QStringLiteral("AA"), QStringLiteral("CC")}));
-
-    int done = 0;
-    const auto finished = [&done] { ++done; };
-    // Without BlueZ there is nothing to wait for.
-    disconnectPhones(QDBusConnection::sessionBus(), phones, finished);
-    QTRY_COMPARE(done, 1);
-    qDBusRegisterMetaType<StrapInterfaces>();
-    qDBusRegisterMetaType<StrapObjects>();
-    FakeDevices devices(QDBusConnection::connectToBus(
-        QDBusConnection::SessionBus, QStringLiteral("devices")));
-    disconnectPhones(QDBusConnection::sessionBus(), phones, finished);
-    QTRY_COMPARE(done, 2);
-    QCOMPARE(devices.disconnected, QStringList{QStringLiteral("/dev_AA")});
-}
 
 const QStringList kOpens{QStringLiteral("PairableTimeout 300"),
                          QStringLiteral("Pairable true")};

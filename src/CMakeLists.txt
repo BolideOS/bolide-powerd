@@ -2,6 +2,7 @@ set(POWERD_CORE_SOURCES
     profilemodel.cpp
     profilemanager.cpp
     batterymonitor.cpp
+    bluetoothactivity.cpp
     powersupplyobserver.cpp
     subsystemcontroller.cpp
     subsystempolicy.cpp
@@ -32,7 +33,6 @@ set(POWERD_CORE_SOURCES
     phonehealth.cpp
     buscaller.cpp
     pairingwindow.cpp
-    phonedisconnect.cpp
     phonesync.cpp
     mcedisplayadapter.cpp
     mcecompatibilitybridge.cpp
@@ -53,6 +53,7 @@ set(POWERD_CORE_HEADERS
     profilemodel.h
     profilemanager.h
     batterymonitor.h
+    bluetoothactivity.h
     powersupplyobserver.h
     subsystemcontroller.h
     subsystempolicy.h
@@ -84,7 +85,6 @@ set(POWERD_CORE_HEADERS
     phonehealth.h
     buscaller.h
     pairingwindow.h
-    phonedisconnect.h
     phonesync.h
     mcedisplayadapter.h
     mcecompatibilitybridge.h

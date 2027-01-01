@@ -262,13 +262,7 @@ void PhoneSync::onLimit()
         return;
     case Stage::Closing:
         qWarning() << "Phone sync: slow to end";
-        // It may have reported and not ended. systemd kills it in this time.
-        if (m_serviceRuns && !m_slowToStop) {
-            m_slowToStop = true;
-            if (m_service.stop)
-                m_service.stop();
-            enter(Stage::Closing, m_timing.closingMs);
-        } else if (m_serviceRuns)
+        if (m_serviceRuns)
             serviceEnded();
         else
             close();
@@ -411,7 +405,6 @@ void PhoneSync::startService()
     enter(Stage::Starting, m_timing.beginMs);
     const quint64 serial = ++m_serial;
     m_serviceRuns = true;
-    m_slowToStop = false;
     QPointer<PhoneSync> self(this);
     if (m_service.start)
         m_service.start([self, serial] {
@@ -469,33 +462,11 @@ void PhoneSync::serviceEnded()
     m_serviceRuns = false;
     enter(Stage::Closing, m_timing.closingMs);
     // After a failure the radio starts afresh as well.
-    if (m_pairing.isActive() || (canGoLive() && !m_failed)) {
+    if (m_pairing.isActive() || (canGoLive() && !m_failed))
         close();
-        return;
-    }
-    // The service has let go of the phone, unless it crashed. Where Bluetooth is
-    // on for something else, only an instant sync ends the connection.
-    if (!m_service.disconnect || !m_subsystems->isActive(kBluetooth) ||
-        (!m_opened && !isLive() &&
-         m_subsystems->isRequiredByOther(kBluetooth, {kOwner}))) {
-        letGo();
-        return;
-    }
-    const quint64 serial = ++m_serial;
-    QPointer<PhoneSync> self(this);
-    m_service.disconnect([self, serial] {
-        if (self && serial == self->m_serial &&
-            self->m_stage == Stage::Closing)
-            self->letGo();
-    });
-}
-
-// What is still connected is something else than the phone, such as headphones.
-void PhoneSync::letGo()
-{
-    if (!m_probe || !m_subsystems->isActive(kBluetooth) ||
-        m_subsystems->isRequiredByOther(kBluetooth, {kOwner}) ||
-        (isLive() && m_switchedOff))
+    else if (!m_probe || !m_subsystems->isActive(kBluetooth) ||
+             m_subsystems->isRequiredByOther(kBluetooth, {kOwner}) ||
+             (isLive() && m_switchedOff))
         releaseBluetooth(false);
     else
         probe(kProbes);

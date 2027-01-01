@@ -41,8 +41,8 @@
 #include "userlifecyclecontroller.h"
 #include "phonehealth.h"
 #include "buscaller.h"
+#include "bluetoothactivity.h"
 #include "pairingwindow.h"
-#include "phonedisconnect.h"
 #include "phonesync.h"
 #include "clocksettingswatcher.h"
 #include "displaybrightness.h"
@@ -521,19 +521,18 @@ int main(int argc, char *argv[])
         [&pairing](int seconds, std::function<void()> failed) {
             pairing.open(seconds, std::move(failed));
         },
-        [&pairing] { pairing.close(); },
-        [home](std::function<void()> done) {
-            disconnectPhones(
-                QDBusConnection::systemBus(),
-                syncPhones(home + QStringLiteral(
-                    "/.local/share/bolide-syncd/state.json")),
-                std::move(done));
-        }});
-    phoneSync.setProbe([&app](std::function<void(HelperProbe::Activity)> report) {
-        HelperProbe::run(
-            &app, QStringLiteral("/usr/libexec/bolide-bluetooth-activity"),
-            std::move(report));
-    });
+        [&pairing] { pairing.close(); }});
+    const auto bluetoothActivity =
+        [&app, &audioLeases, home](RadioIdleWatch::Report report) {
+        if (audioLeases.leaseCount() > 0)
+            report(HelperProbe::Activity::Active);
+        else
+            probeBluetooth(
+                &app, QStringLiteral("/usr/libexec/bolide-bluetooth-activity"),
+                home + QStringLiteral("/.local/share/bolide-syncd/state.json"),
+                std::move(report));
+    };
+    phoneSync.setProbe(bluetoothActivity);
     phoneSync.setWakeLockDirectory(QStringLiteral("/sys/power"));
     // The idle watch takes over whatever the sync leaves on.
     QObject::connect(&phoneSync, &PhoneSync::finished, &radioController,
@@ -568,8 +567,7 @@ int main(int argc, char *argv[])
         QStringLiteral("/sys/power"));
     // Two minutes, as when it is idle. A strap or a workout holds it in any case.
     radioController.bleIdle().setMostUnclear(8);
-    radioController.bleIdle().setHelper(
-        QStringLiteral("/usr/libexec/bolide-bluetooth-activity"));
+    radioController.bleIdle().setProbe(bluetoothActivity);
     radioController.wifiIdle().setWakeLockDirectory(
         QStringLiteral("/sys/power"));
     radioController.wifiIdle().setHelper(

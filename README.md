@@ -1322,14 +1322,15 @@ phone until the next sync, and everything else is synced. The sync has a
 Bluetooth requirement of its own
 (`phone-sync`), so Bluetooth goes off afterwards unless the user, a workout or a
 profile wants it. If something else is connected by then, such as headphones, it
-is left to the idle shutdown. That is checked once `bolide-syncd` has ended and
-let go of the phone; if it crashed, powerd disconnects the phones in its
-`state.json` itself. The check is made up to 3 times if the answer is unclear;
-then Bluetooth goes off. The idle shutdown switches it off after 2 minutes
-without use, and also after 8 checks (2 minutes) that were unclear with no use
-seen in between. An audio lease, a workout or a strap it follows holds it on.
-Only the main process of `bolide-syncd.service` may
-begin a sync, fetch health data or end it; powerd asks the bus and systemd who is
+is left to the idle shutdown. That is checked once `bolide-syncd` has ended. The
+phones in its `state.json` do not count, and neither do they for the idle
+shutdown: one that is still connected goes with Bluetooth, or stays if something
+else uses that. A phone that plays sound counts through its audio lease. The
+check is made up to 3 times if the answer is unclear; then Bluetooth goes off.
+The idle shutdown switches it off after 2 minutes without use, and also after 8
+checks (2 minutes) that were unclear with no use seen in between. An audio lease,
+a workout or a strap it follows holds it on. Only the main process of
+`bolide-syncd.service` may begin a sync, fetch health data or end it; powerd asks the bus and systemd who is
 calling.
 
 It offers two GATT services through BlueZ, for two independent phone apps:

@@ -7,7 +7,8 @@
 #include <memory>
 
 void HelperProbe::run(QObject *parent, const QString &program,
-                      std::function<void(Activity)> report)
+                      std::function<void(Activity)> report,
+                      const QStringList &arguments)
 {
     auto *process = new QProcess(parent);
     const auto reported = std::make_shared<bool>(false);
@@ -41,5 +42,5 @@ void HelperProbe::run(QObject *parent, const QString &program,
     });
     QTimer::singleShot(kTimeoutMs, process,
                        [finish] { finish(Activity::Unknown); });
-    process->start(program, QStringList());
+    process->start(program, arguments);
 }
