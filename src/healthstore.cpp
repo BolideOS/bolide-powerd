@@ -414,6 +414,8 @@ bool HealthStore::createTables()
     addColumn("phone_unsent", "late_ms",
               "INTEGER NOT NULL DEFAULT 9223372036854775807");
     addColumn("phone_unsent", "after_id", "TEXT NOT NULL DEFAULT ''");
+    // The from_ms that after_id belongs to: older versions move only from_ms.
+    addColumn("phone_unsent", "after_ms", "INTEGER NOT NULL DEFAULT 0");
     // No step row is older than this unless another version stored it.
     addColumn("phone_unsent", "first_ms",
               "INTEGER NOT NULL DEFAULT 9223372036854775807");
@@ -466,15 +468,20 @@ bool HealthStore::takeOver()
     const QDate today = QDate::currentDate();
     qint64 known = 0;
     qint64 oldest = 0;
-    bool changed = false;
+    bool stored = false;
+    bool pruned = false;
     sqlite3_stmt *stmt = nullptr;
+    // Pruning takes the oldest first: with our oldest step row still there, no
+    // later one is missing.
     if (sqlite3_prepare_v2(m_db,
             "SELECT complete_from_ms, (SELECT MIN(ts) FROM health_samples "
             "WHERE metric IN ('steps','steps_superseded') AND ts>=?), "
             "EXISTS(SELECT 1 FROM health_samples WHERE noted=0) OR "
             "EXISTS(SELECT 1 FROM workout_state "
-            "WHERE noted_at IS NOT updated_at) OR "
-            "(first_ms<9223372036854775807 AND first_ms IS NOT (" FIRST_STEP ")) "
+            "WHERE noted_at IS NOT updated_at), "
+            "first_ms<9223372036854775807 AND NOT EXISTS("
+            "SELECT 1 FROM health_samples WHERE ts=first_ms "
+            "AND metric IN ('steps','steps_superseded')) "
             "FROM phone_unsent WHERE category='steps'",
             -1, &stmt, nullptr) != SQLITE_OK)
         return false;
@@ -484,25 +491,30 @@ bool HealthStore::takeOver()
     if (sqlite3_step(stmt) == SQLITE_ROW) {
         known = sqlite3_column_int64(stmt, 0);
         oldest = sqlite3_column_int64(stmt, 1);
-        changed = sqlite3_column_int(stmt, 2) != 0;
+        stored = sqlite3_column_int(stmt, 2) != 0;
+        pruned = sqlite3_column_int(stmt, 3) != 0;
     }
     sqlite3_finalize(stmt);
-    if (known != 0 && !changed)
+    if (known != 0 && !stored && !pruned)
         return true;
-    if (changed && !exec("UPDATE phone_unsent SET from_ms=0, after_id='', "
+    if ((stored || pruned) && !exec("UPDATE phone_unsent SET from_ms=0, after_id='', "
                          "late_ms=9223372036854775807"))
         return false;
+    qint64 from = known;
     // Older versions pruned to the minute: the oldest day may be a part of one.
-    // With the clock behind, that waits for the next start.
-    const QDate day = QDateTime::fromMSecsSinceEpoch(oldest).date();
-    if (day > today)
-        return true;
-    const qint64 todayMs = today.startOfDay().toMSecsSinceEpoch();
-    const qint64 from = qMax(
-        // One set by a clock that was ahead means nothing.
-        known <= todayMs ? known : 0,
-        oldest == 0 ? 1
-            : qMin(day.addDays(1).startOfDay().toMSecsSinceEpoch(), todayMs));
+    if (known == 0 || pruned) {
+        const QDate day = QDateTime::fromMSecsSinceEpoch(oldest).date();
+        // With the clock behind, that waits for the next start.
+        if (day > today)
+            return true;
+        const qint64 todayMs = today.startOfDay().toMSecsSinceEpoch();
+        from = qMax(
+            // One set by a clock that was ahead means nothing.
+            known <= todayMs ? known : 0,
+            oldest == 0 ? 1
+                : qMin(day.addDays(1).startOfDay().toMSecsSinceEpoch(),
+                       todayMs));
+    }
     const bool ok = exec("BEGIN IMMEDIATE") &&
         runUpdate("UPDATE phone_unsent SET complete_from_ms=? "
                   "WHERE category='steps'", [from](sqlite3_stmt *stmt) {
@@ -4801,7 +4813,8 @@ bool HealthStore::unsent(const QString &category, Unsent &unsent)
     const QByteArray name = category.toUtf8();
     if (!runUpdate(
             "UPDATE phone_unsent SET from_ms=MIN(from_ms,late_ms), "
-            "after_id=CASE WHEN late_ms<=from_ms THEN '' ELSE after_id END, "
+            "after_id=CASE WHEN late_ms<=from_ms OR after_ms<>from_ms "
+            "THEN '' ELSE after_id END, "
             "late_ms=9223372036854775807 WHERE category=?",
             [&name](sqlite3_stmt *stmt) {
             sqlite3_bind_text(stmt, 1, name.constData(), -1, SQLITE_STATIC);
@@ -4828,7 +4841,8 @@ bool HealthStore::settleUnsent(const QString &category, const Unsent &next)
     const QByteArray name = category.toUtf8();
     const QByteArray after = next.afterId.toUtf8();
     return runUpdate(
-        "UPDATE phone_unsent SET from_ms=?, after_id=? WHERE category=?",
+        "UPDATE phone_unsent SET from_ms=?1, after_ms=?1, after_id=?2 "
+        "WHERE category=?3",
         [&](sqlite3_stmt *stmt) {
         sqlite3_bind_int64(stmt, 1, next.fromMs);
         sqlite3_bind_text(stmt, 2, after.constData(), after.size(),
