@@ -43,6 +43,8 @@ private slots:
     void testStepsFollowTheTimeZone();
     void testPruningLeavesWholeDays();
     void testUpgradeOfThePreviousVersion();
+    void testFirstDayOfAnOldDatabase_data();
+    void testFirstDayOfAnOldDatabase();
     void testAnotherVersionRanInBetween_data();
     void testAnotherVersionRanInBetween();
     void testAnotherVersionOnlyReplaced_data();
@@ -173,6 +175,7 @@ void TestPhoneHealth::testUpgradeSendsEverythingOnce()
     sqlite3_close(db);
 
     HealthStore store(path);
+    store.setRetentionDays(6);
     PhoneHealth health(&store);
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     const Totals all = takeSteps(health, nowMs);
@@ -803,6 +806,7 @@ void TestPhoneHealth::testUpgradeOfThePreviousVersion()
         nullptr, nullptr, nullptr), SQLITE_OK);
     sqlite3_close(db);
     HealthStore store(path);
+    store.setRetentionDays(3);
     PhoneHealth health(&store);
     const Totals expected{{day(2), 7}, {day(1), 0}, {day(0), 0}};
     QCOMPARE(takeSteps(health), expected);
@@ -905,6 +909,53 @@ private:
     sqlite3 *m_db = nullptr;
     bool m_ok = false;
 };
+
+void TestPhoneHealth::testFirstDayOfAnOldDatabase_data()
+{
+    QTest::addColumn<int>("version");
+    QTest::addColumn<int>("keptDays");
+    QTest::addColumn<bool>("whole");
+    for (int i = 0; i < 2; ++i) {
+        const auto add = [i](const char *name, int keptDays, bool whole) {
+            QTest::newRow(qPrintable(QStringLiteral("%1, %2").arg(
+                QLatin1String(kOldHealthSql[i].commit), QLatin1String(name))))
+                << i << keptDays << whole;
+        };
+        add("far from pruned", 30, true);
+        add("just younger", 4, true);
+        add("near the limit", 3, false);
+        add("at the limit", 2, false);
+    }
+}
+
+// Steps on Monday and Tuesday, and this version from Wednesday on.
+void TestPhoneHealth::testFirstDayOfAnOldDatabase()
+{
+    QFETCH(int, version);
+    QFETCH(int, keptDays);
+    QFETCH(bool, whole);
+    const QString path = m_tempDir.path() +
+        QStringLiteral("/first%1-%2.db").arg(version).arg(keptDays);
+    {
+        OldHealthStore old(kOldHealthSql[version], path);
+        QVERIFY(old.isOpen());
+        // It adds this where it is missing.
+        QVERIFY(old.run("ALTER TABLE health_samples "
+                        "ADD COLUMN workout_session_id TEXT", {}));
+        QVERIFY(old.write(row("steps", at(2, 8), 100)));
+        QVERIFY(old.write(row("steps", at(1, 8), 200)));
+    }
+    HealthStore store(path);
+    store.setRetentionDays(keptDays);
+    PhoneHealth health(&store);
+    Totals expected{{day(2), 100}, {day(1), 200}, {day(0), 0}};
+    if (!whole)
+        expected.remove(day(2));
+    QCOMPARE(takeSteps(health), expected);
+    // Nor does it change once more.
+    store.close();
+    QCOMPARE(takeSteps(health), expected);
+}
 
 void TestPhoneHealth::testAnotherVersionRanInBetween_data()
 {
