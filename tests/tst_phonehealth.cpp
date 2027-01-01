@@ -32,6 +32,7 @@ private slots:
     void testLargeWorkoutBacklog_data();
     void testLargeWorkoutBacklog();
     void testWorkoutStoredBehindTheMark();
+    void testWorkoutPagesGoOnThroughWritesAndRestarts();
     void testHasMore();
     void testStepsAreWholeDays();
     void testLateStepsResendTheirWholeDay();
@@ -40,6 +41,8 @@ private slots:
     void testStepsFollowTheTimeZone_data();
     void testStepsFollowTheTimeZone();
     void testPruningLeavesWholeDays();
+    void testUpgradeOfThePreviousVersion();
+    void testPruningIsAllOrNothing();
 
 private:
     // What the phone keeps: the last total it got for a day.
@@ -123,7 +126,9 @@ void TestPhoneHealth::testAckCommitsOnlyExactRange()
 
     PhoneHealth health(&store);
     const auto unsentMs = [&store] {
-        return store.unsent(QStringLiteral("hr")).fromMs;
+        HealthStore::Unsent unsent;
+        store.unsent(QStringLiteral("hr"), unsent);
+        return unsent.fromMs;
     };
     QJsonObject ack = health.request(QStringLiteral("hr"), 0);
     QVERIFY(unsentMs() <= sample.ts);
@@ -146,7 +151,8 @@ void TestPhoneHealth::testUpgradeSendsEverythingOnce()
     {
         HealthStore store(path);
         QVERIFY(store.open());
-        QVERIFY(store.writeSamples({row("steps", at(5, 8), 100),
+        QVERIFY(store.writeSamples({row("steps", at(6, 8), 10),
+                                    row("steps", at(5, 8), 100),
                                     row("steps", at(1, 8), 200)}));
     }
     // As an earlier version left it.
@@ -164,6 +170,8 @@ void TestPhoneHealth::testUpgradeSendsEverythingOnce()
     PhoneHealth health(&store);
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     const Totals all = takeSteps(health, nowMs);
+    // That version may have pruned a part of the oldest day.
+    QVERIFY(!all.contains(day(6)));
     QCOMPARE(all.value(day(5)), 100);
     QCOMPARE(all.value(day(1)), 200);
     QCOMPARE(all.size(), 6);
@@ -236,7 +244,9 @@ void TestPhoneHealth::testPhoneMarkSlightlyInTheFuture()
         static_cast<qint64>(data.value(QStringLiteral("to_ms")).toDouble());
     QVERIFY(ackedMs < futureMs);
     // From then on from the last ACK. What has a time still to come waits.
-    QVERIFY(store.unsent(QStringLiteral("hr")).fromMs == ackedMs + 1);
+    HealthStore::Unsent unsent;
+    QVERIFY(store.unsent(QStringLiteral("hr"), unsent));
+    QCOMPARE(unsent.fromMs, ackedMs + 1);
     const QJsonObject next = health.request(QStringLiteral("hr"), futureMs);
     QCOMPARE(next.value(QStringLiteral("item_count")).toInt(), 0);
     QVERIFY(next.value(QStringLiteral("from_ms")).toDouble() <= ackedMs + 1);
@@ -510,6 +520,48 @@ void TestPhoneHealth::testWorkoutStoredBehindTheMark()
     QVERIFY(ids.contains(QStringLiteral("8")));
 }
 
+void TestPhoneHealth::testWorkoutPagesGoOnThroughWritesAndRestarts()
+{
+    const QString path = m_tempDir.path() + QStringLiteral("/goon.db");
+    QStringList expected;
+    QStringList received;
+    {
+        HealthStore store(path);
+        QVERIFY(store.open());
+        for (int i = 0; i < 20; ++i) {
+            expected << QStringLiteral("a%1").arg(i, 2, 10, QLatin1Char('0'));
+            QVERIFY(store.saveWorkoutState(
+                workout(expected.last(), at(1, 8), at(1, 9), 10000)));
+        }
+    }
+    qint64 markMs = 0;
+    for (int page = 0; page < 9; ++page) {
+        HealthStore store(path);
+        PhoneHealth health(&store);
+        QVERIFY(store.open());
+        const QJsonObject data = health.request(
+            QStringLiteral("workout_sessions"), markMs / 1000 * 1000);
+        markMs = static_cast<qint64>(
+            data.value(QStringLiteral("to_ms")).toDouble());
+        // Another one ends before the phone has answered.
+        const QString late = QStringLiteral("b%1").arg(page);
+        if (page < 3) {
+            QVERIFY(store.saveWorkoutState(workout(
+                late, at(1, 8), at(0, 0) + page)));
+            expected << late;
+        }
+        QVERIFY(health.acknowledge(data));
+        const QJsonArray sessions =
+            data.value(QStringLiteral("sessions")).toArray();
+        for (const QJsonValue &session : sessions)
+            received << session.toObject()
+                            .value(QStringLiteral("session_id")).toString();
+        if (!data.value(QStringLiteral("has_more")).toBool())
+            break;
+    }
+    QCOMPARE(received, expected);
+}
+
 void TestPhoneHealth::testHasMore()
 {
     HealthStore store(m_tempDir.path() + QStringLiteral("/more.db"));
@@ -722,6 +774,68 @@ void TestPhoneHealth::testPruningLeavesWholeDays()
     PhoneHealth health(&store);
     QCOMPARE(takeSteps(health),
              (Totals{{day(3), 6}, {day(2), 0}, {day(1), 0}, {day(0), 0}}));
+}
+
+void TestPhoneHealth::testUpgradeOfThePreviousVersion()
+{
+    const QString path = m_tempDir.path() + QStringLiteral("/previous.db");
+    {
+        HealthStore store(path);
+        QVERIFY(store.open());
+        QVERIFY(store.writeSamples({row("steps", at(3, 20), 5),
+                                    row("steps", at(2, 8), 7)}));
+    }
+    sqlite3 *db = nullptr;
+    QCOMPARE(sqlite3_open(path.toUtf8().constData(), &db), SQLITE_OK);
+    QCOMPARE(sqlite3_exec(db,
+        "DROP TABLE phone_unsent;"
+        "CREATE TABLE phone_unsent (category TEXT PRIMARY KEY,"
+        " from_ms INTEGER NOT NULL DEFAULT 0,"
+        " revision INTEGER NOT NULL DEFAULT 0, zone TEXT,"
+        " complete_from_ms INTEGER NOT NULL DEFAULT 0);"
+        "INSERT INTO phone_unsent (category) VALUES ('hr'), ('steps');",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
+    HealthStore store(path);
+    PhoneHealth health(&store);
+    const Totals expected{{day(2), 7}, {day(1), 0}, {day(0), 0}};
+    QCOMPARE(takeSteps(health), expected);
+    // A day it has seen from the start stays, whatever is opened or pruned.
+    store.close();
+    QVERIFY(store.open());
+    QVERIFY(store.pruneOlderThan(3));
+    QCOMPARE(takeSteps(health), expected);
+
+    HealthStore fresh(m_tempDir.path() + QStringLiteral("/fresh.db"));
+    QVERIFY(fresh.open());
+    QVERIFY(fresh.writeSamples({row("steps", at(1, 8), 3)}));
+    fresh.close();
+    PhoneHealth freshHealth(&fresh);
+    QCOMPARE(takeSteps(freshHealth), (Totals{{day(1), 3}, {day(0), 0}}));
+}
+
+void TestPhoneHealth::testPruningIsAllOrNothing()
+{
+    HealthStore store(m_tempDir.path() + QStringLiteral("/atomic.db"));
+    QVERIFY(store.open());
+    QVERIFY(store.writeSamples({row("steps", at(4, 8), 1),
+                                row("steps", at(1, 8), 2)}));
+    sqlite3 *db = nullptr;
+    QCOMPARE(sqlite3_open(store.databasePath().toUtf8().constData(), &db),
+             SQLITE_OK);
+    const auto run = [db](const char *sql) {
+        return sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
+    };
+    QCOMPARE(run("CREATE TRIGGER broken BEFORE UPDATE OF complete_from_ms "
+                 "ON phone_unsent BEGIN SELECT RAISE(ABORT, 'x'); END"),
+             SQLITE_OK);
+    QVERIFY(!store.pruneOlderThan(3));
+    PhoneHealth health(&store);
+    QCOMPARE(takeSteps(health).value(day(4)), 1);
+    QCOMPARE(run("DROP TRIGGER broken"), SQLITE_OK);
+    sqlite3_close(db);
+    QVERIFY(store.pruneOlderThan(3));
+    QVERIFY(!takeSteps(health).contains(day(4)));
 }
 
 QTEST_MAIN(TestPhoneHealth)

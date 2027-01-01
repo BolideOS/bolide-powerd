@@ -4,7 +4,6 @@
  */
 
 #include "phonehealth.h"
-#include "healthstore.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -70,26 +69,29 @@ QJsonObject PhoneHealth::request(const QString &category, qint64 sinceMs)
     if (steps && !m_store->noteStepsZone(zoneOffsets()))
         return {};
 
-    const HealthStore::Unsent unsent = m_store->unsent(category);
+    HealthStore::Unsent from;
+    if (!m_store->unsent(category, from))
+        return {};
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     qint64 fromMs = sinceMs > 0 ? sinceMs + 1 : 0;
     // Within the second of the phone's mark ours is the better one.
     // One in the future was set by a wrong clock and says nothing.
-    if (unsent.fromMs < fromMs || unsent.fromMs / 1000 == sinceMs / 1000 ||
+    if (from.fromMs < fromMs || from.fromMs / 1000 == sinceMs / 1000 ||
         sinceMs > nowMs)
-        fromMs = unsent.fromMs;
+        fromMs = from.fromMs;
     fromMs = qMin(fromMs, nowMs);
+    if (fromMs != from.fromMs)
+        from = {fromMs, QString()};
 
     qint64 toMs = nowMs;
     QJsonArray items;
     Sent sent;
-    sent.workout.revision = unsent.revision;
     if (category == QLatin1String("hr"))
         items = heartRate(fromMs, toMs);
     else if (steps)
         items = m_store->dailySteps(fromMs);
     else if (category == QLatin1String("workout_sessions"))
-        items = workouts(fromMs, toMs, sent.workout);
+        items = workouts(from, toMs, sent.next);
 
     QJsonObject response{
         {QStringLiteral("type"), QLatin1String(kind->type)},
@@ -100,9 +102,9 @@ QJsonObject PhoneHealth::request(const QString &category, qint64 sinceMs)
         .arg(category).arg(fromMs).arg(toMs).arg(sent.checksum).toUtf8())
         .left(32);
     sent.toMs = toMs;
-    sent.revision = unsent.revision;
-    sent.nextMs = sent.workout.id.isEmpty() ? toMs + 1
-                                            : sent.workout.storedMs;
+    const bool full = toMs < nowMs || !sent.next.afterId.isEmpty();
+    if (sent.next.afterId.isEmpty())
+        sent.next.fromMs = toMs + 1;
     m_sent[category] = sent;
 
     response[QStringLiteral("category")] = category;
@@ -110,8 +112,7 @@ QJsonObject PhoneHealth::request(const QString &category, qint64 sinceMs)
     response[QStringLiteral("from_ms")] = static_cast<double>(fromMs);
     response[QStringLiteral("to_ms")] = static_cast<double>(toMs);
     response[QStringLiteral("item_count")] = items.size();
-    response[QStringLiteral("has_more")] =
-        toMs < nowMs || !sent.workout.id.isEmpty();
+    response[QStringLiteral("has_more")] = full;
     response[QStringLiteral("checksum")] = sent.checksum;
     return response;
 }
@@ -132,13 +133,11 @@ bool PhoneHealth::acknowledge(const QJsonObject &message)
         return false;
     }
     if (!(m_store->isOpen() || m_store->open()) ||
-        !m_store->settleUnsent(category, sent->revision, sent->nextMs)) {
+        !m_store->settleUnsent(category, sent->next)) {
         qWarning() << "Phone health: could not store an ACK";
         return false;
     }
     qInfo() << "Phone health: delivered" << category << "to" << sent->toMs;
-    if (category == QLatin1String("workout_sessions"))
-        m_workoutMark = sent->workout;
     m_sent.remove(category);
     return true;
 }
@@ -163,17 +162,15 @@ QJsonArray PhoneHealth::heartRate(qint64 fromMs, qint64 &toMs) const
 }
 
 // In the order they were stored: one can be imported long after it ended.
-QJsonArray PhoneHealth::workouts(qint64 fromMs, qint64 &toMs,
-                                 WorkoutMark &last) const
+QJsonArray PhoneHealth::workouts(const HealthStore::Unsent &from,
+                                 qint64 &toMs, HealthStore::Unsent &next)
 {
-    const bool goOn = fromMs == m_workoutMark.storedMs &&
-        last.revision == m_workoutMark.revision;
     QJsonArray sessions;
     int bytes = 0;
     bool full = false;
-    WorkoutMark mark = last;
+    HealthStore::Unsent last;
     m_store->visitStoredWorkouts(
-        fromMs, goOn ? m_workoutMark.id : QString(), toMs,
+        from.fromMs, from.afterId, toMs,
         [&](const HealthStore::StoredWorkout &workout) {
         QJsonObject session = workout.state;
         // What an import keeps of its source, samples included.
@@ -185,15 +182,15 @@ QJsonArray PhoneHealth::workouts(qint64 fromMs, qint64 &toMs,
         if (full)
             return false;
         sessions.append(session);
-        mark.storedMs = workout.storedMs;
-        mark.id = workout.id;
+        last = {workout.storedMs, workout.id};
         return true;
     });
     if (full) {
-        mark.toMs = goOn ? qMax(mark.storedMs, m_workoutMark.toMs + 1)
-                         : mark.storedMs;
-        toMs = mark.toMs = qMin(mark.toMs, toMs);
-        last = mark;
+        next = last;
+        toMs = qMin(from.afterId.isEmpty()
+                        ? last.fromMs
+                        : qMax(last.fromMs, m_workoutsToMs + 1), toMs);
+        m_workoutsToMs = toMs;
     }
     return sessions;
 }

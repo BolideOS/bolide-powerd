@@ -381,19 +381,29 @@ bool HealthStore::createTables()
 
     // What the phone may not have yet, see unsent(). A new table starts at 0:
     // everything that is still here goes out once. `zone` is the time zone the
-    // phone's step days were counted in, `complete_from_ms` the first moment
-    // that pruning left.
+    // phone's step days were counted in. Step days that begin before
+    // `complete_from_ms` may have lost rows to pruning; 0 is not known yet.
     ok &= exec(
         "CREATE TABLE IF NOT EXISTS phone_unsent ("
         "  category TEXT PRIMARY KEY,"
         "  from_ms INTEGER NOT NULL DEFAULT 0,"
-        "  revision INTEGER NOT NULL DEFAULT 0,"
         "  zone TEXT,"
         "  complete_from_ms INTEGER NOT NULL DEFAULT 0"
         ")");
     ok &= exec(
         "INSERT OR IGNORE INTO phone_unsent (category) "
         "VALUES ('hr'), ('steps'), ('workout_sessions')");
+    if (!columnExists(QStringLiteral("phone_unsent"),
+                      QStringLiteral("late_ms"))) {
+        ok &= exec("ALTER TABLE phone_unsent ADD COLUMN late_ms "
+                   "INTEGER NOT NULL DEFAULT 9223372036854775807");
+    }
+    if (!columnExists(QStringLiteral("phone_unsent"),
+                      QStringLiteral("after_id"))) {
+        ok &= exec("ALTER TABLE phone_unsent ADD COLUMN after_id "
+                   "TEXT NOT NULL DEFAULT ''");
+    }
+    ok &= findCompleteSteps();
     ok &= exec("DROP TABLE IF EXISTS sync_backfill");
 
     ok &= exec(
@@ -422,6 +432,39 @@ bool HealthStore::createTables()
     }
 
     return ok;
+}
+
+// Earlier versions pruned to the minute and did not note it: the oldest day may
+// be a part of one.
+bool HealthStore::findCompleteSteps()
+{
+    sqlite3_stmt *stmt = nullptr;
+    const QDate today = QDate::currentDate();
+    qint64 oldest = 0;
+    bool known = false;
+    if (sqlite3_prepare_v2(m_db,
+            "SELECT complete_from_ms, (SELECT MIN(ts) FROM health_samples "
+            "WHERE metric IN ('steps','steps_superseded') AND ts>=?) "
+            "FROM phone_unsent WHERE category='steps'",
+            -1, &stmt, nullptr) != SQLITE_OK)
+        return false;
+    // As in dailySteps(): anything older has a wrong date.
+    sqlite3_bind_int64(stmt, 1, today.addDays(-366).startOfDay()
+                                    .toMSecsSinceEpoch());
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        known = sqlite3_column_int64(stmt, 0) != 0;
+        oldest = sqlite3_column_int64(stmt, 1);
+    }
+    sqlite3_finalize(stmt);
+    const QDate day = QDateTime::fromMSecsSinceEpoch(oldest).date();
+    // With the clock behind, wait for the next start.
+    if (known || day > today)
+        return true;
+    const qint64 from = oldest == 0 ? 1
+        : qMin(day.addDays(1), today).startOfDay().toMSecsSinceEpoch();
+    return runUpdate(
+        "UPDATE phone_unsent SET complete_from_ms=? WHERE category='steps'",
+        [from](sqlite3_stmt *stmt) { sqlite3_bind_int64(stmt, 1, from); });
 }
 
 // ─── Write ──────────────────────────────────────────────────────────────────
@@ -787,8 +830,8 @@ QVector<HealthStore::Sample> HealthStore::heartRatePage(
 {
     QVector<Sample> page;
     sqlite3_stmt *stmt = nullptr;
-    // Of rows that share a timestamp the one stored last, which is also the
-    // one the phone would keep: a page can always go on after its last time.
+    // There is one reading for a timestamp: the one stored last. The phone
+    // keeps them by time too, and a page can go on after its last one.
     if (m_db && sqlite3_prepare_v2(m_db,
             "SELECT ts, value, MAX(rowid) FROM health_samples "
             "WHERE metric='hr' AND ts BETWEEN ? AND ? "
@@ -4670,8 +4713,8 @@ bool HealthStore::setSyncWatermark(const QString &category, qint64 ackedTs)
     return rc == SQLITE_DONE;
 }
 
-bool HealthStore::updateUnsent(const char *sql,
-                               const std::function<void(sqlite3_stmt *)> &bind)
+bool HealthStore::runUpdate(const char *sql,
+                            const std::function<void(sqlite3_stmt *)> &bind)
 {
     sqlite3_stmt *stmt = nullptr;
     if (!m_db || sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
@@ -4685,50 +4728,60 @@ bool HealthStore::updateUnsent(const char *sql,
 bool HealthStore::noteUnsent(const QString &category, qint64 fromMs)
 {
     const QByteArray name = category.toUtf8();
-    return updateUnsent(
-        "UPDATE phone_unsent SET from_ms=MIN(from_ms,?), revision=revision+1 "
-        "WHERE category=?", [&](sqlite3_stmt *stmt) {
+    return runUpdate(
+        "UPDATE phone_unsent SET late_ms=MIN(late_ms,?) WHERE category=?", [&](sqlite3_stmt *stmt) {
         sqlite3_bind_int64(stmt, 1, fromMs);
         sqlite3_bind_text(stmt, 2, name.constData(), -1, SQLITE_STATIC);
     });
 }
 
-HealthStore::Unsent HealthStore::unsent(const QString &category) const
+bool HealthStore::unsent(const QString &category, Unsent &unsent)
 {
-    Unsent unsent;
-    sqlite3_stmt *stmt = nullptr;
+    unsent = Unsent();
     const QByteArray name = category.toUtf8();
-    if (m_db && sqlite3_prepare_v2(m_db,
-            "SELECT from_ms, revision FROM phone_unsent WHERE category=?",
-            -1, &stmt, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, name.constData(), -1, SQLITE_STATIC);
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            unsent.fromMs = sqlite3_column_int64(stmt, 0);
-            unsent.revision = sqlite3_column_int64(stmt, 1);
-        }
+    if (!runUpdate(
+            "UPDATE phone_unsent SET from_ms=MIN(from_ms,late_ms), "
+            "after_id=CASE WHEN late_ms<=from_ms THEN '' ELSE after_id END, "
+            "late_ms=9223372036854775807 WHERE category=?",
+            [&name](sqlite3_stmt *stmt) {
+            sqlite3_bind_text(stmt, 1, name.constData(), -1, SQLITE_STATIC);
+        }))
+        return false;
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db,
+            "SELECT from_ms, after_id FROM phone_unsent WHERE category=?",
+            -1, &stmt, nullptr) != SQLITE_OK)
+        return false;
+    sqlite3_bind_text(stmt, 1, name.constData(), -1, SQLITE_STATIC);
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        unsent.fromMs = sqlite3_column_int64(stmt, 0);
+        unsent.afterId = QString::fromUtf8(
+            reinterpret_cast<const char *>(sqlite3_column_text(stmt, 1)));
     }
     sqlite3_finalize(stmt);
-    return unsent;
+    return rc == SQLITE_ROW || rc == SQLITE_DONE;
 }
 
-bool HealthStore::settleUnsent(const QString &category, qint64 revision,
-                               qint64 nextMs)
+bool HealthStore::settleUnsent(const QString &category, const Unsent &next)
 {
     const QByteArray name = category.toUtf8();
-    return updateUnsent(
-        "UPDATE phone_unsent SET from_ms=? WHERE category=? AND revision=?",
+    const QByteArray after = next.afterId.toUtf8();
+    return runUpdate(
+        "UPDATE phone_unsent SET from_ms=?, after_id=? WHERE category=?",
         [&](sqlite3_stmt *stmt) {
-        sqlite3_bind_int64(stmt, 1, nextMs);
-        sqlite3_bind_text(stmt, 2, name.constData(), -1, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 3, revision);
+        sqlite3_bind_int64(stmt, 1, next.fromMs);
+        sqlite3_bind_text(stmt, 2, after.constData(), after.size(),
+                          SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 3, name.constData(), -1, SQLITE_STATIC);
     });
 }
 
 bool HealthStore::noteStepsZone(const QString &zone)
 {
     const QByteArray name = zone.toUtf8();
-    return updateUnsent(
-        "UPDATE phone_unsent SET zone=?1, from_ms=0, revision=revision+1 "
+    return runUpdate(
+        "UPDATE phone_unsent SET zone=?1, from_ms=0 "
         "WHERE category='steps' AND zone IS NOT ?1", [&](sqlite3_stmt *stmt) {
         sqlite3_bind_text(stmt, 1, name.constData(), -1, SQLITE_STATIC);
     });
@@ -4738,59 +4791,40 @@ bool HealthStore::noteStepsZone(const QString &zone)
 
 bool HealthStore::pruneOlderThan(int days)
 {
-    if (!m_db) return false;
-
-    const qint64 cutoff = QDate::currentDate().addDays(-days)
-                              .startOfDay().toMSecsSinceEpoch();
-
-    sqlite3_stmt *stmt = nullptr;
-    int rc = sqlite3_prepare_v2(m_db,
-        "DELETE FROM health_samples WHERE ts < ?",
-        -1, &stmt, nullptr);
-
-    if (rc != SQLITE_OK) return false;
-
-    sqlite3_bind_int64(stmt, 1, cutoff);
-    rc = sqlite3_step(stmt);
-    int deleted = sqlite3_changes(m_db);
-    sqlite3_finalize(stmt);
-
-    if (deleted > 0) {
-        qInfo() << "HealthStore: Pruned" << deleted << "samples older than" << days << "days";
-    }
-
-    if (rc != SQLITE_DONE)
+    const QDate today = QDate::currentDate();
+    const qint64 cutoff = today.addDays(-days).startOfDay().toMSecsSinceEpoch();
+    const qint64 todayMs = today.startOfDay().toMSecsSinceEpoch();
+    if (!exec("BEGIN IMMEDIATE"))
         return false;
-
-    if (deleted > 0 && !updateUnsent(
-            "UPDATE phone_unsent SET complete_from_ms=? "
-            "WHERE category='steps'", [cutoff](sqlite3_stmt *stmt) {
-            sqlite3_bind_int64(stmt, 1, cutoff);
-        }))
+    const auto bindCutoff = [cutoff](sqlite3_stmt *stmt) {
+        sqlite3_bind_int64(stmt, 1, cutoff);
+    };
+    bool ok = runUpdate("DELETE FROM health_samples WHERE ts < ?",
+                           bindCutoff);
+    const int deleted = ok ? sqlite3_changes(m_db) : 0;
+    // A later mark stays, unless a clock that was ahead set it.
+    if (deleted > 0)
+        ok = runUpdate(
+            "UPDATE phone_unsent SET complete_from_ms=MAX(?1, "
+            "CASE WHEN complete_from_ms<=?2 THEN complete_from_ms ELSE 0 END) "
+            "WHERE category='steps'", [&](sqlite3_stmt *stmt) {
+            bindCutoff(stmt);
+            sqlite3_bind_int64(stmt, 2, todayMs);
+        });
+    ok = ok && runUpdate(
+             "DELETE FROM workout_state WHERE active = 0 AND updated_at < ?",
+             bindCutoff) &&
+        runUpdate("DELETE FROM workout_imports WHERE completed_at < ?",
+                     bindCutoff) &&
+        exec("COMMIT");
+    if (!ok) {
+        exec("ROLLBACK");
         return false;
-
-    sqlite3_stmt *workoutStmt = nullptr;
-    const int workoutRc = sqlite3_prepare_v2(m_db,
-        "DELETE FROM workout_state WHERE active = 0 AND updated_at < ?",
-        -1, &workoutStmt, nullptr);
-    if (workoutRc == SQLITE_OK) {
-        sqlite3_bind_int64(workoutStmt, 1, cutoff);
-        sqlite3_step(workoutStmt);
     }
-    sqlite3_finalize(workoutStmt);
-    if (workoutRc != SQLITE_OK)
-        return false;
-
-    sqlite3_stmt *importStmt = nullptr;
-    const int importRc = sqlite3_prepare_v2(m_db,
-        "DELETE FROM workout_imports WHERE completed_at < ?",
-        -1, &importStmt, nullptr);
-    if (importRc == SQLITE_OK) {
-        sqlite3_bind_int64(importStmt, 1, cutoff);
-        sqlite3_step(importStmt);
-    }
-    sqlite3_finalize(importStmt);
-    return importRc == SQLITE_OK;
+    if (deleted > 0)
+        qInfo() << "HealthStore: Pruned" << deleted << "samples older than"
+                << days << "days";
+    return true;
 }
 
 qint64 HealthStore::databaseSizeBytes() const
