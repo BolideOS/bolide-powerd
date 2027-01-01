@@ -1280,7 +1280,7 @@ health retention window, so it remains durable across daemon reboot without
 becoming an unbounded queue.
 
 Microcore data replies include `category`, `range_id`, `from_ms`, `to_ms`,
-`item_count` and a SHA-256 `checksum`. The phone's `since` decides where a reply
+`item_count`, a SHA-256 `checksum` and `has_more`. The phone's `since` decides where a reply
 starts, so a new or reset phone gets everything the watch still has. Rows the
 phone may not have although its mark is past them (stored late, corrected, or
 imported) come along: every write to heart rate, steps or finished workouts
@@ -1290,8 +1290,9 @@ that note, unless something was written since the reply, and becomes the mark
 that is used when `since` lies in the future. Without the ACK the
 data is sent again.
 
-A reply stays below 64 KB. One that is full ends at its last item, and the phone
-asks again from its `to_ms`. `data_hr` has one sample per millisecond, in order.
+A reply stays below 64 KB. One that is full ends at its last item and has
+`has_more` true: there is more, and the phone asks again from its `to_ms`.
+Otherwise `has_more` is false. `data_hr` has one sample per millisecond, in order.
 Every entry of `data_steps` is the complete total of that local day so far, 0
 included, and replaces what the phone had. After a change of the time zone all
 days are sent again. Workouts go out in the order they were stored, oldest first;

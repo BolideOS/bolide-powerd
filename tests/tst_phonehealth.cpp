@@ -32,6 +32,7 @@ private slots:
     void testLargeWorkoutBacklog_data();
     void testLargeWorkoutBacklog();
     void testWorkoutStoredBehindTheMark();
+    void testHasMore();
     void testStepsAreWholeDays();
     void testLateStepsResendTheirWholeDay();
     void testManyStepRowsDoNotCutADay();
@@ -507,6 +508,43 @@ void TestPhoneHealth::testWorkoutStoredBehindTheMark()
                    .value(QStringLiteral("session_id")).toString();
     QVERIFY(ids.contains(QStringLiteral("0")));
     QVERIFY(ids.contains(QStringLiteral("8")));
+}
+
+void TestPhoneHealth::testHasMore()
+{
+    HealthStore store(m_tempDir.path() + QStringLiteral("/more.db"));
+    QVERIFY(store.open());
+    PhoneHealth health(&store);
+    const auto more = [](const QJsonObject &data) {
+        return data.value(QStringLiteral("has_more"));
+    };
+    for (const char *category :
+         {"hr", "steps", "sleep", "measurements", "workout_sessions"})
+        QCOMPARE(more(take(health, category)), QJsonValue(false));
+
+    // Exactly one full page is all there is.
+    QVector<HealthStore::Sample> rows;
+    for (int i = 0; i < 1000; ++i)
+        rows.append(row("hr", at(1, 0) + i * 1000, 60));
+    QVERIFY(store.writeSamples(rows));
+    QCOMPARE(more(health.request(QStringLiteral("hr"), 0)), QJsonValue(false));
+    QVERIFY(store.writeSamples({row("hr", at(1, 1), 61)}));
+    const QJsonObject page = take(health, "hr");
+    QCOMPARE(more(page), QJsonValue(true));
+    const QJsonObject rest = take(health, "hr", static_cast<qint64>(
+        page.value(QStringLiteral("to_ms")).toDouble()));
+    QCOMPARE(rest.value(QStringLiteral("item_count")).toInt(), 1);
+    QCOMPARE(more(rest), QJsonValue(false));
+
+    // Stored at the same moment, more than fit one reply.
+    for (int i = 0; i < 6; ++i)
+        QVERIFY(store.saveWorkoutState(workout(
+            QString::number(i), at(1, 8), at(1, 9), 10000)));
+    const QJsonObject first = take(health, "workout_sessions");
+    QCOMPARE(more(first), QJsonValue(true));
+    QCOMPARE(more(take(health, "workout_sessions", static_cast<qint64>(
+                 first.value(QStringLiteral("to_ms")).toDouble()))),
+             QJsonValue(false));
 }
 
 void TestPhoneHealth::testStepsAreWholeDays()

@@ -110,6 +110,8 @@ QJsonObject PhoneHealth::request(const QString &category, qint64 sinceMs)
     response[QStringLiteral("from_ms")] = static_cast<double>(fromMs);
     response[QStringLiteral("to_ms")] = static_cast<double>(toMs);
     response[QStringLiteral("item_count")] = items.size();
+    response[QStringLiteral("has_more")] =
+        toMs < nowMs || !sent.workout.id.isEmpty();
     response[QStringLiteral("checksum")] = sent.checksum;
     return response;
 }
@@ -144,16 +146,19 @@ bool PhoneHealth::acknowledge(const QJsonObject &message)
 QJsonArray PhoneHealth::heartRate(qint64 fromMs, qint64 &toMs) const
 {
     QJsonArray samples;
-    const QVector<HealthStore::Sample> page =
-        m_store->heartRatePage(fromMs, toMs, kMaxHrSamples);
+    // One more than fits tells whether this is all.
+    QVector<HealthStore::Sample> page =
+        m_store->heartRatePage(fromMs, toMs, kMaxHrSamples + 1);
+    if (page.size() > kMaxHrSamples) {
+        page.removeLast();
+        toMs = page.last().ts;
+    }
     for (const HealthStore::Sample &sample : page)
         samples.append(QJsonObject{
             {QStringLiteral("t"),
              QDateTime::fromMSecsSinceEpoch(sample.ts, Qt::UTC)
                  .toString(Qt::ISODateWithMs)},
             {QStringLiteral("v"), sample.value}});
-    if (page.size() == kMaxHrSamples)
-        toMs = page.last().ts;
     return samples;
 }
 
