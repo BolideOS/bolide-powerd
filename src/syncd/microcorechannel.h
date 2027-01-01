@@ -19,8 +19,8 @@ public:
     using Reply = std::function<void(const QJsonObject &response)>;
 
     virtual ~HealthSource() = default;
-    // Replies with the data message, or an empty object for a category that
-    // does not exist. Without an answer from the source there is no reply.
+    // Always replies: with the data message, or an empty object when there is
+    // none to be had, as for a category that does not exist.
     virtual void request(const QString &category, qint64 sinceMs,
                          Reply reply) = 0;
     virtual void acknowledge(const QJsonObject &message) = 0;
@@ -43,7 +43,14 @@ public:
 
     void receiveControl(const QJsonObject &message);
     void receiveData(const QJsonObject &message);
-    void reset() { ++m_session; }
+    void reset();
+    // Requests wait while the clock is being set.
+    void hold(bool on);
+    // While this is false health data is not sent.
+    void setPrivacy(std::function<bool()> isPrivate)
+    {
+        m_private = std::move(isPrivate);
+    }
     // The value of the state characteristic.
     QByteArray watchState() const;
 
@@ -54,12 +61,18 @@ signals:
 
 private:
     void requestData(const QJsonObject &message);
+    void refuse(const QString &category, const QString &reason);
     bool keep(const QString &name, const QJsonObject &message) const;
 
     HealthSource *m_health;
     QString m_inboxPath;
+    std::function<bool()> m_private;
     int m_battery = -1;
     quint64 m_session = 0;
+    bool m_held = false;
+    // One request at a time.
+    bool m_requested = false;
+    QJsonObject m_waiting;
 };
 
 #endif // MICROCORECHANNEL_H

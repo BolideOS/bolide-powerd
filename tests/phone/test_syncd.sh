@@ -73,8 +73,10 @@ sync_once first "--set full" "$@"
 expect first 'log["finished"] == ["synced", True]'
 expect first 'log["shown"] == 50 and log["vibrations"] == 1'
 expect first 'sorted(log["advertised"]) == ["a001", "b001"]'
-expect first 'all("encrypt" in f or f == "write-without-response"
-    for flags in log["flags"].values() for f in flags)'
+expect first 'all("encrypt" in f for flags in log["flags"].values()
+    for f in flags)'
+# A new phone cannot pair in a scheduled sync.
+expect first 'log["set"] == [["Pairable", False], ["Pairable", True]]'
 [ "$(events)" = 201 ] || fail "events: $(events)"
 [ "$(stat -c %a "$XDG_DATA_HOME/bolide-syncd/contacts.json")" = 600 ] ||
     fail "contacts are readable by others"

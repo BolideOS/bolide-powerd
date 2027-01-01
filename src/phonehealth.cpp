@@ -14,19 +14,40 @@
 
 namespace {
 
-QJsonObject emptyResponse(const QString &type, const QString &itemsKey)
+// Under 60 KB: a message has at most 64 KB. More than a second can have, as
+// the phone keeps its mark in whole seconds and must get past it.
+constexpr int kMaxHrSamples = 1000;
+constexpr int kMaxWorkoutBytes = 48 * 1024;
+
+struct Category {
+    const char *name;
+    const char *type;
+    const char *items;
+};
+
+// Sleep and manual measurements belong to bolide-fitness. The phone accepts an
+// empty reply.
+constexpr Category kCategories[] = {
+    {"hr", "data_hr", "samples"},
+    {"steps", "data_steps", "days"},
+    {"sleep", "data_sleep", "nights"},
+    {"measurements", "data_measurements", "entries"},
+    {"workout_sessions", "data_workout_session", "sessions"},
+};
+
+// The same for two time zones only if their days begin at the same moments.
+QString zoneOffsets()
 {
-    return QJsonObject{
-        {QStringLiteral("type"), type},
-        {itemsKey, QJsonArray()}};
+    const int year = QDate::currentDate().year();
+    return QStringLiteral("%1/%2")
+        .arg(QDate(year, 1, 1).startOfDay().offsetFromUtc())
+        .arg(QDate(year, 7, 1).startOfDay().offsetFromUtc());
 }
 
-constexpr int kMaxHrSamples = 5000;
-
-qint64 timestampOf(const QJsonValue &sample)
+QString sha256(const QByteArray &data)
 {
-    return sample.toObject().value(QStringLiteral("ts"))
-        .toVariant().toLongLong();
+    return QString::fromLatin1(
+        QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex());
 }
 
 } // namespace
@@ -38,239 +59,119 @@ PhoneHealth::PhoneHealth(HealthStore *store)
 
 QJsonObject PhoneHealth::request(const QString &category, qint64 sinceMs)
 {
-    // Use the stored sync watermark as a floor so we never re-send
-    // data the phone has already acknowledged.
-    if (m_store) {
-        if (!m_store->isOpen()) m_store->open();
-        qint64 watermark = m_store->syncWatermark(category);
-        if (watermark > sinceMs) sinceMs = watermark;
-        // Except rows stored late: the phone's mark is past them already.
-        const qint64 backfill = m_store->syncBackfill(category);
-        if (backfill > 0 && backfill < sinceMs) sinceMs = backfill;
-        // Steps go out as totals of whole days.
-        if (category == QLatin1String("steps") && sinceMs > 0) {
-            if (watermark > 0 && watermark < sinceMs) sinceMs = watermark;
-            sinceMs = QDateTime::fromMSecsSinceEpoch(sinceMs).date()
-                          .startOfDay().toMSecsSinceEpoch();
-        }
+    const Category *kind = nullptr;
+    for (const Category &known : kCategories) {
+        if (category == QLatin1String(known.name))
+            kind = &known;
     }
-
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    // A full response ends at its last row rather than at now.
-    qint64 toMs = nowMs;
-    QJsonObject resp;
-    QString itemsKey;
-    if (category == QLatin1String("hr")) {
-        resp = buildHrResponse(sinceMs, toMs);
-        itemsKey = QStringLiteral("samples");
-    } else if (category == QLatin1String("steps")) {
-        resp = buildStepsResponse(sinceMs, toMs);
-        itemsKey = QStringLiteral("days");
-    } else if (category == QLatin1String("sleep")) {
-        // Sleep and manual measurements belong to bolide-fitness. The phone
-        // accepts an empty reply.
-        resp = emptyResponse(QStringLiteral("data_sleep"),
-                             QStringLiteral("nights"));
-        itemsKey = QStringLiteral("nights");
-    } else if (category == QLatin1String("measurements")) {
-        resp = emptyResponse(QStringLiteral("data_measurements"),
-                             QStringLiteral("entries"));
-        itemsKey = QStringLiteral("entries");
-    } else if (category == QLatin1String("workout_sessions")) {
-        resp = buildWorkoutSessionsResponse(sinceMs, toMs);
-        itemsKey = QStringLiteral("sessions");
-    } else {
+    if (!kind || !(m_store->isOpen() || m_store->open()))
         return {};
-    }
+    const bool steps = category == QLatin1String("steps");
+    if (steps && !m_store->noteStepsZone(zoneOffsets()))
+        return {};
 
-    const QString rangeId =
-        registerSyncRange(category, sinceMs, toMs, resp);
-    m_pendingSyncRanges[rangeId].truncated = toMs < nowMs;
-    const SyncRange range = m_pendingSyncRanges.value(rangeId);
-    resp[QStringLiteral("category")] = category;
-    resp[QStringLiteral("range_id")] = rangeId;
-    resp[QStringLiteral("from_ms")] = static_cast<double>(range.fromMs);
-    resp[QStringLiteral("to_ms")] = static_cast<double>(range.toMs);
-    resp[QStringLiteral("item_count")] = resp.value(itemsKey).toArray().size();
-    resp[QStringLiteral("checksum")] = range.checksum;
-    return resp;
+    const HealthStore::Unsent unsent = m_store->unsent(category);
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    qint64 fromMs = sinceMs > 0 ? sinceMs + 1 : 0;
+    // Within the second of the phone's mark ours is the better one.
+    if (unsent.fromMs < fromMs || unsent.fromMs / 1000 == sinceMs / 1000)
+        fromMs = unsent.fromMs;
+    fromMs = qMin(fromMs, nowMs);
+
+    qint64 toMs = nowMs;
+    QJsonArray items;
+    if (category == QLatin1String("hr"))
+        items = heartRate(fromMs, toMs);
+    else if (steps)
+        items = m_store->dailySteps(fromMs);
+    else if (category == QLatin1String("workout_sessions"))
+        items = workouts(fromMs, toMs);
+
+    QJsonObject response{
+        {QStringLiteral("type"), QLatin1String(kind->type)},
+        {QLatin1String(kind->items), items}};
+    Sent sent;
+    sent.checksum =
+        sha256(QJsonDocument(response).toJson(QJsonDocument::Compact));
+    sent.rangeId = sha256(QStringLiteral("%1|%2|%3|%4")
+        .arg(category).arg(fromMs).arg(toMs).arg(sent.checksum).toUtf8())
+        .left(32);
+    sent.toMs = toMs;
+    sent.revision = unsent.revision;
+    sent.nextMs = toMs < nowMs ? toMs + 1 : HealthStore::kAllSent;
+    m_sent[category] = sent;
+
+    response[QStringLiteral("category")] = category;
+    response[QStringLiteral("range_id")] = sent.rangeId;
+    response[QStringLiteral("from_ms")] = static_cast<double>(fromMs);
+    response[QStringLiteral("to_ms")] = static_cast<double>(toMs);
+    response[QStringLiteral("item_count")] = items.size();
+    response[QStringLiteral("checksum")] = sent.checksum;
+    return response;
 }
 
-QString PhoneHealth::registerSyncRange(
-    const QString &category, qint64 fromMs, qint64 toMs,
-    const QJsonObject &response)
+bool PhoneHealth::acknowledge(const QJsonObject &message)
 {
-    const QByteArray payload =
-        QJsonDocument(response).toJson(QJsonDocument::Compact);
-    const QString checksum = QString::fromLatin1(
-        QCryptographicHash::hash(
-            payload, QCryptographicHash::Sha256).toHex());
-    const QString rangeId = QString::fromLatin1(
-        QCryptographicHash::hash(
-            (category + QLatin1Char('|') +
-             QString::number(fromMs) + QLatin1Char('|') +
-             QString::number(toMs) + QLatin1Char('|') +
-             checksum).toUtf8(),
-            QCryptographicHash::Sha256).toHex().left(32));
-    SyncRange range;
-    range.category = category;
-    range.fromMs = fromMs;
-    range.toMs = toMs;
-    range.checksum = checksum;
-    range.issuedAtMs = QDateTime::currentMSecsSinceEpoch();
-    m_pendingSyncRanges[rangeId] = range;
-
-    const qint64 cutoff =
-        range.issuedAtMs - 15 * 60 * 1000;
-    for (auto it = m_pendingSyncRanges.begin();
-         it != m_pendingSyncRanges.end();) {
-        if (it->issuedAtMs < cutoff)
-            it = m_pendingSyncRanges.erase(it);
-        else
-            ++it;
-    }
-    while (m_pendingSyncRanges.size() > 32)
-        m_pendingSyncRanges.erase(m_pendingSyncRanges.begin());
-    return rangeId;
-}
-
-bool PhoneHealth::acknowledge(const QJsonObject &msg)
-{
-    const QString category = msg.value(QStringLiteral("category")).toString();
-    const QString rangeId =
-        msg.value(QStringLiteral("range_id")).toString();
-    const QString checksum =
-        msg.value(QStringLiteral("checksum")).toString();
-    if (rangeId.isEmpty()) {
-        // The current phone app acknowledges a category without naming the
-        // range: take it as the last response sent for that category.
-        QString latest;
-        for (auto it = m_pendingSyncRanges.constBegin();
-             it != m_pendingSyncRanges.constEnd(); ++it) {
-            if (it->category == category &&
-                (latest.isEmpty() || it->issuedAtMs >
-                     m_pendingSyncRanges.value(latest).issuedAtMs)) {
-                latest = it.key();
-            }
-        }
-        if (!latest.isEmpty() && m_store &&
-            (m_store->isOpen() || m_store->open())) {
-            settleBackfill(m_pendingSyncRanges.take(latest));
-            return true;
-        }
+    const QString category =
+        message.value(QStringLiteral("category")).toString();
+    const auto sent = m_sent.constFind(category);
+    if (sent == m_sent.cend() ||
+        message.value(QStringLiteral("range_id")).toString() !=
+            sent->rangeId ||
+        message.value(QStringLiteral("checksum")).toString() !=
+            sent->checksum ||
+        static_cast<qint64>(message.value(QStringLiteral("to_ms"))
+                                .toDouble()) != sent->toMs) {
+        qWarning() << "Phone health: ignoring an ACK that matches no answer";
         return false;
     }
-    auto pending = m_pendingSyncRanges.constFind(rangeId);
-    if (pending == m_pendingSyncRanges.constEnd()) {
-        qWarning() << "Phone health: ignoring ACK for unknown range";
+    if (!(m_store->isOpen() || m_store->open()) ||
+        !m_store->settleUnsent(category, sent->revision, sent->nextMs)) {
+        qWarning() << "Phone health: could not store an ACK";
         return false;
     }
-    const qint64 acknowledgedTo =
-        msg.value(QStringLiteral("to_ms")).toVariant().toLongLong();
-    if (category != pending->category ||
-        checksum != pending->checksum ||
-        acknowledgedTo != pending->toMs) {
-        qWarning() << "Phone health: ignoring mismatched ACK range";
-        return false;
-    }
-    if (!m_store) {
-        qWarning() << "Phone health: ACK matched but store unavailable";
-        return false;
-    }
-    if (!m_store->isOpen() && !m_store->open()) {
-        qWarning() << "Phone health: ACK watermark persistence failed";
-        return false;
-    }
-    if (!m_store->setSyncWatermark(category, pending->toMs)) {
-        qWarning() << "Phone health: ACK watermark commit failed";
-        return false;
-    }
-    qInfo() << "Phone health: watermark" << category
-            << "->" << pending->toMs;
-    settleBackfill(*pending);
-    m_pendingSyncRanges.remove(rangeId);
+    qInfo() << "Phone health: delivered" << category << "to" << sent->toMs;
+    m_sent.remove(category);
     return true;
 }
 
-void PhoneHealth::settleBackfill(const SyncRange &range)
-{
-    m_store->clearSyncBackfill(
-        range.category, range.fromMs, range.issuedAtMs);
-    if (range.truncated)
-        m_store->noteSyncBackfill(range.category, range.toMs);
-}
-
-// ─── DB-backed response builders ───────────────────────────────────────────
-//
-// These ONLY READ from HealthStore. They never touch SensorController.
-// If HealthMonitor hasn't written any samples because the active profile
-// disables that metric, the response is legitimately empty — the phone
-// should accept that as "no data in the requested window".
-
-QJsonObject PhoneHealth::buildHrResponse(
-    qint64 sinceMs, qint64 &toMs) const
+QJsonArray PhoneHealth::heartRate(qint64 fromMs, qint64 &toMs) const
 {
     QJsonArray samples;
-    if (m_store && m_store->isOpen()) {
-        const qint64 fromMs = (sinceMs > 0) ? sinceMs : toMs - qint64(7) * 86400 * 1000;
-        const QString metric = QStringLiteral("hr");
-        // Cap the samples per sync to keep BLE transfer bounded.
-        QJsonArray raw = m_store->querySamples(metric, fromMs, toMs,
-                                               kMaxHrSamples);
-        if (raw.size() >= kMaxHrSamples) {
-            // The phone knows samples by their time, in seconds, and skips
-            // what it has: the last second sent must be in here completely.
-            const qint64 secondMs = timestampOf(raw.last()) / 1000 * 1000;
-            while (!raw.isEmpty() && timestampOf(raw.last()) >= secondMs)
-                raw.removeLast();
-            const QJsonArray lastSecond = m_store->querySamples(
-                metric, secondMs, secondMs + 999, kMaxHrSamples);
-            for (const QJsonValue &sample : lastSecond)
-                raw.append(sample);
-            toMs = timestampOf(raw.last());
-        }
-        for (const auto &v : qAsConst(raw)) {
-            samples.append(QJsonObject{
-                {QStringLiteral("t"),
-                 QDateTime::fromMSecsSinceEpoch(timestampOf(v))
-                     .toUTC().toString(Qt::ISODate)},
-                {QStringLiteral("v"),
-                 v.toObject().value(QStringLiteral("value")).toDouble()}});
-        }
-    }
-    return QJsonObject{
-        {QStringLiteral("type"),    QStringLiteral("data_hr")},
-        {QStringLiteral("samples"), samples}};
+    const QVector<HealthStore::Sample> page =
+        m_store->heartRatePage(fromMs, toMs, kMaxHrSamples);
+    for (const HealthStore::Sample &sample : page)
+        samples.append(QJsonObject{
+            {QStringLiteral("t"),
+             QDateTime::fromMSecsSinceEpoch(sample.ts, Qt::UTC)
+                 .toString(Qt::ISODateWithMs)},
+            {QStringLiteral("v"), sample.value}});
+    if (page.size() == kMaxHrSamples)
+        toMs = page.last().ts;
+    return samples;
 }
 
-QJsonObject PhoneHealth::buildStepsResponse(
-    qint64 sinceMs, qint64 toMs) const
+// In the order they were stored: one can be imported long after it ended.
+QJsonArray PhoneHealth::workouts(qint64 fromMs, qint64 &toMs) const
 {
-    // The phone replaces a day's total with the one sent, so each is complete.
-    QJsonArray days;
-    if (m_store && m_store->isOpen())
-        days = m_store->dailySteps(
-            sinceMs > 0 ? sinceMs : toMs - qint64(30) * 86400 * 1000);
-    return QJsonObject{
-        {QStringLiteral("type"), QStringLiteral("data_steps")},
-        {QStringLiteral("days"), days}};
-}
-
-QJsonObject PhoneHealth::buildWorkoutSessionsResponse(
-    qint64 sinceMs, qint64 toMs) const
-{
+    QVector<qint64> storedMs;
+    const QJsonArray newestFirst = m_store->recentWorkouts(
+        HealthStore::MAX_WORKOUT_READ_RESULTS, fromMs, &storedMs);
     QJsonArray sessions;
-    if (m_store && m_store->isOpen()) {
-        const QJsonArray recent = m_store->recentWorkouts(500);
-        for (const QJsonValue &value : recent) {
-            const QJsonObject session = value.toObject();
-            const qint64 endMs = session.value(
-                QStringLiteral("end_timestamp_ms")).toVariant().toLongLong();
-            if (endMs >= sinceMs && endMs <= toMs)
-                sessions.append(session);
+    int bytes = 0;
+    for (int i = newestFirst.size() - 1; i >= 0; --i) {
+        QJsonObject session = newestFirst.at(i).toObject();
+        // What an import keeps of its source, samples included.
+        for (const char *key : {"workout_payload", "workout_metrics",
+                                "samples", "metadata"})
+            session.remove(QLatin1String(key));
+        bytes += QJsonDocument(session).toJson(QJsonDocument::Compact).size();
+        if (bytes > kMaxWorkoutBytes && !sessions.isEmpty() &&
+            storedMs.at(i) > storedMs.at(i + 1)) {
+            toMs = storedMs.at(i + 1);
+            break;
         }
+        sessions.append(session);
     }
-    return QJsonObject{
-        {QStringLiteral("type"),     QStringLiteral("data_workout_session")},
-        {QStringLiteral("sessions"), sessions}};
+    return sessions;
 }

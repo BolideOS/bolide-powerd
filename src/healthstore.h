@@ -8,6 +8,8 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <sqlite3.h>
+#include <functional>
+#include <limits>
 
 class HealthStore : public QObject
 {
@@ -67,9 +69,13 @@ public:
                             int maxResults = 1000) const;
 
     // The same steps the watch shows, for every local calendar day from the
-    // one that contains fromTs to today: [{date, steps}]. A day without step
-    // data is left out; one whose steps turned out to be counted twice is 0.
+    // one that contains fromTs to today: [{date, steps}]. Starts with the first
+    // whole day that has step data; after it a day without any is 0.
     QJsonArray dailySteps(qint64 fromTs) const;
+
+    // Heart rate in the order it was measured, one sample per timestamp.
+    QVector<Sample> heartRatePage(qint64 fromTs, qint64 toTs,
+                                  int limit) const;
 
     // Returns latest N samples for a metric
     QJsonArray queryLatest(const QString &metric, int count = 1) const;
@@ -87,7 +93,9 @@ public:
     QJsonArray querySessions(const QString &type, qint64 fromTs, qint64 toTs) const;
     bool saveWorkoutState(const QJsonObject &state);
     QJsonObject latestUnfinishedWorkoutState() const;
-    QJsonArray recentWorkouts(int limit = 10) const;
+    // Newest first. Those stored since storedFromMs, and when that was.
+    QJsonArray recentWorkouts(int limit = 10, qint64 storedFromMs = 0,
+                              QVector<qint64> *storedMs = nullptr) const;
     static constexpr int MAX_WORKOUT_READ_RESULTS = 1000;
     static constexpr int MAX_WORKOUT_SAMPLE_PAGE_RESULTS = 500;
     QJsonObject workoutDetails(
@@ -111,18 +119,31 @@ public:
     QJsonObject importedHealthRecords(
         const QString &kind, int offset, int limit) const;
 
-    // ─── Sync watermarks (for incremental phone sync) ────────────────────
+    // ─── Sync watermarks (MCU history import) ────────────────────────────
 
     qint64 syncWatermark(const QString &category) const;
     bool setSyncWatermark(const QString &category, qint64 ackedTs);
-    // Data older than the phone's watermark that it still has to receive.
-    // Noted for every heart rate and steps row that is stored behind it.
-    bool noteSyncBackfill(const QString &category, qint64 fromMs);
-    qint64 syncBackfill(const QString &category) const;
-    // Drops the mark once a response from sentFromMs, sent at sentAtMs, is
-    // acknowledged.
-    bool clearSyncBackfill(const QString &category, qint64 sentFromMs,
-                           qint64 sentAtMs);
+
+    // ─── What the phone may not have yet ─────────────────────────────────
+
+    // Everything of a category ("hr", "steps" or "workout_sessions") from
+    // fromMs on. Each write notes its oldest row in the same transaction and
+    // raises the revision, so an acknowledgement settles only what was there
+    // when the phone was answered.
+    static constexpr qint64 kAllSent = std::numeric_limits<qint64>::max();
+    struct Unsent {
+        qint64 fromMs = kAllSent;
+        qint64 revision = -1;
+    };
+    Unsent unsent(const QString &category) const;
+    bool noteUnsent(const QString &category, qint64 fromMs);
+    // The phone has everything before nextMs. No effect if something was
+    // noted since `revision`.
+    bool settleUnsent(const QString &category, qint64 revision,
+                      qint64 nextMs);
+    // In another time zone than before the days have other totals: all of them
+    // are unsent again.
+    bool noteStepsZone(const QString &zone);
 
     // ─── MCU history ─────────────────────────────────────────────────────
 
@@ -150,7 +171,9 @@ public:
 
 private:
     bool createTables();
-    bool noteLateSamples(const QVector<Sample> &samples);
+    bool noteUnsentSamples(const QVector<Sample> &samples);
+    bool updateUnsent(const char *sql,
+                      const std::function<void(sqlite3_stmt *)> &bind);
     bool columnExists(const QString &table, const QString &column) const;
     bool writeSamplesInternal(const QVector<Sample> &samples,
                               const StepCounterState *state,

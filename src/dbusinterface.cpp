@@ -1253,30 +1253,51 @@ QString DBusInterface::GetPhoneSyncState()
 
 QString DBusInterface::BeginPhoneSync()
 {
-    if (!m_phoneSync)
-        return QStringLiteral("{}");
-    QJsonObject terms = m_phoneSync->begin(requestCaller());
+    QJsonObject terms = m_phoneSync
+        ? m_phoneSync->begin(requestCaller()) : QJsonObject();
+    if (terms.isEmpty()) {
+        refusePhoneSync();
+        return QString();
+    }
     terms.insert(QStringLiteral("battery"), m_batteryMonitor->level());
     return compactJson(terms);
 }
 
 void DBusInterface::FinishPhoneSync(const QString &result, bool phoneKnown)
 {
-    if (m_phoneSync)
-        m_phoneSync->finish(result, phoneKnown);
+    if (servesPhoneSync())
+        m_phoneSync->finish(requestCaller(), result, phoneKnown);
 }
 
 QString DBusInterface::RequestPhoneHealth(const QString &category,
                                           qlonglong sinceMs)
 {
-    return compactJson(m_phoneHealth
-        ? m_phoneHealth->request(category, sinceMs) : QJsonObject());
+    return servesPhoneSync()
+        ? compactJson(m_phoneHealth->request(category, sinceMs)) : QString();
 }
 
 bool DBusInterface::AcknowledgePhoneHealth(const QString &messageJson)
 {
-    return m_phoneHealth && m_phoneHealth->acknowledge(
-        QJsonDocument::fromJson(messageJson.toUtf8()).object());
+    constexpr int maxLength = 4096;
+    return servesPhoneSync() && messageJson.size() <= maxLength &&
+        m_phoneHealth->acknowledge(
+            QJsonDocument::fromJson(messageJson.toUtf8()).object());
+}
+
+bool DBusInterface::servesPhoneSync()
+{
+    if (m_phoneSync && m_phoneSync->servedBy(requestCaller()))
+        return true;
+    refusePhoneSync();
+    return false;
+}
+
+void DBusInterface::refusePhoneSync()
+{
+    if (calledFromDBus())
+        dbusContext().sendErrorReply(
+            QDBusError::AccessDenied,
+            QStringLiteral("only for the running phone sync"));
 }
 
 int DBusInterface::GetDisplayTimeoutMs()

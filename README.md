@@ -1279,32 +1279,38 @@ duplicate and collision checks use that ledger. It is pruned with the configured
 health retention window, so it remains durable across daemon reboot without
 becoming an unbounded queue.
 
-Microcore data replies now include `category`, `range_id`, `from_ms`, `to_ms`,
-`item_count` and a SHA-256 `checksum`. Phone ACKs must echo
-`category`, `range_id`, `to_ms` and `checksum`; powerd advances a category
-watermark only after all four fields exactly match a still-pending response.
-The phone can still use its own local cursor, but an arbitrary ISO `before`
-timestamp no longer advances the watch watermark. Every entry of `data_steps` is
-the complete total of that local day so far, for each day since the earlier of
-the watermark and the oldest row stored behind it, and replaces what the phone
-had. A capped `data_hr` page holds its last second completely. A transport failure, bad
-checksum, unknown range or DB write failure leaves the prior watermark intact.
-Workout history is exported from the same `workout_state` table as recent
-authoritative daemon-owned and imported sessions.
+Microcore data replies include `category`, `range_id`, `from_ms`, `to_ms`,
+`item_count` and a SHA-256 `checksum`. The phone's `since` decides where a reply
+starts, so a new or reset phone gets everything the watch still has. Rows the
+phone may not have although its mark is past them (stored late, corrected, or
+imported) come along: every write to heart rate, steps or finished workouts
+notes its oldest row in `phone_unsent` within the same transaction. An ACK that
+echoes `category`, `range_id`, `to_ms` and `checksum` of the last reply settles
+that note, unless something was written since the reply. Without the ACK the
+data is sent again.
+
+A reply stays below 64 KB. One that is full ends at its last item, and the phone
+asks again from its `to_ms`. `data_hr` has one sample per millisecond, in order.
+Every entry of `data_steps` is the complete total of that local day so far, 0
+included, and replaces what the phone had. After a change of the time zone all
+days are sent again. Workouts go out in the order they were stored.
 
 ## Phone sync
 
 `bolide-syncd` syncs with the phone over Bluetooth LE. It runs only while a
 sync may happen: powerd starts it once Bluetooth is up, for the schedule, for
 `SyncNow`, or when the user turns Bluetooth on and a phone has synced before.
-Headphones alone never start it. When it is done powerd turns Bluetooth off
-again, but only if the sync turned it on, nobody has asked for it since and no
-audio lease or heart rate strap uses it. Otherwise the idle shutdown does.
+Headphones alone never start it, and the schedule pauses in Week mode, which
+stops the user's session. The sync has a Bluetooth requirement of its own
+(`phone-sync`), so Bluetooth goes off afterwards unless the user, a workout or a
+profile wants it. If something else is connected by then, such as headphones, it
+is left to the idle shutdown. Only the `bolide-syncd` that powerd started may
+fetch health data or end the sync.
 
 It offers two GATT services through BlueZ, for two independent phone apps:
 
 - `a001`, Microcore: pulls health data (see above) and pushes its profile,
-  workouts and weather. powerd keeps the health data and the watermarks
+  workouts and weather. powerd keeps the health data and what is unsent of it
   (`PhoneHealth`); `bolide-syncd` only carries the messages.
 - `b001`, SilentPulse: sends complete sets of notifications, calendar events
   and contacts, each with a digest. A set the watch has already is not sent
@@ -1312,11 +1318,14 @@ It offers two GATT services through BlueZ, for two independent phone apps:
 
 Both need a paired, encrypted connection, and each UUID has an advertisement of
 its own because two do not fit in one. A new phone pairs while "Sync now" is
-running.
+running. Writes need a response: where BlueZ 5.79 may take writes without one, it
+never answers the others. The first phone to write is the only one served until
+the sync ends, and no health data is sent while another phone is connected.
 
 A sync ends 2 s after every app that has synced before is done, 20 s after the
 last one when another may still come, after 2 minutes of silence, or after 10
-minutes. Its results are `synced`, `incomplete`, `no_phone` and `failed`.
+minutes. Its results are `synced`, `incomplete` (an app that began is not done),
+`no_phone` and `failed`.
 
 Notifications go to lipstick, at most one of them vibrates, and those dismissed
 on the watch stay away. Events go to a read-only calendar of their own, "Phone".

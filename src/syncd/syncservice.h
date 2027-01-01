@@ -19,7 +19,8 @@
 #include <QObject>
 
 // One sync window: connects the two protocols to their Bluetooth services and
-// says when it is over. One phone at a time; its apps share a connection.
+// says when it is over. The first phone to write is the only one served; its
+// apps share a connection.
 class SyncService : public QObject
 {
     Q_OBJECT
@@ -49,6 +50,7 @@ private:
     void onDisconnected(const QString &device);
     void onCompleted(const QString &channel);
     void finish(const QString &result);
+    void report(const QString &result);
 
     SyncState m_state;
     LinkChannel m_link;
@@ -57,9 +59,12 @@ private:
     BluezLink m_bluez;
     SessionTracker::Timing m_timing;
     SessionTracker *m_tracker = nullptr;
-    QString m_reason;
+    PowerdClient::Terms m_terms;
     bool m_finished = false;
+    bool m_reported = false;
 
+    // The phone being served, and its path while it is connected.
+    QString m_phoneAddress;
     QString m_phone;
     int m_mtu = 0;
     QHash<GattCharacteristic *, FrameAssembler> m_assemblers;

@@ -22,6 +22,8 @@ public:
     struct Terms {
         // "scheduled", "manual", or "bluetooth" when it just came on.
         QString reason;
+        // Bluetooth is on for this sync alone.
+        bool opened = false;
         int battery = -1;
     };
 

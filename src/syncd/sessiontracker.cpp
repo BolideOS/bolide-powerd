@@ -5,6 +5,8 @@
 
 #include "sessiontracker.h"
 
+#include <QDebug>
+
 SessionTracker::SessionTracker(const QSet<QString> &expected, QObject *parent)
     : QObject(parent)
     , m_expected(expected)
@@ -67,7 +69,11 @@ void SessionTracker::finish()
 {
     m_idle.stop();
     m_limit.stop();
-    emit finished(m_synced ? QStringLiteral("synced")
-                  : m_seen.isEmpty() ? QStringLiteral("no_phone")
-                                     : QStringLiteral("incomplete"));
+    for (const QString &channel : qAsConst(m_seen))
+        qInfo() << "Sync:" << channel << "done:"
+                << m_completed.contains(channel);
+    emit finished(m_seen.isEmpty() ? QStringLiteral("no_phone")
+                  : m_completed.contains(m_seen)
+                      ? QStringLiteral("synced")
+                      : QStringLiteral("incomplete"));
 }

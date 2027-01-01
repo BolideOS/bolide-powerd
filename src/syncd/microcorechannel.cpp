@@ -78,9 +78,35 @@ QByteArray MicrocoreChannel::watchState() const
         .toJson(QJsonDocument::Compact);
 }
 
+void MicrocoreChannel::reset()
+{
+    ++m_session;
+    m_requested = false;
+    m_waiting = QJsonObject();
+}
+
+void MicrocoreChannel::hold(bool on)
+{
+    m_held = on;
+    if (!on && !m_waiting.isEmpty()) {
+        const QJsonObject message = m_waiting;
+        reset();
+        requestData(message);
+    }
+}
+
 void MicrocoreChannel::requestData(const QJsonObject &message)
 {
     const QString category = message.value(kCategory).toString();
+    if (m_requested) {
+        refuse(category, QStringLiteral("busy"));
+        return;
+    }
+    m_requested = true;
+    if (m_held) {
+        m_waiting = message;
+        return;
+    }
     const QDateTime since = QDateTime::fromString(
         message.value(QStringLiteral("since")).toString(), Qt::ISODate);
     const quint64 session = m_session;
@@ -89,15 +115,21 @@ void MicrocoreChannel::requestData(const QJsonObject &message)
                       [this, category, session](const QJsonObject &response) {
         if (session != m_session)
             return;
-        if (!response.isEmpty()) {
+        m_requested = false;
+        if (response.isEmpty())
+            refuse(category, QStringLiteral("unavailable"));
+        else if (m_private && !m_private())
+            refuse(category, QStringLiteral("another_device"));
+        else
             emit sendData(response);
-            return;
-        }
-        emit sendControl({
-            {kType, QStringLiteral("error")},
-            {kCategory, category},
-            {QStringLiteral("reason"), QStringLiteral("unknown_category")}});
     });
+}
+
+void MicrocoreChannel::refuse(const QString &category, const QString &reason)
+{
+    emit sendControl({{kType, QStringLiteral("error")},
+                      {kCategory, category},
+                      {QStringLiteral("reason"), reason}});
 }
 
 bool MicrocoreChannel::keep(const QString &name,

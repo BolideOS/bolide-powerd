@@ -8,47 +8,59 @@
 #include <timed-qt5/interface>
 #include <timed-qt5/wallclock>
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDebug>
 #include <QDBusPendingCallWatcher>
 #include <QTimeZone>
+#include <QTimer>
 
 namespace {
 
 // Less than this is not worth moving the alarms for.
 constexpr qint64 kToleranceMs = 2000;
+// timed answers before it has set the clock, and then sets it at once.
+constexpr int kSettleMs = 1000;
+// 2020 to 2100.
+constexpr qint64 kEarliestMs = 1577836800000;
+constexpr qint64 kLatestMs = 4102444800000;
 
-void apply(const Maemo::Timed::WallClock::Settings &settings,
-           const char *what)
+} // namespace
+
+void SystemClock::follow(qint64 phoneTimeMs, const QString &zone,
+                         std::function<void()> done)
 {
+    Maemo::Timed::WallClock::Settings settings;
+    bool differs = false;
+    if (zone.toLatin1() != QTimeZone::systemTimeZoneId() &&
+        QTimeZone(zone.toLatin1()).isValid()) {
+        settings.setTimezoneManual(zone);
+        differs = true;
+    }
+    if (phoneTimeMs > kEarliestMs && phoneTimeMs < kLatestMs &&
+        qAbs(QDateTime::currentMSecsSinceEpoch() - phoneTimeMs) >
+            kToleranceMs) {
+        settings.setTimeManual(static_cast<time_t>((phoneTimeMs + 500) / 1000));
+        differs = true;
+    }
+    if (!differs) {
+        done();
+        return;
+    }
+
     static Maemo::Timed::Interface timed;
     auto *watcher =
         new QDBusPendingCallWatcher(timed.wall_clock_settings_async(settings));
     QObject::connect(watcher, &QDBusPendingCallWatcher::finished,
-                     [what](QDBusPendingCallWatcher *finished) {
+                     [done](QDBusPendingCallWatcher *finished) {
         finished->deleteLater();
         const QDBusPendingReply<bool> reply = *finished;
-        if (reply.isError() || !reply.value())
-            qWarning() << "Clock: timed refused to set the" << what;
-        else
-            qInfo() << "Clock: took the" << what << "from the phone";
+        if (reply.isError() || !reply.value()) {
+            qWarning() << "Clock: timed refused the phone's time";
+            done();
+            return;
+        }
+        qInfo() << "Clock: took the time from the phone";
+        QTimer::singleShot(kSettleMs, qApp, done);
     });
-}
-
-} // namespace
-
-void SystemClock::follow(qint64 phoneTimeMs, const QString &zone)
-{
-    // Two requests: a zone timed does not know must not keep the time wrong.
-    if (!zone.isEmpty() && zone.toLatin1() != QTimeZone::systemTimeZoneId()) {
-        Maemo::Timed::WallClock::Settings settings;
-        settings.setTimezoneManual(zone);
-        apply(settings, "time zone");
-    }
-    if (qAbs(QDateTime::currentMSecsSinceEpoch() - phoneTimeMs) >
-        kToleranceMs) {
-        Maemo::Timed::WallClock::Settings settings;
-        settings.setTimeManual(static_cast<time_t>((phoneTimeMs + 500) / 1000));
-        apply(settings, "time");
-    }
 }

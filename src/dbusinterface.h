@@ -190,7 +190,8 @@ public Q_SLOTS:
     QString SyncNow();
     // {active, phone_known, last_result, last_ms, last_synced_ms}
     QString GetPhoneSyncState();
-    // For bolide-syncd: what to do ({reason, battery}), and how it ended.
+    // For the bolide-syncd that powerd started, and refused to anyone else:
+    // what to do ({reason, opened, battery}), and how it ended.
     QString BeginPhoneSync();
     void FinishPhoneSync(const QString &result, bool phoneKnown);
     // For bolide-syncd: Microcore's data messages and its acknowledgements.
@@ -278,6 +279,8 @@ private:
     const QDBusContext &dbusContext() const;
     bool calledFromDBus() const;
     QString requestCaller() const;
+    bool servesPhoneSync();
+    void refusePhoneSync();
     QString beginDisplayOperation(quint64 operationId);
     QString compactJson(const QJsonObject &object) const;
     QString audioLeaseUnavailable() const;

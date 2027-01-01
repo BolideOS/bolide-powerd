@@ -22,6 +22,13 @@ const QString kGattManager = QStringLiteral("org.bluez.GattManager1");
 const QString kAdvertisingManager =
     QStringLiteral("org.bluez.LEAdvertisingManager1");
 const QString kConnected = QStringLiteral("Connected");
+const QString kPairable = QStringLiteral("Pairable");
+// Audio sink and heart rate.
+const QStringList kAccessories{
+    QStringLiteral("0000110b-0000-1000-8000-00805f9b34fb"),
+    QStringLiteral("0000180d-0000-1000-8000-00805f9b34fb")};
+// BlueZ answers at once; a hung one must not keep the sync from ending.
+constexpr int kTimeoutMs = 5000;
 
 bool succeeded(const QDBusMessage &reply)
 {
@@ -73,22 +80,46 @@ void BluezLink::start()
     });
 }
 
-void BluezLink::publish()
+void BluezLink::publish(Pairing pairing)
 {
-    switchOn(QStringLiteral("Powered"), [this] {
-        switchOn(QStringLiteral("Pairable"), [this] {
-            call(m_adapter, kGattManager,
-                 QStringLiteral("RegisterApplication"),
-                 {QVariant::fromValue(QDBusObjectPath(m_server->rootPath())),
-                  QVariantMap()},
-                 [this](const QDBusMessage &reply) {
-                if (succeeded(reply))
-                    advertise(m_server->advertisementPaths(), false);
-                else
-                    emit failed();
-            });
-        });
+    m_pairing = pairing;
+    set(QStringLiteral("Powered"), true, [this] {
+        if (m_pairing == Pairing::Keep)
+            registerServices();
+        else
+            setPairable(m_pairing == Pairing::On,
+                        [this] { registerServices(); });
     });
+}
+
+void BluezLink::registerServices()
+{
+    call(m_adapter, kGattManager, QStringLiteral("RegisterApplication"),
+         {QVariant::fromValue(QDBusObjectPath(m_server->rootPath())),
+          QVariantMap()},
+         [this](const QDBusMessage &reply) {
+        if (succeeded(reply))
+            advertise(m_server->advertisementPaths(), false);
+        else
+            emit failed();
+    });
+}
+
+void BluezLink::close(const QString &device, std::function<void()> done)
+{
+    const auto restore = [this, done] {
+        const bool on = m_pairing != Pairing::On;
+        m_pairing = Pairing::Keep;
+        if (m_pairableChanged)
+            set(kPairable, on, done);
+        else
+            done();
+    };
+    if (device.isEmpty())
+        restore();
+    else
+        call(device, kDevice, QStringLiteral("Disconnect"), {},
+             [restore](const QDBusMessage &) { restore(); });
 }
 
 QString BluezLink::address(const QString &device) const
@@ -107,6 +138,22 @@ QStringList BluezLink::pairedAddresses() const
     return addresses;
 }
 
+bool BluezLink::hasOtherListener(const QString &device) const
+{
+    for (auto it = m_devices.cbegin(); it != m_devices.cend(); ++it) {
+        if (it.key() == device || !it->value(kConnected).toBool())
+            continue;
+        const QStringList services =
+            it->value(QStringLiteral("UUIDs")).toStringList();
+        bool accessory = false;
+        for (const QString &uuid : kAccessories)
+            accessory = accessory || services.contains(uuid);
+        if (!accessory)
+            return true;
+    }
+    return false;
+}
+
 void BluezLink::onInterfacesAdded(const QDBusObjectPath &path,
                                   const BluezInterfaces &interfaces)
 {
@@ -122,12 +169,20 @@ void BluezLink::onInterfacesRemoved(const QDBusObjectPath &path,
 
 void BluezLink::onPropertiesChanged(const QDBusMessage &message)
 {
-    const auto device = m_devices.find(message.path());
-    if (device == m_devices.end() ||
-        message.arguments().value(0).toString() != kDevice)
-        return;
+    const QString interface = message.arguments().value(0).toString();
     const QVariantMap changed =
         qdbus_cast<QVariantMap>(message.arguments().value(1));
+    if (message.path() == m_adapter && interface == kAdapter) {
+        for (auto it = changed.cbegin(); it != changed.cend(); ++it)
+            m_adapterProperties.insert(it.key(), it.value());
+        // BlueZ allows pairing by itself when the shell's prompt registers.
+        if (m_pairing == Pairing::Off && changed.value(kPairable).toBool())
+            setPairable(false, [] {});
+        return;
+    }
+    const auto device = m_devices.find(message.path());
+    if (device == m_devices.end() || interface != kDevice)
+        return;
     for (auto it = changed.cbegin(); it != changed.cend(); ++it)
         device->insert(it.key(), it.value());
     if (!changed.contains(kConnected))
@@ -155,16 +210,28 @@ void BluezLink::addObject(const QString &path,
     }
 }
 
-void BluezLink::switchOn(const QString &property, std::function<void()> next)
+void BluezLink::setPairable(bool on, std::function<void()> next)
 {
-    if (m_adapterProperties.value(property).toBool()) {
+    if (m_adapterProperties.value(kPairable).toBool() != on)
+        m_pairableChanged = true;
+    set(kPairable, on, std::move(next));
+}
+
+void BluezLink::set(const QString &property, bool on,
+                    std::function<void()> next)
+{
+    if (m_adapterProperties.value(property).toBool() == on) {
         next();
         return;
     }
     // Registering says whether it worked.
     call(m_adapter, kProperties, QStringLiteral("Set"),
-         {kAdapter, property, QVariant::fromValue(QDBusVariant(true))},
-         [next](const QDBusMessage &) { next(); });
+         {kAdapter, property, QVariant::fromValue(QDBusVariant(on))},
+         [this, property, on, next](const QDBusMessage &reply) {
+        if (succeeded(reply))
+            m_adapterProperties.insert(property, on);
+        next();
+    });
 }
 
 void BluezLink::advertise(const QStringList &paths, bool anyAccepted)
@@ -191,7 +258,8 @@ void BluezLink::call(const QString &path, const QString &interface,
         QDBusMessage::createMethodCall(kService, path, interface, method);
     message.setArguments(arguments);
     auto *watcher =
-        new QDBusPendingCallWatcher(m_bus.asyncCall(message), this);
+        new QDBusPendingCallWatcher(
+            m_bus.asyncCall(message, kTimeoutMs), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this,
             [method, handler](QDBusPendingCallWatcher *finished) {
         finished->deleteLater();

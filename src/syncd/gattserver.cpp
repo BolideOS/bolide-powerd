@@ -61,14 +61,17 @@ void GattCharacteristicAdaptor::WriteValue(const QByteArray &value,
                          .value<QDBusObjectPath>().path();
     request.mtu = options.value(QStringLiteral("mtu")).toInt();
     const bool whole = options.value(QStringLiteral("offset")).toInt() == 0;
-    if (whole && m_characteristic->m_writer &&
-        m_characteristic->m_writer(value, request))
-        return;
+    const bool accepted = whole && m_characteristic->m_accept &&
+        m_characteristic->m_accept(request);
     message.setDelayedReply(true);
-    m_characteristic->m_bus.send(message.createErrorReply(
-        whole ? QStringLiteral("org.bluez.Error.NotPermitted")
-              : QStringLiteral("org.bluez.Error.InvalidOffset"),
-        QString()));
+    m_characteristic->m_bus.send(
+        accepted ? message.createReply()
+                 : message.createErrorReply(
+                       whole ? QStringLiteral("org.bluez.Error.NotPermitted")
+                             : QStringLiteral("org.bluez.Error.InvalidOffset"),
+                       QString()));
+    if (accepted)
+        m_characteristic->m_receive(value);
 }
 
 QByteArray GattCharacteristicAdaptor::ReadValue(const QVariantMap &options)

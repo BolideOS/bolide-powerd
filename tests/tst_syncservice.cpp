@@ -28,6 +28,7 @@ const QString kDevice = QStringLiteral("org.bluez.Device1");
 const QString kCharacteristic = QStringLiteral("org.bluez.GattCharacteristic1");
 const QString kPhone = kAdapterPath + QStringLiteral("/dev_AA");
 const QString kOther = kAdapterPath + QStringLiteral("/dev_BB");
+const QString kHeadphones = kAdapterPath + QStringLiteral("/dev_CC");
 
 QString uuid(const char *number)
 {
@@ -49,7 +50,7 @@ public:
         objects[QDBusObjectPath(kAdapterPath)] = {
             {QStringLiteral("org.bluez.Adapter1"),
              {{QStringLiteral("Powered"), true},
-              {QStringLiteral("Pairable"), false}}},
+              {QStringLiteral("Pairable"), true}}},
             {QStringLiteral("org.bluez.GattManager1"), {}},
             {QStringLiteral("org.bluez.LEAdvertisingManager1"), {}}};
     }
@@ -74,7 +75,10 @@ public:
             return true;
         }
         if (member == QLatin1String("Set"))
-            set << message.arguments().value(1).toString();
+            set << message.arguments().value(1).toString() +
+                (message.arguments().value(2).value<QDBusVariant>()
+                     .variant().toBool() ? QStringLiteral(" on")
+                                         : QStringLiteral(" off"));
         if (member == QLatin1String("RegisterApplication"))
             readApplication(message);
         else if (member == QLatin1String("RegisterAdvertisement"))
@@ -84,21 +88,35 @@ public:
         return true;
     }
 
-    void addPhone(const QString &path, bool paired)
+    void addPhone(const QString &path, bool paired,
+                  const QStringList &services = {})
     {
         objects[QDBusObjectPath(path)] = {{kDevice,
             {{QStringLiteral("Address"), path.right(2)},
              {QStringLiteral("Paired"), paired},
+             {QStringLiteral("UUIDs"), services},
              {QStringLiteral("Connected"), false}}}};
+    }
+
+    void setPairable(bool on)
+    {
+        objects[QDBusObjectPath(kAdapterPath)]
+               [QStringLiteral("org.bluez.Adapter1")]
+               [QStringLiteral("Pairable")] = on;
     }
 
     void setConnected(const QString &path, bool connected)
     {
+        change(path, kDevice, QStringLiteral("Connected"), connected);
+    }
+
+    void change(const QString &path, const QString &interface,
+                const QString &property, bool value)
+    {
         QDBusMessage signal = QDBusMessage::createSignal(
             path, QStringLiteral("org.freedesktop.DBus.Properties"),
             QStringLiteral("PropertiesChanged"));
-        signal << kDevice
-               << QVariantMap{{QStringLiteral("Connected"), connected}}
+        signal << interface << QVariantMap{{property, value}}
                << QStringList();
         m_bus.send(signal);
     }
@@ -193,6 +211,11 @@ public:
                                               QString()));
         } else if (message.member() == QLatin1String("Notify")) {
             const uint replaces = arguments.value(1).toUInt();
+            if (replaces && replaces == dismissing) {
+                dismiss(replaces);
+                bus.send(message.createReply(0u));
+                return true;
+            }
             Entry entry{replaces ? replaces : ++m_lastId,
                         arguments.value(0).toString(),
                         arguments.value(3).toString(),
@@ -235,6 +258,8 @@ public:
     QList<Entry> entries;
     QStringList calls;
     QString refused;
+    // The user dismisses this one while it is being replaced.
+    uint dismissing = 0;
 
 private:
     uint m_lastId = 0;
@@ -287,12 +312,16 @@ private slots:
     void testRefusedServicesFail();
     void testBluetoothAloneNeedsAKnownPhone();
     void testBothAppsAtOnce();
+    void testPairingOnlyWhenAsked_data();
+    void testPairingOnlyWhenAsked();
+    void testHealthIsForOnePhone();
     void testSecondPhoneIsRefused();
     void testDisconnectMidMessageThenAgain();
     void testBluezGoesAway();
 
     void testNotificationsFollowTheSnapshot();
     void testDismissedStayAway();
+    void testDismissedWhileReplaced();
     void testNotificationLimits();
     void testNotificationFailureIsReported();
 
@@ -301,7 +330,7 @@ public slots:
 
 private:
     void start(const QString &reason = QStringLiteral("manual"),
-               int afterCompletionMs = 300);
+               int afterCompletionMs = 300, bool opened = true);
     // The bus error, empty when the write was accepted.
     QString write(const char *id, const QByteArray &frame,
                   const QString &device = kPhone);
@@ -341,10 +370,12 @@ void TestSyncService::init()
     m_bluez.reset(new FakeBluez(m_bluezBus));
     m_bluez->addPhone(kPhone, true);
     m_bluez->addPhone(kOther, true);
+    m_bluez->addPhone(kHeadphones, true, {
+        QStringLiteral("0000110b-0000-1000-8000-00805f9b34fb")});
     QVERIFY(m_bluezBus.registerVirtualObject(
         QStringLiteral("/"), m_bluez.get()));
     QVERIFY(m_bluezBus.registerVirtualObject(
-        kAdapterPath, m_bluez.get()));
+        kAdapterPath, m_bluez.get(), QDBusConnection::SubPath));
     m_lipstick.reset(new FakeLipstick);
     QVERIFY(m_bluezBus.registerVirtualObject(
         QStringLiteral("/org/freedesktop/Notifications"), m_lipstick.get()));
@@ -373,7 +404,8 @@ void TestSyncService::cleanup()
                      ->isServiceRegistered(QStringLiteral("org.bluez")));
 }
 
-void TestSyncService::start(const QString &reason, int afterCompletionMs)
+void TestSyncService::start(const QString &reason, int afterCompletionMs,
+                            bool opened)
 {
     m_service.reset();
     m_service.reset(new SyncService(QDBusConnection::sessionBus(),
@@ -385,6 +417,7 @@ void TestSyncService::start(const QString &reason, int afterCompletionMs)
     PowerdClient::Terms terms;
     terms.reason = reason;
     terms.battery = 70;
+    terms.opened = opened;
     m_service->start(terms);
 }
 
@@ -399,10 +432,18 @@ QString TestSyncService::write(const char *id, const QByteArray &frame,
          QVariant::fromValue(QDBusObjectPath(device))},
         {QStringLiteral("mtu"), QVariant::fromValue(quint16(100))},
         {QStringLiteral("offset"), QVariant::fromValue(quint16(0))}};
-    QDBusPendingCallWatcher watcher(m_bluezBus.asyncCall(call));
+    // A write with response. BlueZ 5.79 passes it on without asking for an
+    // answer if the characteristic can also be written without response, and
+    // the phone's write times out. It waits 5 s for an answer otherwise.
+    if (m_bluez->flags.value(uuid(id))
+            .contains(QStringLiteral("write-without-response"))) {
+        m_bluezBus.send(call);
+        return QStringLiteral("timeout");
+    }
+    QDBusPendingCallWatcher watcher(m_bluezBus.asyncCall(call, 5000));
     QSignalSpy done(&watcher, &QDBusPendingCallWatcher::finished);
     if (!watcher.isFinished())
-        done.wait();
+        done.wait(6000);
     return watcher.error().name();
 }
 
@@ -414,7 +455,9 @@ void TestSyncService::say(const char *id, const QJsonObject &message)
 
 void TestSyncService::onValue(const QDBusMessage &message)
 {
-    if (message.arguments().value(0).toString() != kCharacteristic)
+    // One can still be on its way when a test ends.
+    if (!m_bluez ||
+        message.arguments().value(0).toString() != kCharacteristic)
         return;
     const QString id = m_bluez->characteristics.key(message.path());
     const QByteArray frame =
@@ -430,13 +473,11 @@ void TestSyncService::testPublishesBothServices()
 {
     start();
     QTRY_COMPARE(m_bluez->advertisements.size(), 2);
-    // Only what was off is switched on.
-    QCOMPARE(m_bluez->set, QStringList{QStringLiteral("Pairable")});
+    QCOMPARE(m_bluez->set, QStringList());
     QCOMPARE(m_bluez->characteristics.size(), 5);
     for (const char *id : {"a002", "a003"})
         QCOMPARE(m_bluez->flags.value(uuid(id)),
                  (QStringList{QStringLiteral("encrypt-write"),
-                              QStringLiteral("write-without-response"),
                               QStringLiteral("encrypt-notify")}));
     for (const QStringList &flags : qAsConst(m_bluez->flags)) {
         for (const char *open : {"read", "write", "notify"})
@@ -555,6 +596,74 @@ void TestSyncService::testBothAppsAtOnce()
     QTRY_COMPARE(m_finished->count(), 1);
 }
 
+void TestSyncService::testPairingOnlyWhenAsked_data()
+{
+    QTest::addColumn<QString>("reason");
+    QTest::addColumn<bool>("opened");
+    QTest::addColumn<bool>("before");
+    QTest::addColumn<QStringList>("during");
+    QTest::addColumn<QStringList>("after");
+    const QStringList none;
+    const QStringList on{QStringLiteral("Pairable on")};
+    const QStringList off{QStringLiteral("Pairable off")};
+    QTest::newRow("sync now") << "manual" << true << false << on << off;
+    QTest::newRow("already") << "manual" << true << true << none << none;
+    QTest::newRow("schedule") << "scheduled" << true << true << off << on;
+    // Headphones may be pairing just now.
+    QTest::newRow("in use") << "scheduled" << false << true << none << none;
+}
+
+void TestSyncService::testPairingOnlyWhenAsked()
+{
+    QFETCH(QString, reason);
+    QFETCH(bool, opened);
+    QFETCH(bool, before);
+    QFETCH(QStringList, during);
+    QFETCH(QStringList, after);
+    m_bluez->setPairable(before);
+    start(reason, 300, opened);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    QCOMPARE(m_bluez->set, during);
+    if (during == QStringList{QStringLiteral("Pairable off")}) {
+        // The shell's prompt registers.
+        m_bluez->change(kAdapterPath, QStringLiteral("org.bluez.Adapter1"),
+                        QStringLiteral("Pairable"), true);
+        QTRY_COMPARE(m_bluez->set, during + during);
+    }
+    m_bluez->set.clear();
+    say("b002", json("{'type':'hello','v':1}"));
+    say("b002", json("{'type':'sync_complete'}"));
+    QTRY_COMPARE(m_finished->count(), 1);
+    QCOMPARE(m_bluez->set, after);
+    QCOMPARE(m_bluez->calls.contains(QStringLiteral("Disconnect")), opened);
+}
+
+void TestSyncService::testHealthIsForOnePhone()
+{
+    start();
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    const QJsonObject request =
+        json("{'type':'request_data','category':'hr'}");
+    m_bluez->setConnected(kPhone, true);
+    say("a002", request);
+    QTRY_COMPARE(m_heard.value("a003").size(), 1);
+    // BlueZ sends a value to everyone who subscribed.
+    m_bluez->setConnected(kOther, true);
+    QTest::qWait(20);
+    say("a002", request);
+    QTRY_COMPARE(m_heard.value("a002").size(), 1);
+    QCOMPARE(m_heard.value("a002").first()
+                 .value(QStringLiteral("type")).toString(),
+             QStringLiteral("error"));
+    QCOMPARE(m_heard.value("a003").size(), 1);
+    // Headphones do not.
+    m_bluez->setConnected(kOther, false);
+    m_bluez->setConnected(kHeadphones, true);
+    QTest::qWait(20);
+    say("a002", request);
+    QTRY_COMPARE(m_heard.value("a003").size(), 2);
+}
+
 void TestSyncService::testSecondPhoneIsRefused()
 {
     start();
@@ -562,9 +671,12 @@ void TestSyncService::testSecondPhoneIsRefused()
     say("b002", json("{'type':'hello','v':1}"));
     QCOMPARE(write("b002", QByteArray(1, '\0') + "{}", kOther),
              QStringLiteral("org.bluez.Error.NotPermitted"));
+    // Not even once the first is gone; that one may come back.
     m_bluez->setConnected(kPhone, false);
-    QTRY_COMPARE(write("b002", QByteArray(1, '\0') + "{}", kOther),
-                 QString());
+    QTest::qWait(50);
+    QCOMPARE(write("b002", QByteArray(1, '\0') + "{}", kOther),
+             QStringLiteral("org.bluez.Error.NotPermitted"));
+    say("b002", json("{'type':'hello','v':1}"));
 }
 
 void TestSyncService::testDisconnectMidMessageThenAgain()
@@ -585,6 +697,7 @@ void TestSyncService::testDisconnectMidMessageThenAgain()
     say("b002", json("{'type':'hello','v':1}"));
     say("b002", json("{'type':'sync_complete'}"));
     QTRY_COMPARE(m_finished->count(), 1);
+    QCOMPARE(m_finished->first().first().toString(), QStringLiteral("synced"));
 }
 
 void TestSyncService::testBluezGoesAway()
@@ -660,6 +773,14 @@ void TestSyncService::testDismissedStayAway()
     QVERIFY(showSnapshot({item("a", QStringLiteral("A2"))}));
     QCOMPARE(m_lipstick->entries.size(), 1);
     QCOMPARE(m_lipstick->vibrating(), 0);
+}
+
+void TestSyncService::testDismissedWhileReplaced()
+{
+    QVERIFY(showSnapshot({item("a", QStringLiteral("A"))}));
+    m_lipstick->dismissing = m_lipstick->entries.first().id;
+    QVERIFY(showSnapshot({item("a", QStringLiteral("A2"))}));
+    QCOMPARE(m_lipstick->titles(), QStringList{QStringLiteral("A2")});
 }
 
 void TestSyncService::testNotificationLimits()

@@ -1,10 +1,10 @@
 [Unit]
 Description=Sync with the phone
-# powerd starts this once Bluetooth is up. It stops along with Bluetooth and
-# never starts it.
+# Only powerd starts this, once Bluetooth is up. It stops along with either of
+# them and never starts or restarts with them.
 Requisite=bluetooth.service
-PartOf=bluetooth.service
 After=bluetooth.service
+StopPropagatedFrom=bluetooth.service bolide-powerd.service
 
 [Service]
 # The calendar, the notifications and the files belong to the user.

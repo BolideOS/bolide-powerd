@@ -53,6 +53,8 @@ public:
     void setClock(Clock clock);
     // Arms the alarm for the schedules read from the state file.
     void start();
+    // The clock or the time zone changed: work the fire times out again.
+    void reschedule();
 
     Schedule schedule(const QString &radio) const;
     // Persists the change; false when the values are not allowed or cannot

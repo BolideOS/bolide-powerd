@@ -13,8 +13,12 @@
 class HealthStore;
 
 // Health data for the Microcore phone app. bolide-syncd carries the messages;
-// what has been delivered is decided here, next to the database: a category's
-// watermark moves only when the phone echoes the exact range it was sent.
+// what to send is decided here, next to the database.
+//
+// The phone says how far it has come, and gets everything after that. Older
+// rows it may not have, such as those stored late, come from
+// HealthStore::unsent(), which is settled only when the phone echoes the exact
+// range it was sent.
 //
 // It only reads what HealthStore already has and never touches a sensor.
 class PhoneHealth
@@ -22,38 +26,32 @@ class PhoneHealth
 public:
     explicit PhoneHealth(HealthStore *store);
 
-    // The data message for a category from sinceMs on, or an empty object for
-    // a category that does not exist.
+    // The data message for a category: what came after sinceMs and what is
+    // unsent, as much as fits one message. A message that is full ends at its
+    // last row ("to_ms"), where the next one goes on. Empty for a category that
+    // does not exist or while the database cannot be read.
     QJsonObject request(const QString &category, qint64 sinceMs);
-    // The phone's "ack" message. False when it matches no range sent before or
-    // could not be stored.
+    // The phone's "ack" message. False when it does not match the last answer
+    // for its category or could not be stored.
     bool acknowledge(const QJsonObject &message);
 
 private:
-    struct SyncRange {
-        QString category;
-        qint64 fromMs = 0;
-        qint64 toMs = 0;
+    struct Sent {
+        QString rangeId;
         QString checksum;
-        qint64 issuedAtMs = 0;
-        bool truncated = false;
+        qint64 toMs = 0;
+        qint64 revision = 0;
+        // What is still unsent once this has arrived.
+        qint64 nextMs = 0;
     };
-
-    QString registerSyncRange(
-        const QString &category, qint64 fromMs, qint64 toMs,
-        const QJsonObject &response);
-    // The phone took a response: late rows it covered are delivered.
-    void settleBackfill(const SyncRange &range);
-
-    QJsonObject buildHrResponse(qint64 sinceMs, qint64 &toMs) const;
-    QJsonObject buildStepsResponse(qint64 sinceMs, qint64 toMs) const;
-    QJsonObject buildWorkoutSessionsResponse(
-        qint64 sinceMs, qint64 toMs) const;
+    // The items of a message, oldest first. toMs moves back to the last one
+    // when they are not all.
+    QJsonArray heartRate(qint64 fromMs, qint64 &toMs) const;
+    QJsonArray workouts(qint64 fromMs, qint64 &toMs) const;
 
     HealthStore *m_store;
-    QMap<QString, SyncRange> m_pendingSyncRanges;
-
-    friend class TestPhoneHealth;
+    // By category.
+    QMap<QString, Sent> m_sent;
 };
 
 #endif // PHONEHEALTH_H

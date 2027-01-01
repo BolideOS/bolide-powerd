@@ -5,16 +5,17 @@
 #include "statefile.h"
 #include "subsystemcontroller.h"
 
-#include <QDBusConnection>
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
+#include <QPointer>
 
 namespace {
 
 const QString kBluetooth = QStringLiteral("bluetooth");
+const QString kOwner = QStringLiteral("phone-sync");
 const QByteArray kWakeLock = QByteArrayLiteral("bolide_phone_sync");
 // Slack past the limit, so the lock never lapses before it.
 constexpr int kWakeLockMarginMs = 2000;
@@ -36,27 +37,34 @@ PhoneSync::PhoneSync(RadioController *radios, SubsystemController *subsystems,
     load();
     m_limit.setSingleShot(true);
     connect(&m_limit, &QTimer::timeout, this, [this] {
-        qWarning() << "Phone sync: no answer in time, giving up";
-        if (m_stage != Stage::WaitingForBluetooth && m_service)
-            m_service(QStringLiteral("stop"));
-        end(QStringLiteral("failed"));
+        if (m_stage == Stage::Closing) {
+            qWarning() << "Phone sync: Bluetooth is still on";
+            close();
+            return;
+        }
+        if (m_stage != Stage::WaitingForBluetooth && m_service.stop)
+            m_service.stop();
+        fail("no answer in time");
     });
-    m_watcher.setWatchMode(QDBusServiceWatcher::WatchForUnregistration);
-    connect(&m_watcher, &QDBusServiceWatcher::serviceUnregistered, this,
-            [this] {
-        if (active())
-            end(QStringLiteral("failed"));
-    });
+    m_bluetoothUp = m_subsystems->isActive(kBluetooth);
     connect(m_subsystems, &SubsystemController::subsystemStateChanged, this,
             [this](const QString &subsystem, const QString &state,
                    const QString &) {
         if (subsystem == kBluetooth)
             onBluetoothState(state);
     });
+    connect(m_subsystems, &SubsystemController::transitionFailed, this,
+            [this](const QString &subsystem, const QString &) {
+        if (subsystem == kBluetooth && m_stage == Stage::WaitingForBluetooth)
+            fail("Bluetooth did not start");
+    });
     // A power profile can open its own sync window.
     connect(m_radios, &RadioController::syncTriggered, this, [this] {
-        if (!active() && m_subsystems->isActive(kBluetooth))
-            startService(QStringLiteral("scheduled"));
+        if (active() || !m_subsystems->isActive(kBluetooth))
+            return;
+        request(QStringLiteral("scheduled"));
+        // That window is this sync's too, and ends with it.
+        m_opened = !m_radios->bleRequested();
     });
 }
 
@@ -75,14 +83,9 @@ void PhoneSync::setTiming(const Timing &timing)
     m_timing = timing;
 }
 
-void PhoneSync::setBusConnection(const QDBusConnection &bus)
+void PhoneSync::setProbe(Probe probe)
 {
-    m_watcher.setConnection(bus);
-}
-
-void PhoneSync::setBusyGuard(std::function<bool()> busy)
-{
-    m_busy = std::move(busy);
+    m_probe = std::move(probe);
 }
 
 void PhoneSync::setWakeLockDirectory(const QString &directory)
@@ -94,39 +97,54 @@ QString PhoneSync::request(const QString &reason)
 {
     if (active())
         return QStringLiteral("running");
+    if (m_radios->airplaneMode())
+        return QStringLiteral("airplane");
+    m_opened = !m_subsystems->isRequiredByOther(kBluetooth, kOwner);
     // Before Bluetooth is asked for, which may come up at once.
-    enter(Stage::WaitingForBluetooth, m_timing.bluetoothMs);
     m_reason = reason;
-    const QString result = m_radios->startScheduledSync(kBluetooth);
-    if (result != QLatin1String("started") &&
-        result != QLatin1String("already_on")) {
-        end(QStringLiteral("failed"));
-        return result;
+    enter(Stage::WaitingForBluetooth, m_timing.bluetoothMs);
+    // When the user has just switched it on, it is also theirs to switch off.
+    if (reason != kBluetooth && !m_subsystems->requestRequirements(
+            kOwner, {kBluetooth}, QStringLiteral("phone sync"))) {
+        if (active())
+            fail("Bluetooth was refused");
+        return QStringLiteral("failed");
     }
     if (m_stage == Stage::WaitingForBluetooth &&
         m_subsystems->isActive(kBluetooth))
-        startService(reason);
+        startService();
+    if (!active())
+        return QStringLiteral("failed");
     emit changed();
-    return result;
+    return m_opened ? QStringLiteral("started") : QStringLiteral("already_on");
 }
 
 QJsonObject PhoneSync::begin(const QString &caller)
 {
-    // Started by hand, or powerd was restarted under it.
-    if (!active())
-        m_reason = QStringLiteral("manual");
+    if (m_stage != Stage::Starting)
+        return {};
     enter(Stage::Syncing, m_timing.syncMs);
-    m_watcher.setWatchedServices({caller});
+    m_caller = caller;
     emit changed();
-    return {{QStringLiteral("reason"), m_reason}};
+    return {{QStringLiteral("reason"), m_reason},
+            {QStringLiteral("opened"), m_opened}};
 }
 
-void PhoneSync::finish(const QString &result, bool phoneKnown)
+bool PhoneSync::servedBy(const QString &caller) const
 {
-    if (m_stage != Stage::Syncing)
+    return m_stage == Stage::Syncing && caller == m_caller;
+}
+
+void PhoneSync::finish(const QString &caller, const QString &result,
+                       bool phoneKnown)
+{
+    if (!servedBy(caller))
         return;
+    static const QStringList results{
+        QStringLiteral("synced"), QStringLiteral("incomplete"),
+        QStringLiteral("no_phone")};
     m_phoneKnown = phoneKnown;
-    end(result);
+    end(results.contains(result) ? result : QStringLiteral("failed"));
 }
 
 QJsonObject PhoneSync::toJson() const
@@ -173,20 +191,30 @@ void PhoneSync::enter(Stage stage, int limitMs)
     holdWakeLock(limitMs);
 }
 
-void PhoneSync::startService(const QString &reason)
+void PhoneSync::startService()
 {
-    m_reason = reason;
     enter(Stage::Starting, m_timing.beginMs);
-    if (m_service)
-        m_service(QStringLiteral("start"));
+    const quint64 serial = ++m_serial;
+    QPointer<PhoneSync> self(this);
+    if (m_service.start)
+        m_service.start([self, serial] {
+            if (self && serial == self->m_serial &&
+                (self->m_stage == Stage::Starting ||
+                 self->m_stage == Stage::Syncing))
+                self->fail("the sync service ended without a word");
+        });
     emit changed();
+}
+
+void PhoneSync::fail(const char *why)
+{
+    qWarning() << "Phone sync:" << why;
+    end(QStringLiteral("failed"));
 }
 
 void PhoneSync::end(const QString &result)
 {
-    m_stage = Stage::Idle;
-    m_limit.stop();
-    m_watcher.setWatchedServices({});
+    m_caller.clear();
     m_lastResult = result;
     m_lastMs = QDateTime::currentMSecsSinceEpoch();
     if (result == QLatin1String("synced"))
@@ -195,9 +223,40 @@ void PhoneSync::end(const QString &result)
     // Warnings are what the watch's journal keeps.
     qWarning() << "Phone sync:" << m_reason << "sync ended," << result;
 
-    m_radios->syncCompleted();
-    if (!m_busy || !m_busy())
-        m_radios->endScheduledSync(kBluetooth);
+    enter(Stage::Closing, m_timing.closingMs);
+    if (m_radios->syncSubsystem() == kBluetooth)
+        m_radios->syncCompleted();
+    if (!m_probe || !m_subsystems->isActive(kBluetooth) ||
+        m_subsystems->isRequiredByOther(kBluetooth, kOwner)) {
+        releaseBluetooth(false);
+        return;
+    }
+    const quint64 serial = ++m_serial;
+    QPointer<PhoneSync> self(this);
+    m_probe([self, serial](HelperProbe::Activity activity) {
+        if (self && serial == self->m_serial &&
+            self->m_stage == Stage::Closing)
+            self->releaseBluetooth(activity != HelperProbe::Activity::Idle);
+    });
+}
+
+void PhoneSync::releaseBluetooth(bool inUse)
+{
+    // As if the user had asked for it: the idle shutdown takes over.
+    if (inUse)
+        m_radios->startScheduledSync(kBluetooth);
+    m_subsystems->requestRequirements(
+        kOwner, {}, QStringLiteral("phone sync ended"));
+    if (m_stage == Stage::Closing &&
+        (!m_subsystems->isActive(kBluetooth) ||
+         m_subsystems->isRequiredByOther(kBluetooth, kOwner)))
+        close();
+}
+
+void PhoneSync::close()
+{
+    m_stage = Stage::Idle;
+    m_limit.stop();
     emit finished();
     emit changed();
     releaseWakeLock();
@@ -206,20 +265,26 @@ void PhoneSync::end(const QString &result)
 void PhoneSync::onBluetoothState(const QString &state)
 {
     const bool up = state == QLatin1String("active");
+    const bool cameUp = up && !m_bluetoothUp;
+    m_bluetoothUp = up;
     switch (m_stage) {
     case Stage::WaitingForBluetooth:
         if (up)
-            startService(m_reason);
+            startService();
         break;
     case Stage::Idle:
-        if (up && m_phoneKnown)
-            startService(QStringLiteral("bluetooth"));
+        if (cameUp && m_phoneKnown)
+            request(kBluetooth);
         break;
     case Stage::Starting:
     case Stage::Syncing:
         // The service stops along with Bluetooth.
         if (!up)
-            end(QStringLiteral("failed"));
+            fail("Bluetooth went off");
+        break;
+    case Stage::Closing:
+        if (!up)
+            close();
         break;
     }
 }

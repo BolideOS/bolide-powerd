@@ -26,7 +26,17 @@ const QString kFingerprintHint = QStringLiteral("x-bolide-fingerprint");
 constexpr int kMaxNotifications = 50;
 constexpr int kMaxTextLength = 500;
 
-struct Notification {
+// Counts the calls a snapshot takes and reports once, when all are answered.
+struct Pending {
+    SnapshotSink::Done done;
+    QJsonObject seen;
+    int calls = 0;
+    bool ok = true;
+};
+
+} // namespace
+
+struct NotificationSink::Notification {
     explicit Notification(const QJsonObject &item)
         : id(item.value(QStringLiteral("id")).toString())
         , app(shortened(item.value(QStringLiteral("app")).toString()))
@@ -80,16 +90,6 @@ struct Notification {
     bool silent;
     QString fingerprint;
 };
-
-// Counts the calls a snapshot takes and reports once, when all are answered.
-struct Pending {
-    SnapshotSink::Done done;
-    QJsonObject seen;
-    int calls = 0;
-    bool ok = true;
-};
-
-} // namespace
 
 NotificationSink::NotificationSink(const QDBusConnection &session,
                                    const QString &seenPath, QObject *parent)
@@ -200,19 +200,30 @@ void NotificationSink::apply(const QJsonArray &items, const ShownMap &shown,
     }
     // Oldest first, as if they had just come in.
     for (int i = toShow.size() - 1; i >= 0; --i) {
-        const Notification &notification = toShow.at(i).first;
         ++pending->calls;
-        call(QStringLiteral("Notify"),
-             {notification.app, toShow.at(i).second,
-              QStringLiteral("ios-mail-outline"), notification.title,
-              notification.text, QStringList(),
-              notification.hints(i == vibrating), -1},
-             [answered](const QDBusMessage &reply) {
-            // Zero: the one to replace was dismissed a moment ago.
-            answered(reply.type() == QDBusMessage::ReplyMessage);
-        });
+        notify(toShow.at(i).first, toShow.at(i).second, i == vibrating,
+               answered);
     }
     answered(true);
+}
+
+void NotificationSink::notify(const Notification &notification,
+                              uint replaces, bool vibrate,
+                              std::function<void(bool)> answered)
+{
+    call(QStringLiteral("Notify"),
+         {notification.app, replaces, QStringLiteral("ios-mail-outline"),
+          notification.title, notification.text, QStringList(),
+          notification.hints(vibrate), -1},
+         [=](const QDBusMessage &reply) {
+        const bool ok = reply.type() == QDBusMessage::ReplyMessage;
+        // Zero: the one to replace was dismissed a moment ago. Its new content
+        // has not been seen yet.
+        if (ok && replaces && reply.arguments().value(0).toUInt() == 0)
+            notify(notification, 0, vibrate, answered);
+        else
+            answered(ok);
+    });
 }
 
 void NotificationSink::call(

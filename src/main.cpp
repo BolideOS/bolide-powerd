@@ -41,6 +41,7 @@
 #include "userlifecyclecontroller.h"
 #include "phonehealth.h"
 #include "phonesync.h"
+#include "clocksettingswatcher.h"
 #include "displaybrightness.h"
 #include "mcecompatibilitybridge.h"
 #include "renderdisplaybackend.h"
@@ -495,15 +496,36 @@ int main(int argc, char *argv[])
     // bolide-syncd runs for the length of a sync with the phone.
     PhoneSync phoneSync(&radioController, &subsystems,
                         configDir + QLatin1String("/phone-sync.json"), &app);
-    phoneSync.setService([](const QString &action) {
-        QProcess::startDetached(
-            QStringLiteral("/bin/systemctl"),
-            {action, QStringLiteral("--no-block"),
-             QStringLiteral("bolide-syncd.service")});
+    // "--wait" keeps systemctl until the service has ended, so a service that
+    // cannot start or crashes is noticed at once.
+    const auto systemctl = [&app](const QStringList &arguments,
+                                  std::function<void()> ended) {
+        auto *process = new QProcess(&app);
+        QObject::connect(process, &QProcess::stateChanged, process,
+                         [process, ended](QProcess::ProcessState state) {
+            if (state != QProcess::NotRunning)
+                return;
+            process->deleteLater();
+            if (ended)
+                ended();
+        });
+        process->start(QStringLiteral("/bin/systemctl"), arguments);
+    };
+    const QString syncUnit = QStringLiteral("bolide-syncd.service");
+    phoneSync.setService({
+        [systemctl, syncUnit](std::function<void()> ended) {
+            systemctl({QStringLiteral("start"), QStringLiteral("--wait"),
+                       syncUnit}, std::move(ended));
+        },
+        [systemctl, syncUnit] {
+            systemctl({QStringLiteral("stop"), QStringLiteral("--no-block"),
+                       syncUnit}, nullptr);
+        }});
+    phoneSync.setProbe([&app](std::function<void(HelperProbe::Activity)> report) {
+        HelperProbe::run(
+            &app, QStringLiteral("/usr/libexec/bolide-bluetooth-activity"),
+            std::move(report));
     });
-    phoneSync.setBusConnection(bus);
-    phoneSync.setBusyGuard(
-        [&audioLeases] { return audioLeases.leaseCount() > 0; });
     phoneSync.setWakeLockDirectory(QStringLiteral("/sys/power"));
     // The idle watch takes over whatever the sync leaves on.
     QObject::connect(&phoneSync, &PhoneSync::finished, &radioController,
@@ -539,10 +561,14 @@ int main(int argc, char *argv[])
     // through the idle shutdown above.
     RadioSyncScheduler radioSync(
         configDir + QLatin1String("/radio-sync.json"), &app);
-    radioSync.setStarter([&radioController, &phoneSync](const QString &radio) {
-        return radio == QLatin1String("bluetooth")
-            ? phoneSync.request(QStringLiteral("scheduled"))
-            : radioController.startScheduledSync(radio);
+    radioSync.setStarter([&radioController, &phoneSync, &profileManager](
+                             const QString &radio) {
+        if (radio != QLatin1String("bluetooth"))
+            return radioController.startScheduledSync(radio);
+        // Week mode stops the user's session, which most of a sync is for.
+        return profileManager.activeProfileId() == QLatin1String("week")
+            ? QStringLiteral("week_mode")
+            : phoneSync.request(QStringLiteral("scheduled"));
     });
     radioSync.start();
 
@@ -618,6 +644,15 @@ int main(int argc, char *argv[])
                      &band, bandChanged, Qt::QueuedConnection);
     bandAlarms.start();
     band.start();
+
+    // The alarms above notice a new time by themselves, but not a new zone.
+    ClockSettingsWatcher clockSettings(bus);
+    QObject::connect(&clockSettings, &ClockSettingsWatcher::changed,
+                     &radioSync, &RadioSyncScheduler::reschedule);
+    QObject::connect(&clockSettings, &ClockSettingsWatcher::changed,
+                     &radioOffSchedule, &RadioSyncScheduler::reschedule);
+    QObject::connect(&clockSettings, &ClockSettingsWatcher::changed,
+                     &band, bandChanged);
 
     DBusInterface dbusIface(&profileManager, &batteryMonitor, &healthMonitor,
                             &healthStore, &sensorLeases, &subsystems,

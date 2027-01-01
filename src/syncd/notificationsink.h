@@ -36,6 +36,7 @@ public:
     void replace(const QJsonArray &items, Done done) override;
 
 private:
+    struct Notification;
     struct Shown {
         uint watchId = 0;
         QString fingerprint;
@@ -47,6 +48,8 @@ private:
                    QList<uint> *strays) const;
     void apply(const QJsonArray &items, const ShownMap &shown,
                const QList<uint> &strays, Done done);
+    void notify(const Notification &notification, uint replaces, bool vibrate,
+                std::function<void(bool)> answered);
     void call(const QString &method, const QVariantList &arguments,
               std::function<void(const QDBusMessage &reply)> handler);
 

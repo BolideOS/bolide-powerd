@@ -23,6 +23,7 @@ MANAGER = "org.freedesktop.DBus.ObjectManager"
 SERVED = {
     "/": {MANAGER: [("GetManagedObjects", [], ["a{oa{sa{sv}}}"])]},
     ADAPTER: {
+        PROPERTIES: [("Set", ["s", "s", "v"], [])],
         "org.bluez.Adapter1": [
             ("SetDiscoveryFilter", ["a{sv}"], []),
             ("StartDiscovery", [], []), ("StopDiscovery", [], [])],
@@ -82,7 +83,7 @@ class Fake:
         self.set_connected(False)
         self.shown = {}
         self.log = {"advertised": [], "flags": {}, "health": [], "acks": 0,
-                    "finished": None, "vibrations": 0, "clock": []}
+                    "finished": None, "vibrations": 0, "clock": [], "set": []}
         for path, interfaces in SERVED.items():
             self.serve(path, interfaces)
         bus.signal_subscribe(None, PROPERTIES, "PropertiesChanged", None, None,
@@ -104,7 +105,7 @@ class Fake:
             except GLib.Error as error:
                 invocation.return_gerror(error)
         self.bus.call(self.client, path, interface, method, arguments, None,
-                      Gio.DBusCallFlags.NONE, 10000, None, answered)
+                      Gio.DBusCallFlags.NONE, 5000, None, answered)
 
     def changed(self, path, interface, values):
         self.bus.emit_signal(None, path, PROPERTIES, "PropertiesChanged",
@@ -174,6 +175,10 @@ class Fake:
                  GLib.Variant("(s)", ("org.bluez.LEAdvertisement1",)),
                  invocation, read)
 
+    def Set(self, _sender, _path, arguments, invocation):
+        self.log["set"].append([arguments[1], arguments[2]])
+        invocation.return_value(None)
+
     # BlueZ, the phone's side
 
     def SetDiscoveryFilter(self, _sender, _path, _arguments, invocation):
@@ -196,12 +201,24 @@ class Fake:
             GLib.Variant("(v)", (source[arguments[1]],)))
 
     def WriteValue(self, _sender, path, arguments, invocation):
+        # As BlueZ 5.79 does: where writing without response is offered, it
+        # asks for no answer to any write, and one with response times out.
+        # It waits 5 s for an answer.
         options = {"device": GLib.Variant("o", DEVICE),
                    "mtu": GLib.Variant("q", MTU),
                    "offset": GLib.Variant("q", 0),
                    "link": GLib.Variant("s", "LE")}
-        self.ask(self.local[path], CHARACTERISTIC, "WriteValue",
-                 GLib.Variant("(aya{sv})", (bytes(arguments[0]), options)),
+        value = GLib.Variant("(aya{sv})", (bytes(arguments[0]), options))
+        number = self.characteristics[path]["UUID"].unpack()[4:8]
+        if ("write-without-response" in self.log["flags"][number] and
+                arguments[1].get("type") == "request"):
+            self.bus.call(self.client, self.local[path], CHARACTERISTIC,
+                          "WriteValue", value, None, Gio.DBusCallFlags.NONE,
+                          -1, None, None)
+            GLib.timeout_add_seconds(5, lambda: invocation.return_dbus_error(
+                "org.bluez.Error.Failed", "timeout"))
+            return
+        self.ask(self.local[path], CHARACTERISTIC, "WriteValue", value,
                  invocation, lambda _reply: invocation.return_value(None))
 
     def ReadValue(self, _sender, path, arguments, invocation):
@@ -215,7 +232,7 @@ class Fake:
 
     def BeginPhoneSync(self, _sender, _path, _arguments, invocation):
         invocation.return_value(GLib.Variant("(s)", (json.dumps(
-            {"reason": "scheduled", "battery": 64}),)))
+            {"reason": "scheduled", "opened": True, "battery": 64}),)))
 
     def FinishPhoneSync(self, _sender, _path, arguments, invocation):
         self.log["finished"] = list(arguments.unpack())
@@ -227,8 +244,8 @@ class Fake:
         self.log["health"].append(category)
         answer = {} if category == "nonsense" else {
             "type": "data_" + category, "category": category,
-            "item_count": 3000, "range_id": "r", "to_ms": 1, "checksum": "c",
-            "samples": [{"ts": i, "bpm": 60} for i in range(3000)]}
+            "item_count": 1000, "range_id": "r", "to_ms": 1, "checksum": "c",
+            "samples": [{"ts": i, "bpm": 60} for i in range(1000)]}
         invocation.return_value(GLib.Variant("(s)", (json.dumps(answer),)))
 
     def AcknowledgePhoneHealth(self, _sender, _path, _arguments, invocation):

@@ -69,6 +69,7 @@ set(POWERD_CORE_HEADERS
     radioidlewatch.h
     heartratestrap.h
     radiosyncscheduler.h
+    clocksettingswatcher.h
     bandcontroller.h
     systemcontroller.h
     automationengine.h

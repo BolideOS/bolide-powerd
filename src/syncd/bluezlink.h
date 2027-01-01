@@ -27,12 +27,20 @@ public:
 
     // Looks for the adapter; ready() follows once BlueZ has one.
     void start();
-    // Opens the watch to phones: registers the services and advertises.
-    void publish();
+    enum class Pairing { Keep, On, Off };
+    // Opens the watch to phones: registers the services and advertises. Until
+    // close() new phones can pair, cannot, or that stays as it is.
+    void publish(Pairing pairing);
+    // Puts pairing back as it was and, unless empty, lets go of a device.
+    void close(const QString &device, std::function<void()> done);
 
     // Of a device known to BlueZ, by its object path.
     QString address(const QString &device) const;
     QStringList pairedAddresses() const;
+    // Whether a device other than this one is connected and could have
+    // subscribed to our values: BlueZ sends them to everyone who did.
+    // Headphones and heart rate straps do not.
+    bool hasOtherListener(const QString &device) const;
 
 signals:
     void ready();
@@ -52,7 +60,9 @@ private:
     using Handler = std::function<void(const QDBusMessage &reply)>;
 
     void addObject(const QString &path, const BluezInterfaces &interfaces);
-    void switchOn(const QString &property, std::function<void()> next);
+    void set(const QString &property, bool on, std::function<void()> next);
+    void setPairable(bool on, std::function<void()> next);
+    void registerServices();
     void advertise(const QStringList &paths, bool anyAccepted);
     void call(const QString &path, const QString &interface,
               const QString &method, const QVariantList &arguments,
@@ -63,6 +73,8 @@ private:
     QDBusServiceWatcher m_watcher;
     QString m_adapter;
     QVariantMap m_adapterProperties;
+    Pairing m_pairing = Pairing::Keep;
+    bool m_pairableChanged = false;
     QHash<QString, QVariantMap> m_devices;
 };
 

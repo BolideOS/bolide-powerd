@@ -106,12 +106,17 @@ private slots:
     void testPagesOutOfOrder();
     void testPageZeroRestartsTheSet();
     void testFailedStoreForgetsTheDigest();
-    void testMessagesWaitForTheStore();
+    void testCrashInAStoreIsRepaired();
+    void testSetsAreLimited();
+    void testOneMessageAtATime();
     void testDisconnectDuringStore();
     void testUnknownMessagesAreIgnored();
 
     void testMicrocoreRequestsAndAcks();
     void testMicrocoreUnknownCategory();
+    void testMicrocoreOneRequestAtATime();
+    void testMicrocoreWaitsForTheClock();
+    void testMicrocoreSharesWithNobodyElse();
     void testMicrocoreInbox();
     void testMicrocoreLateAnswerAfterDisconnect();
 
@@ -263,15 +268,24 @@ void TestSyncProtocol::testHelloReportsDigestsAndSetsClock()
     link.channel.setBattery(81);
     qint64 time = 0;
     QString zone;
-    link.channel.setClock([&](qint64 ms, const QString &tz) {
+    std::function<void()> clockSet;
+    link.channel.setClock([&](qint64 ms, const QString &tz,
+                              std::function<void()> done) {
         time = ms;
         zone = tz;
+        clockSet = done;
     });
+    QSignalSpy busy(&link.channel, &LinkChannel::clockBusy);
     link.channel.receive(json("{'type':'hello','v':1,'app':'SilentPulse',"
                               "'time_ms':1798797875307,'tz':'Europe/Rome',"
                               "'later':true}"));
     QCOMPARE(time, qint64(1798797875307));
     QCOMPARE(zone, QStringLiteral("Europe/Rome"));
+    // The answer says that the clock is right.
+    QVERIFY(link.sent.isEmpty());
+    QCOMPARE(busy.takeFirst(), QVariantList{true});
+    clockSet();
+    QCOMPARE(busy.takeFirst(), QVariantList{false});
     QCOMPARE(link.sent, QList<QJsonObject>{json(
         "{'type':'hello_ack','v':1,'name':'beluga','battery':81,"
         "'digests':{'contacts':'cc'}}")});
@@ -282,7 +296,9 @@ void TestSyncProtocol::testUnknownVersionEndsTheSync()
     SyncState state(file("state.json"));
     Link link(&state);
     bool clockSet = false;
-    link.channel.setClock([&](qint64, const QString &) { clockSet = true; });
+    link.channel.setClock([&](qint64, const QString &, std::function<void()>) {
+        clockSet = true;
+    });
     link.channel.receive(json("{'type':'hello','v':2,'time_ms':5}"));
     QVERIFY(!clockSet);
     QCOMPARE(link.sent, QList<QJsonObject>{json(
@@ -412,7 +428,52 @@ void TestSyncProtocol::testFailedStoreForgetsTheDigest()
     QVERIFY(SyncState(file("state.json")).digests().isEmpty());
 }
 
-void TestSyncProtocol::testMessagesWaitForTheStore()
+void TestSyncProtocol::testCrashInAStoreIsRepaired()
+{
+    SyncState state(file("state.json"));
+    state.setDigest(QStringLiteral("calendar"), QStringLiteral("old"));
+    Link link(&state);
+    link.greet();
+    link.calendar.hold = true;
+    link.channel.receive(
+        json("{'type':'calendar','digest':'new','items':[]}"));
+    // Half written. What starts after the crash asks for the set again.
+    QVERIFY(SyncState(file("state.json")).digests().isEmpty());
+
+    // Without a way to note that, nothing is changed at all.
+    SyncState readOnly(QStringLiteral("/proc/none/state.json"));
+    Link other(&readOnly);
+    other.greet();
+    other.channel.receive(
+        json("{'type':'calendar','digest':'new','items':[]}"));
+    QVERIFY(other.calendar.stored.isEmpty());
+    QCOMPARE(other.sent.last().value(QStringLiteral("error")).toString(),
+             QStringLiteral("store_failed"));
+}
+
+void TestSyncProtocol::testSetsAreLimited()
+{
+    SyncState state(file("state.json"));
+    Link link(&state);
+    link.greet();
+    QJsonArray items;
+    for (int i = 0; i < 2600; ++i)
+        items.append(QJsonObject());
+    QJsonObject page{{QStringLiteral("type"), QStringLiteral("calendar")},
+                     {QStringLiteral("digest"), QStringLiteral("d")},
+                     {QStringLiteral("pages"), 3},
+                     {QStringLiteral("items"), items}};
+    for (int i = 0; i < 3; ++i) {
+        page[QStringLiteral("page")] = i;
+        link.channel.receive(page);
+    }
+    QCOMPARE(link.sent.size(), 1);
+    QCOMPARE(link.sent.first().value(QStringLiteral("error")).toString(),
+             QStringLiteral("too_large"));
+    QVERIFY(link.calendar.stored.isEmpty());
+}
+
+void TestSyncProtocol::testOneMessageAtATime()
 {
     SyncState state(file("state.json"));
     Link link(&state);
@@ -421,12 +482,13 @@ void TestSyncProtocol::testMessagesWaitForTheStore()
     link.calendar.hold = true;
     link.channel.receive(json("{'type':'calendar','digest':'c','items':[]}"));
     link.channel.receive(json("{'type':'sync_complete'}"));
-    QVERIFY(link.sent.isEmpty());
+    QCOMPARE(link.sent, QList<QJsonObject>{json(
+        "{'type':'ack','of':'sync_complete','ok':false,'error':'busy'}")});
     QCOMPARE(completed.count(), 0);
     link.calendar.held(true);
-    QCOMPARE(link.sent.size(), 2);
-    QCOMPARE(link.sent.first().value(QStringLiteral("of")).toString(),
-             QStringLiteral("calendar"));
+    QCOMPARE(link.sent.last(), json(
+        "{'type':'ack','of':'calendar','digest':'c','ok':true}"));
+    link.channel.receive(json("{'type':'sync_complete'}"));
     QCOMPARE(completed.count(), 1);
 }
 
@@ -437,11 +499,11 @@ void TestSyncProtocol::testDisconnectDuringStore()
     link.greet();
     link.calendar.hold = true;
     link.channel.receive(json("{'type':'calendar','digest':'c','items':[]}"));
-    link.channel.receive(json("{'type':'sync_complete'}"));
     link.channel.reset();
-    link.channel.receive(json("{'type':'hello','v':1}"));
     link.calendar.held(true);
-    // The old answer is not for the new connection, but the set is stored.
+    // The old answer is not for a new connection, but the set is stored.
+    QVERIFY(link.sent.isEmpty());
+    link.channel.receive(json("{'type':'hello','v':1}"));
     QCOMPARE(link.sent.size(), 1);
     QCOMPARE(link.sent.first().value(QStringLiteral("digests")).toObject(),
              json("{'calendar':'c'}"));
@@ -497,8 +559,55 @@ void TestSyncProtocol::testMicrocoreUnknownCategory()
     channel.receiveControl(json("{'type':'request_data','category':'x'}"));
     health.last({});
     QCOMPARE(control.takeFirst().first().toJsonObject(),
-             json("{'type':'error','category':'x',"
-                  "'reason':'unknown_category'}"));
+             json("{'type':'error','category':'x','reason':'unavailable'}"));
+}
+
+void TestSyncProtocol::testMicrocoreOneRequestAtATime()
+{
+    FakeHealth health;
+    MicrocoreChannel channel(&health, file("inbox"));
+    QSignalSpy data(&channel, &MicrocoreChannel::sendData);
+    QSignalSpy control(&channel, &MicrocoreChannel::sendControl);
+    channel.receiveControl(json("{'type':'request_data','category':'hr'}"));
+    channel.receiveControl(json("{'type':'request_data','category':'steps'}"));
+    QCOMPARE(health.requests.size(), 1);
+    QCOMPARE(control.takeFirst().first().toJsonObject(),
+             json("{'type':'error','category':'steps','reason':'busy'}"));
+    health.last(json("{'type':'data_hr'}"));
+    channel.receiveControl(json("{'type':'request_data','category':'steps'}"));
+    QCOMPARE(health.requests.size(), 2);
+    QCOMPARE(data.count(), 1);
+}
+
+void TestSyncProtocol::testMicrocoreWaitsForTheClock()
+{
+    FakeHealth health;
+    MicrocoreChannel channel(&health, file("inbox"));
+    channel.hold(true);
+    channel.receiveControl(json("{'type':'request_data','category':'hr'}"));
+    QVERIFY(health.requests.isEmpty());
+    channel.hold(false);
+    QCOMPARE(health.requests.size(), 1);
+    health.last(json("{'type':'data_hr'}"));
+    // Not for the next connection.
+    channel.hold(true);
+    channel.receiveControl(json("{'type':'request_data','category':'hr'}"));
+    channel.reset();
+    channel.hold(false);
+    QCOMPARE(health.requests.size(), 1);
+}
+
+void TestSyncProtocol::testMicrocoreSharesWithNobodyElse()
+{
+    FakeHealth health;
+    MicrocoreChannel channel(&health, file("inbox"));
+    QSignalSpy data(&channel, &MicrocoreChannel::sendData);
+    QSignalSpy control(&channel, &MicrocoreChannel::sendControl);
+    channel.setPrivacy([] { return false; });
+    channel.receiveControl(json("{'type':'request_data','category':'hr'}"));
+    health.last(json("{'type':'data_hr'}"));
+    QCOMPARE(data.count(), 0);
+    QCOMPARE(control.count(), 1);
 }
 
 void TestSyncProtocol::testMicrocoreInbox()
@@ -599,9 +708,9 @@ void TestSyncProtocol::testTrackerKeepsWaitingForABusyApp()
     tracker.noteCompleted(kLink);
     QTest::qWait(150);
     QCOMPARE(finished.count(), 0);
-    // Until it is gone.
+    // Until it is gone. One of two is not a whole sync.
     tracker.noteDisconnection();
-    QTRY_COMPARE_WITH_TIMEOUT(result(finished), QStringLiteral("synced"),
+    QTRY_COMPARE_WITH_TIMEOUT(result(finished), QStringLiteral("incomplete"),
                               1000);
 }
 

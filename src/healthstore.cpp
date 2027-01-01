@@ -2,6 +2,7 @@
 #include "workoutsummary.h"
 #include <QDebug>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QSet>
@@ -12,6 +13,8 @@
 
 constexpr int HealthStore::MAX_WORKOUT_READ_RESULTS;
 constexpr int HealthStore::MAX_WORKOUT_SAMPLE_PAGE_RESULTS;
+
+constexpr qint64 HealthStore::kAllSent;
 
 namespace {
 
@@ -376,14 +379,22 @@ bool HealthStore::createTables()
         "  acked_ts INTEGER NOT NULL DEFAULT 0"
         ")");
 
-    // Oldest data the phone still needs even though its own watermark is
-    // newer: rows stored late (MCU history) or cut off a full response.
+    // What the phone may not have yet, see unsent(). A new table starts at 0:
+    // everything that is still here goes out once. `zone` is the time zone the
+    // phone's step days were counted in, `complete_from_ms` the first moment
+    // that pruning left.
     ok &= exec(
-        "CREATE TABLE IF NOT EXISTS sync_backfill ("
+        "CREATE TABLE IF NOT EXISTS phone_unsent ("
         "  category TEXT PRIMARY KEY,"
-        "  from_ms INTEGER NOT NULL,"
-        "  noted_ms INTEGER NOT NULL"
+        "  from_ms INTEGER NOT NULL DEFAULT 0,"
+        "  revision INTEGER NOT NULL DEFAULT 0,"
+        "  zone TEXT,"
+        "  complete_from_ms INTEGER NOT NULL DEFAULT 0"
         ")");
+    ok &= exec(
+        "INSERT OR IGNORE INTO phone_unsent (category) "
+        "VALUES ('hr'), ('steps'), ('workout_sessions')");
+    ok &= exec("DROP TABLE IF EXISTS sync_backfill");
 
     ok &= exec(
         "CREATE TABLE IF NOT EXISTS step_counter_state ("
@@ -440,7 +451,7 @@ bool HealthStore::writeSamplesInternal(
 
     bool insertedAll = true;
     if (!samples.isEmpty()) {
-        if (!insertSampleRows(samples) || !noteLateSamples(samples)) {
+        if (!insertSampleRows(samples) || !noteUnsentSamples(samples)) {
             exec("ROLLBACK");
             return false;
         }
@@ -572,17 +583,16 @@ bool HealthStore::insertSampleRows(const QVector<Sample> &samples)
     return ok;
 }
 
-bool HealthStore::noteLateSamples(const QVector<Sample> &samples)
+bool HealthStore::noteUnsentSamples(const QVector<Sample> &samples)
 {
     for (const QString &metric : {QStringLiteral("hr"),
                                   QStringLiteral("steps")}) {
-        qint64 oldest = 0;
+        qint64 oldest = kAllSent;
         for (const Sample &sample : samples) {
-            if (sample.metric == metric && (oldest == 0 || sample.ts < oldest))
-                oldest = sample.ts;
+            if (sample.metric == metric)
+                oldest = qMin(oldest, sample.ts);
         }
-        if (oldest > 0 && oldest <= syncWatermark(metric) &&
-            !noteSyncBackfill(metric, oldest))
+        if (oldest != kAllSent && !noteUnsent(metric, oldest))
             return false;
     }
     return true;
@@ -629,11 +639,11 @@ HealthStore::McuRangeResult HealthStore::importMcuRange(
     if (!exec("BEGIN TRANSACTION"))
         return result;
 
-    // Minutes an earlier pull already imported; any others are new.
-    QSet<qint64> known;
+    // What an earlier pull already imported, to tell what this one changes.
+    QHash<qint64, double> known;
     sqlite3_stmt *select = nullptr;
     bool ok = sqlite3_prepare_v2(m_db,
-        "SELECT ts FROM health_samples "
+        "SELECT ts,value FROM health_samples "
         "WHERE source='mcu_hist' AND metric=? AND ts>=? AND ts<?",
         -1, &select, nullptr) == SQLITE_OK;
     if (ok) {
@@ -642,16 +652,19 @@ HealthStore::McuRangeResult HealthStore::importMcuRange(
         sqlite3_bind_int64(select, 2, fromMs);
         sqlite3_bind_int64(select, 3, toMs);
         while (sqlite3_step(select) == SQLITE_ROW)
-            known.insert(sqlite3_column_int64(select, 0));
+            known.insert(sqlite3_column_int64(select, 0),
+                         sqlite3_column_double(select, 1));
     }
     sqlite3_finalize(select);
-    qint64 oldestNew = 0;
+    qint64 oldestChange = kAllSent;
     for (const Sample &sample : samples) {
-        if (!known.contains(sample.ts) &&
-            (oldestNew == 0 || sample.ts < oldestNew)) {
-            oldestNew = sample.ts;
-        }
+        const auto before = known.constFind(sample.ts);
+        if (before == known.cend() || *before != sample.value)
+            oldestChange = qMin(oldestChange, sample.ts);
+        known.remove(sample.ts);
     }
+    for (auto gone = known.cbegin(); gone != known.cend(); ++gone)
+        oldestChange = qMin(oldestChange, gone.key());
 
     // The pull replaces what an earlier pull of the same minutes imported.
     ok = ok && runRange(
@@ -659,8 +672,6 @@ HealthStore::McuRangeResult HealthStore::importMcuRange(
         "WHERE source='mcu_hist' AND metric=? AND ts>=? AND ts<?",
         true, nullptr);
     ok = ok && insertSampleRows(samples);
-    if (ok && oldestNew > 0 && kind != QLatin1String("sleep"))
-        ok = noteSyncBackfill(metric, oldestNew);
     if (ok && kind == QLatin1String("act")) {
         // The MCU history and the SensorFW counter are one stream: SensorFW
         // only sees the steps taken while the AP was up. Where the MCU has
@@ -671,8 +682,8 @@ HealthStore::McuRangeResult HealthStore::importMcuRange(
             "WHERE metric='steps' AND source<>'mcu_hist' "
             "AND ts>=? AND ts<?", false, &result.superseded);
         // The days they counted in have another total now.
-        if (ok && result.superseded > 0)
-            ok = noteSyncBackfill(metric, fromMs);
+        if (result.superseded > 0)
+            oldestChange = fromMs;
         // A BAND window whose steps were unknown is no longer unknown.
         ok = ok && runRange(
             "UPDATE health_samples SET metric='steps_gap_resolved' "
@@ -680,6 +691,8 @@ HealthStore::McuRangeResult HealthStore::importMcuRange(
             "AND ts+CAST(value*1000 AS INTEGER)<=?", false,
             &result.gapsResolved);
     }
+    if (ok && oldestChange != kAllSent)
+        ok = noteUnsent(metric, oldestChange);
 
     if (!ok || !exec("COMMIT")) {
         exec("ROLLBACK");
@@ -769,6 +782,33 @@ QJsonArray HealthStore::querySamples(const QString &metric, qint64 fromTs, qint6
     return result;
 }
 
+QVector<HealthStore::Sample> HealthStore::heartRatePage(
+    qint64 fromTs, qint64 toTs, int limit) const
+{
+    QVector<Sample> page;
+    sqlite3_stmt *stmt = nullptr;
+    // Of rows that share a timestamp the one stored last, which is also the
+    // one the phone would keep: a page can always go on after its last time.
+    if (m_db && sqlite3_prepare_v2(m_db,
+            "SELECT ts, value, MAX(rowid) FROM health_samples "
+            "WHERE metric='hr' AND ts BETWEEN ? AND ? "
+            "GROUP BY ts ORDER BY ts LIMIT ?",
+            -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, fromTs);
+        sqlite3_bind_int64(stmt, 2, toTs);
+        sqlite3_bind_int(stmt, 3, limit);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            Sample sample;
+            sample.ts = sqlite3_column_int64(stmt, 0);
+            sample.metric = QStringLiteral("hr");
+            sample.value = sqlite3_column_double(stmt, 1);
+            page.append(sample);
+        }
+    }
+    sqlite3_finalize(stmt);
+    return page;
+}
+
 QJsonArray HealthStore::dailySteps(qint64 fromTs) const
 {
     QJsonArray days;
@@ -791,30 +831,38 @@ QJsonArray HealthStore::dailySteps(qint64 fromTs) const
         return day.startOfDay().toMSecsSinceEpoch();
     };
 
-    // From the first day that has any, however far back the phone asks.
+    // Where pruning stopped. One set by a clock that was ahead means nothing.
+    qint64 completeFrom = 0;
+    run("SELECT complete_from_ms FROM phone_unsent WHERE category='steps' "
+        "AND complete_from_ms BETWEEN ? AND ?", 1, startOf(today),
+        [&completeFrom](sqlite3_stmt *stmt) {
+        completeFrom = sqlite3_column_int64(stmt, 0);
+    });
+    // Retention is at most a year: anything older has a wrong date.
     qint64 oldest = 0;
     run("SELECT MIN(ts) FROM health_samples "
         "WHERE metric IN ('steps','steps_superseded') AND ts>=? AND ts<?",
-        startOf(QDateTime::fromMSecsSinceEpoch(fromTs).date()),
+        qMax(startOf(today.addDays(-366)), completeFrom),
         startOf(today.addDays(1)),
         [&oldest](sqlite3_stmt *stmt) {
         oldest = sqlite3_column_int64(stmt, 0);
     });
     if (oldest == 0)
         return days;
-    for (QDate day = QDateTime::fromMSecsSinceEpoch(oldest).date();
-         day <= today; day = day.addDays(1)) {
-        run("SELECT COUNT(*),"
-            "COALESCE(SUM(CASE WHEN metric='steps' THEN value END),0) "
-            "FROM health_samples WHERE metric IN ('steps','steps_superseded') "
-            "AND quality=0 AND ts>=? AND ts<?",
+    QDate day = QDateTime::fromMSecsSinceEpoch(oldest).date();
+    // In the time zone of now pruning may have cut it in two.
+    if (startOf(day) < completeFrom)
+        day = day.addDays(1);
+    day = qMax(day, QDateTime::fromMSecsSinceEpoch(fromTs).date());
+    for (; day <= today; day = day.addDays(1)) {
+        run("SELECT COALESCE(SUM(value),0) FROM health_samples "
+            "WHERE metric='steps' AND quality=0 AND ts>=? AND ts<?",
             startOf(day), startOf(day.addDays(1)),
             [&days, day](sqlite3_stmt *stmt) {
-            if (sqlite3_column_int(stmt, 0) > 0)
-                days.append(QJsonObject{
-                    {QStringLiteral("date"), day.toString(Qt::ISODate)},
-                    {QStringLiteral("steps"),
-                     qRound(sqlite3_column_double(stmt, 1))}});
+            days.append(QJsonObject{
+                {QStringLiteral("date"), day.toString(Qt::ISODate)},
+                {QStringLiteral("steps"),
+                 qRound(sqlite3_column_double(stmt, 0))}});
         });
     }
     return days;
@@ -1509,7 +1557,12 @@ bool HealthStore::saveWorkoutState(const QJsonObject &state)
         QStringLiteral("updated_at_ms")).toVariant().toLongLong());
     sqlite3_bind_text(stmt, 11, json.constData(), -1, SQLITE_TRANSIENT);
 
-    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    // Noted first: better sent once too often than never.
+    const bool ok = (state.value(QStringLiteral("active")).toBool() ||
+                     noteUnsent(QStringLiteral("workout_sessions"),
+                                state.value(QStringLiteral("updated_at_ms"))
+                                    .toVariant().toLongLong())) &&
+        sqlite3_step(stmt) == SQLITE_DONE;
     sqlite3_finalize(stmt);
     return ok;
 }
@@ -1538,7 +1591,8 @@ QJsonObject HealthStore::latestUnfinishedWorkoutState() const
     return result;
 }
 
-QJsonArray HealthStore::recentWorkouts(int limit) const
+QJsonArray HealthStore::recentWorkouts(
+    int limit, qint64 storedFromMs, QVector<qint64> *storedMs) const
 {
     QJsonArray result;
     if (!m_db || limit <= 0)
@@ -1548,14 +1602,15 @@ QJsonArray HealthStore::recentWorkouts(int limit) const
         qBound(1, limit, MAX_WORKOUT_READ_RESULTS);
     sqlite3_stmt *stmt = nullptr;
     const int rc = sqlite3_prepare_v2(m_db,
-        "SELECT state_json FROM workout_state "
+        "SELECT state_json, updated_at FROM workout_state "
         "WHERE active = 0 AND status IN "
         "('completed', 'completed_after_restart', 'stale_finalized') "
-        "ORDER BY updated_at DESC LIMIT ?",
+        "AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?",
         -1, &stmt, nullptr);
     if (rc != SQLITE_OK)
         return result;
-    sqlite3_bind_int(stmt, 1, MAX_WORKOUT_READ_RESULTS);
+    sqlite3_bind_int64(stmt, 1, storedFromMs);
+    sqlite3_bind_int(stmt, 2, MAX_WORKOUT_READ_RESULTS);
     QSet<QString> sourceIdentities;
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         const char *json = reinterpret_cast<const char *>(
@@ -1573,6 +1628,8 @@ QJsonArray HealthStore::recentWorkouts(int limit) const
             sourceIdentities.insert(identity);
         }
         result.append(workout);
+        if (storedMs)
+            storedMs->append(sqlite3_column_int64(stmt, 1));
         if (result.size() >= boundedLimit)
             break;
     }
@@ -2525,7 +2582,9 @@ QJsonObject HealthStore::importWorkoutEnvelopeInternal(
             sampleStmt, 6, sessionBytes.constData(), -1, SQLITE_TRANSIENT);
         return sqlite3_step(sampleStmt) == SQLITE_DONE;
     };
-    bool samplesSaved = true;
+    bool samplesSaved =
+        noteUnsent(QStringLiteral("workout_sessions"), nowMs);
+    qint64 oldestSample = kAllSent;
     for (const QJsonValue &sampleValue : samples) {
         const QJsonObject sample = sampleValue.toObject();
         qint64 sampleTs =
@@ -2534,6 +2593,7 @@ QJsonObject HealthStore::importWorkoutEnvelopeInternal(
             sampleTs *= 1000;
         if (sampleTs <= 0)
             sampleTs = startMs;
+        oldestSample = qMin(oldestSample, sampleTs);
         const double speed = sample.value(
             QStringLiteral("speed")).toDouble();
         if (!insertSample(
@@ -2563,6 +2623,8 @@ QJsonObject HealthStore::importWorkoutEnvelopeInternal(
         }
     }
     sqlite3_finalize(sampleStmt);
+    if (samplesSaved && oldestSample != kAllSent)
+        samplesSaved = noteUnsent(QStringLiteral("hr"), oldestSample);
     if (!samplesSaved) {
         rollback();
         return failure(QStringLiteral("could not persist samples"), true, key);
@@ -4580,68 +4642,68 @@ bool HealthStore::setSyncWatermark(const QString &category, qint64 ackedTs)
     return rc == SQLITE_DONE;
 }
 
-bool HealthStore::noteSyncBackfill(const QString &category, qint64 fromMs)
+bool HealthStore::updateUnsent(const char *sql,
+                               const std::function<void(sqlite3_stmt *)> &bind)
 {
-    if (!m_db) return false;
-
     sqlite3_stmt *stmt = nullptr;
-    int rc = sqlite3_prepare_v2(m_db,
-        "INSERT INTO sync_backfill (category, from_ms, noted_ms) "
-        "VALUES (?, ?, ?) ON CONFLICT(category) DO UPDATE SET "
-        "from_ms = MIN(sync_backfill.from_ms, excluded.from_ms), "
-        "noted_ms = excluded.noted_ms",
-        -1, &stmt, nullptr);
-    if (rc != SQLITE_OK) return false;
-
-    sqlite3_bind_text(stmt, 1, category.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 2, fromMs);
-    sqlite3_bind_int64(stmt, 3, QDateTime::currentMSecsSinceEpoch());
-
-    rc = sqlite3_step(stmt);
+    if (!m_db || sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+        return false;
+    bind(stmt);
+    const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
     sqlite3_finalize(stmt);
-    return rc == SQLITE_DONE;
+    return ok;
 }
 
-qint64 HealthStore::syncBackfill(const QString &category) const
+bool HealthStore::noteUnsent(const QString &category, qint64 fromMs)
 {
-    if (!m_db) return 0;
-
-    sqlite3_stmt *stmt = nullptr;
-    int rc = sqlite3_prepare_v2(m_db,
-        "SELECT from_ms FROM sync_backfill WHERE category = ?",
-        -1, &stmt, nullptr);
-    if (rc != SQLITE_OK) return 0;
-
-    sqlite3_bind_text(stmt, 1, category.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-
-    qint64 fromMs = 0;
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-        fromMs = sqlite3_column_int64(stmt, 0);
-
-    sqlite3_finalize(stmt);
-    return fromMs;
+    const QByteArray name = category.toUtf8();
+    return updateUnsent(
+        "UPDATE phone_unsent SET from_ms=MIN(from_ms,?), revision=revision+1 "
+        "WHERE category=?", [&](sqlite3_stmt *stmt) {
+        sqlite3_bind_int64(stmt, 1, fromMs);
+        sqlite3_bind_text(stmt, 2, name.constData(), -1, SQLITE_STATIC);
+    });
 }
 
-bool HealthStore::clearSyncBackfill(const QString &category,
-                                    qint64 sentFromMs, qint64 sentAtMs)
+HealthStore::Unsent HealthStore::unsent(const QString &category) const
 {
-    if (!m_db) return false;
-
-    // Keep a mark that a response sent at sentAtMs could not have covered.
+    Unsent unsent;
     sqlite3_stmt *stmt = nullptr;
-    int rc = sqlite3_prepare_v2(m_db,
-        "DELETE FROM sync_backfill "
-        "WHERE category = ? AND from_ms >= ? AND noted_ms <= ?",
-        -1, &stmt, nullptr);
-    if (rc != SQLITE_OK) return false;
-
-    sqlite3_bind_text(stmt, 1, category.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 2, sentFromMs);
-    sqlite3_bind_int64(stmt, 3, sentAtMs);
-
-    rc = sqlite3_step(stmt);
+    const QByteArray name = category.toUtf8();
+    if (m_db && sqlite3_prepare_v2(m_db,
+            "SELECT from_ms, revision FROM phone_unsent WHERE category=?",
+            -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, name.constData(), -1, SQLITE_STATIC);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            unsent.fromMs = sqlite3_column_int64(stmt, 0);
+            unsent.revision = sqlite3_column_int64(stmt, 1);
+        }
+    }
     sqlite3_finalize(stmt);
-    return rc == SQLITE_DONE;
+    return unsent;
+}
+
+bool HealthStore::settleUnsent(const QString &category, qint64 revision,
+                               qint64 nextMs)
+{
+    const QByteArray name = category.toUtf8();
+    return updateUnsent(
+        "UPDATE phone_unsent SET from_ms=? WHERE category=? AND revision=?",
+        [&](sqlite3_stmt *stmt) {
+        sqlite3_bind_int64(stmt, 1, nextMs);
+        sqlite3_bind_text(stmt, 2, name.constData(), -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 3, revision);
+    });
+}
+
+bool HealthStore::noteStepsZone(const QString &zone)
+{
+    const QByteArray name = zone.toUtf8();
+    return updateUnsent(
+        "UPDATE phone_unsent SET zone=?1, from_ms=0, revision=revision+1 "
+        "WHERE category='steps' AND zone IS NOT ?1", [&](sqlite3_stmt *stmt) {
+        sqlite3_bind_text(stmt, 1, name.constData(), -1, SQLITE_STATIC);
+    });
 }
 
 // ─── Maintenance ────────────────────────────────────────────────────────────
@@ -4670,6 +4732,13 @@ bool HealthStore::pruneOlderThan(int days)
     }
 
     if (rc != SQLITE_DONE)
+        return false;
+
+    if (deleted > 0 && !updateUnsent(
+            "UPDATE phone_unsent SET complete_from_ms=? "
+            "WHERE category='steps'", [cutoff](sqlite3_stmt *stmt) {
+            sqlite3_bind_int64(stmt, 1, cutoff);
+        }))
         return false;
 
     sqlite3_stmt *workoutStmt = nullptr;

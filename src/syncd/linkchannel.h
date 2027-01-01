@@ -11,7 +11,6 @@
 #include <QJsonObject>
 #include <QMap>
 #include <QObject>
-#include <QQueue>
 #include <functional>
 
 class SyncState;
@@ -26,7 +25,9 @@ class LinkChannel : public QObject
     Q_DISABLE_COPY(LinkChannel)
 
 public:
-    using SetClock = std::function<void(qint64 timeMs, const QString &zone)>;
+    // Calls done once the clock is right, or cannot be.
+    using SetClock = std::function<void(
+        qint64 timeMs, const QString &zone, std::function<void()> done)>;
 
     LinkChannel(SyncState *state, const QString &watchName,
                 QObject *parent = nullptr);
@@ -42,6 +43,8 @@ public:
 
 signals:
     void send(const QJsonObject &message);
+    // The clock is being set: times are not to be relied on until it is done.
+    void clockBusy(bool busy);
     void completed();
 
 private:
@@ -52,7 +55,6 @@ private:
         QJsonArray items;
     };
 
-    void handleNext();
     void handle(const QString &type, const QJsonObject &message);
     void handleHello(const QJsonObject &message);
     void handleSet(const QString &set, const QJsonObject &message);
@@ -68,9 +70,8 @@ private:
 
     bool m_greeted = false;
     QMap<QString, Incoming> m_incoming;
-    // Messages wait here while a set is being stored.
-    QQueue<QJsonObject> m_queue;
-    bool m_storing = false;
+    // The clock is being set or a set stored. The phone waits for the answer.
+    bool m_working = false;
     quint64 m_session = 0;
 };
 

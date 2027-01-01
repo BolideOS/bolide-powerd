@@ -36,15 +36,21 @@ public:
         int mtu = 0;
     };
     // False refuses the request.
-    using Writer = std::function<bool(const QByteArray &value,
-                                      const Request &request)>;
+    using Accept = std::function<bool(const Request &request)>;
+    using Receive = std::function<void(const QByteArray &value)>;
     using Reader = std::function<QByteArray()>;
 
     GattCharacteristic(const QDBusConnection &bus, const QString &path,
                        const QString &uuid, const QStringList &flags,
                        QObject *parent);
 
-    void setWriter(Writer writer) { m_writer = std::move(writer); }
+    // An accepted write is confirmed before it is handled, which may take
+    // longer than the phone waits.
+    void setWriter(Accept accept, Receive receive)
+    {
+        m_accept = std::move(accept);
+        m_receive = std::move(receive);
+    }
     void setReader(Reader reader) { m_reader = std::move(reader); }
     // Sends a notification to the connected device.
     void notify(const QByteArray &value);
@@ -59,7 +65,8 @@ private:
     QString m_path;
     QString m_uuid;
     QStringList m_flags;
-    Writer m_writer;
+    Accept m_accept;
+    Receive m_receive;
     Reader m_reader;
 };
 

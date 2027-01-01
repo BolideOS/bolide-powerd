@@ -115,6 +115,11 @@ void RadioSyncScheduler::setClock(Clock clock)
 void RadioSyncScheduler::start()
 {
     load();
+    reschedule();
+}
+
+void RadioSyncScheduler::reschedule()
+{
     const qint64 now = m_clock();
     for (auto it = m_schedules.constBegin(); it != m_schedules.constEnd(); ++it)
         m_nextMs[it.key()] = nextFireMs(it.value(), now);
@@ -358,10 +363,7 @@ void RadioSyncScheduler::onTimerEvents()
         } while (bytes < 0 && errno == EINTR);
         const qint64 now = m_clock();
         if (bytes < 0 && errno == ECANCELED) {
-            for (auto it = m_schedules.constBegin(); it != m_schedules.constEnd();
-                 ++it)
-                m_nextMs[it.key()] = nextFireMs(it.value(), now);
-            arm();
+            reschedule();
             continue;
         }
         if (bytes != static_cast<ssize_t>(sizeof(expirations)))

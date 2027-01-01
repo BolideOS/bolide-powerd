@@ -15,6 +15,7 @@ private slots:
     void testSettingsAreCheckedAndSurviveARestart();
     void testAFailedSaveChangesNothing();
     void testFiringStartsOnlyTheDueRadioAndMovesOn();
+    void testRescheduleFollowsTheTimeZone();
     void testFiringRecordsWhatTheStarterSaid();
 };
 
@@ -288,6 +289,28 @@ void TestRadioSyncScheduler::testFiringStartsOnlyTheDueRadioAndMovesOn()
     now = localMs("2026-12-17T12:30:00");
     scheduler.fireDue(now);
     QVERIFY(started.isEmpty());
+}
+
+void TestRadioSyncScheduler::testRescheduleFollowsTheTimeZone()
+{
+    QTemporaryDir dir;
+    const qint64 now = localMs("2026-12-17T07:59:00");
+    RadioSyncScheduler scheduler(dir.filePath(QStringLiteral("radio-sync.json")));
+    scheduler.setClock([now] { return now; });
+    scheduler.start();
+    QVERIFY(scheduler.setSchedule(QStringLiteral("bluetooth"), 1440, 8 * 60));
+    const auto next = [&scheduler] {
+        return localText(static_cast<qint64>(
+            scheduler.toJson().value(QStringLiteral("bluetooth")).toObject()
+                .value(QStringLiteral("next_fire")).toDouble()) * 1000);
+    };
+    QCOMPARE(next(), QStringLiteral("2026-12-17 08:00"));
+    qputenv("TZ", "Europe/Rome");
+    tzset();
+    scheduler.reschedule();
+    const QString inRome = next();
+    initTestCase();
+    QCOMPARE(inRome, QStringLiteral("2026-12-18 08:00"));
 }
 
 void TestRadioSyncScheduler::testFiringRecordsWhatTheStarterSaid()

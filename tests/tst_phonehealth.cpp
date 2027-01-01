@@ -5,6 +5,7 @@
 #include <QScopeGuard>
 #include <QTemporaryDir>
 
+#include <limits>
 #include <time.h>
 
 #include "healthstore.h"
@@ -19,9 +20,15 @@ private slots:
     void testEveryCategoryAnswersInItsOwnShape();
     void testUnknownCategoryHasNoAnswer();
     void testAckCommitsOnlyExactRange();
-    void testResendsLateAndCutOffData();
-    void testFullPageKeepsTheBoundaryTimestampWhole();
-    void testSamplesStoredBehindTheWatermark();
+    void testUpgradeSendsEverythingOnce();
+    void testNewPhoneGetsEverything();
+    void testPhoneMarkInTheFuture();
+    void testStoredBetweenAnswerAndAck();
+    void testHubCorrectionIsSent();
+    void testPagesEndAndLoseNothing();
+    void testSamplesStoredBehindThePhone();
+    void testWorkoutStoredLate();
+    void testWorkoutPagesAreBounded();
     void testStepsAreWholeDays();
     void testLateStepsResendTheirWholeDay();
     void testManyStepRowsDoNotCutADay();
@@ -39,6 +46,11 @@ private:
     // Asks as the phone does and acknowledges the answer.
     static QJsonObject take(PhoneHealth &health, const char *category,
                             qint64 sinceMs = 0);
+    // A whole sync as Microcore does it: its mark is the last "to_ms", kept in
+    // whole seconds, and it asks again until it is near now. Returns the items
+    // in the order they came.
+    static QJsonArray sync(PhoneHealth &health, const char *category,
+                           qint64 &markMs);
     static Totals takeSteps(PhoneHealth &health, qint64 sinceMs = 0);
     static qint64 at(int daysAgo, int hour, int minute = 0);
     static QString day(int daysAgo);
@@ -106,68 +118,131 @@ void TestPhoneHealth::testAckCommitsOnlyExactRange()
     QVERIFY(store.writeSamples({sample}));
 
     PhoneHealth health(&store);
-    health.request(QStringLiteral("hr"), 0);
-    QVERIFY(!health.m_pendingSyncRanges.isEmpty());
-    const QString rangeId = health.m_pendingSyncRanges.firstKey();
-    const PhoneHealth::SyncRange range =
-        health.m_pendingSyncRanges.first();
-    QCOMPARE(store.syncWatermark(QStringLiteral("hr")),
-             static_cast<qint64>(0));
-
-    health.acknowledge(QJsonObject{
-        {QStringLiteral("category"), QStringLiteral("hr")},
-        {QStringLiteral("range_id"), rangeId},
-        {QStringLiteral("to_ms"), static_cast<double>(range.toMs)},
-        {QStringLiteral("checksum"), QStringLiteral("wrong")}});
-    QCOMPARE(store.syncWatermark(QStringLiteral("hr")),
-             static_cast<qint64>(0));
-
-    health.acknowledge(QJsonObject{
-        {QStringLiteral("category"), QStringLiteral("hr")},
-        {QStringLiteral("range_id"), rangeId},
-        {QStringLiteral("to_ms"), static_cast<double>(range.toMs)},
-        {QStringLiteral("checksum"), range.checksum}});
-    QCOMPARE(store.syncWatermark(QStringLiteral("hr")), range.toMs);
-    QVERIFY(!health.m_pendingSyncRanges.contains(rangeId));
+    const auto unsentMs = [&store] {
+        return store.unsent(QStringLiteral("hr")).fromMs;
+    };
+    QJsonObject ack = health.request(QStringLiteral("hr"), 0);
+    QVERIFY(unsentMs() <= sample.ts);
+    for (const char *field : {"range_id", "checksum", "to_ms", "category"}) {
+        QJsonObject wrong = ack;
+        wrong[QLatin1String(field)] = QStringLiteral("steps");
+        QVERIFY(!health.acknowledge(wrong));
+        QVERIFY(!health.acknowledge({{QStringLiteral("category"),
+                                      QStringLiteral("hr")}}));
+    }
+    QVERIFY(unsentMs() <= sample.ts);
+    QVERIFY(health.acknowledge(ack));
+    QCOMPARE(unsentMs(), std::numeric_limits<qint64>::max());
 }
 
-void TestPhoneHealth::testResendsLateAndCutOffData()
+void TestPhoneHealth::testUpgradeSendsEverythingOnce()
 {
-    HealthStore store(m_tempDir.path() + QStringLiteral("/late.db"));
-    QVERIFY(store.open());
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    const qint64 lateMs = nowMs - 2 * 3600000;
-    QVector<HealthStore::Sample> rows(5001);
-    for (int i = 0; i < rows.size(); ++i) {
-        rows[i].ts = lateMs + i * 1000;
-        rows[i].metric = QStringLiteral("hr");
-        rows[i].value = 70;
-        rows[i].source = QStringLiteral("mcu_hist");
+    const QString path = m_tempDir.path() + QStringLiteral("/old.db");
+    {
+        HealthStore store(path);
+        QVERIFY(store.open());
+        QVERIFY(store.writeSamples({row("steps", at(5, 8), 100),
+                                    row("steps", at(1, 8), 200)}));
     }
-    QVERIFY(store.importMcuRange(
-        QStringLiteral("hr"), lateMs, lateMs + rows.size() * 1000, rows).ok);
-    QCOMPARE(store.syncBackfill(QStringLiteral("hr")), lateMs);
+    // As an earlier version left it.
+    sqlite3 *db = nullptr;
+    QCOMPARE(sqlite3_open(path.toUtf8().constData(), &db), SQLITE_OK);
+    QCOMPARE(sqlite3_exec(db,
+        "DROP TABLE phone_unsent;"
+        "CREATE TABLE sync_backfill (category TEXT PRIMARY KEY,"
+        " from_ms INTEGER NOT NULL, noted_ms INTEGER NOT NULL);"
+        "INSERT INTO sync_watermarks VALUES ('steps', 4102444800000);",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
 
-    // The phone's own mark is newer than the late rows.
+    HealthStore store(path);
     PhoneHealth health(&store);
-    const QJsonObject legacyAck{
-        {QStringLiteral("category"), QStringLiteral("hr")}};
-    health.request(QStringLiteral("hr"),
-                   QDateTime::currentMSecsSinceEpoch());
-    QCOMPARE(health.m_pendingSyncRanges.first().fromMs, lateMs);
-    QVERIFY(health.m_pendingSyncRanges.first().truncated);
-    QTest::qWait(5);
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const Totals all = takeSteps(health, nowMs);
+    QCOMPARE(all.value(day(5)), 100);
+    QCOMPARE(all.value(day(1)), 200);
+    QCOMPARE(all.size(), 6);
+    QCOMPARE(takeSteps(health, nowMs), (Totals{{day(0), 0}}));
+    // Opening it once more does not start over.
+    store.close();
+    QCOMPARE(takeSteps(health, nowMs), (Totals{{day(0), 0}}));
+}
 
-    // The legacy ACK keeps the part the full response did not reach.
-    health.acknowledge(legacyAck);
-    QCOMPARE(store.syncBackfill(QStringLiteral("hr")), lateMs + 4999 * 1000);
-    QCOMPARE(store.syncWatermark(QStringLiteral("hr")), qint64(0));
+void TestPhoneHealth::testNewPhoneGetsEverything()
+{
+    HealthStore store(m_tempDir.path() + QStringLiteral("/newphone.db"));
+    QVERIFY(store.open());
+    QVERIFY(store.writeSamples({row("hr", at(20, 8), 60),
+                                row("hr", at(1, 8), 61)}));
+    PhoneHealth health(&store);
+    qint64 oldPhone = 0;
+    QCOMPARE(sync(health, "hr", oldPhone).size(), 2);
+    QCOMPARE(sync(health, "hr", oldPhone).size(), 0);
+    qint64 newPhone = 0;
+    QCOMPARE(sync(health, "hr", newPhone).size(), 2);
+}
 
-    health.request(QStringLiteral("hr"),
-                   QDateTime::currentMSecsSinceEpoch());
-    QTest::qWait(5);
-    health.acknowledge(legacyAck);
-    QCOMPARE(store.syncBackfill(QStringLiteral("hr")), qint64(0));
+void TestPhoneHealth::testPhoneMarkInTheFuture()
+{
+    HealthStore store(m_tempDir.path() + QStringLiteral("/future.db"));
+    QVERIFY(store.open());
+    PhoneHealth health(&store);
+    take(health, "hr");
+    // The clock was days ahead in the last sync and is right again.
+    const qint64 futureMs = at(-3, 12);
+    QVERIFY(store.writeSamples({row("hr", at(0, 0), 60)}));
+    const QJsonObject data = take(health, "hr", futureMs);
+    QCOMPARE(data.value(QStringLiteral("item_count")).toInt(), 1);
+    QVERIFY(data.value(QStringLiteral("to_ms")).toDouble() < futureMs);
+}
+
+void TestPhoneHealth::testStoredBetweenAnswerAndAck()
+{
+    HealthStore store(m_tempDir.path() + QStringLiteral("/between.db"));
+    QVERIFY(store.open());
+    PhoneHealth health(&store);
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    QVERIFY(store.writeSamples({row("hr", nowMs - 60000, 60),
+                                row("steps", at(2, 8), 10)}));
+    const QJsonObject hr = health.request(QStringLiteral("hr"), 0);
+    const QJsonObject steps = health.request(QStringLiteral("steps"), 0);
+    // HealthMonitor saves what it measured before the answer.
+    QVERIFY(store.writeSamples({row("hr", nowMs - 30000, 61),
+                                row("steps", at(1, 8), 20)}));
+    QVERIFY(health.acknowledge(hr));
+    QVERIFY(health.acknowledge(steps));
+    const qint64 markMs =
+        static_cast<qint64>(hr.value(QStringLiteral("to_ms")).toDouble());
+    const QJsonArray samples =
+        take(health, "hr", markMs).value(QStringLiteral("samples")).toArray();
+    QCOMPARE(samples.last().toObject().value(QStringLiteral("v")).toInt(), 61);
+    QCOMPARE(takeSteps(health, markMs).value(day(1)), 20);
+    QCOMPARE(take(health, "hr", markMs)
+                 .value(QStringLiteral("item_count")).toInt(), 0);
+}
+
+void TestPhoneHealth::testHubCorrectionIsSent()
+{
+    HealthStore store(m_tempDir.path() + QStringLiteral("/hub.db"));
+    QVERIFY(store.open());
+    PhoneHealth health(&store);
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const auto pull = [&](const QVector<HealthStore::Sample> &rows) {
+        return store.importMcuRange(QStringLiteral("act"), at(2, 8), at(2, 9),
+                                    rows).ok;
+    };
+    const auto at8 = row("steps", at(2, 8), 100, "mcu_hist");
+    QVERIFY(pull({at8, row("steps", at(2, 8, 1), 50, "mcu_hist")}));
+    QCOMPARE(takeSteps(health).value(day(2)), 150);
+    // The same pull again is no news.
+    QVERIFY(pull({at8, row("steps", at(2, 8, 1), 50, "mcu_hist")}));
+    QCOMPARE(takeSteps(health, nowMs).size(), 1);
+    // Another value at a known time.
+    QVERIFY(pull({at8, row("steps", at(2, 8, 1), 70, "mcu_hist")}));
+    QCOMPARE(takeSteps(health, nowMs).value(day(2)), 170);
+    // One that is gone.
+    QVERIFY(pull({at8}));
+    QCOMPARE(takeSteps(health, nowMs).value(day(2)), 100);
 }
 
 HealthStore::Sample TestPhoneHealth::row(const char *metric, qint64 ts,
@@ -214,56 +289,137 @@ QString TestPhoneHealth::day(int daysAgo)
     return QDate::currentDate().addDays(-daysAgo).toString(Qt::ISODate);
 }
 
-void TestPhoneHealth::testFullPageKeepsTheBoundaryTimestampWhole()
+QJsonArray TestPhoneHealth::sync(PhoneHealth &health, const char *category,
+                                 qint64 &markMs)
+{
+    QJsonArray all;
+    qint64 reached = 0;
+    for (int round = 0; round < 20; ++round) {
+        const QJsonObject data =
+            health.request(QLatin1String(category), markMs / 1000 * 1000);
+        if (QJsonDocument(data).toJson(QJsonDocument::Compact).size() > 65536)
+            return {};
+        const qint64 toMs =
+            static_cast<qint64>(data.value(QStringLiteral("to_ms")).toDouble());
+        markMs = toMs;
+        if (!health.acknowledge(data))
+            return {};
+        const QJsonArray items =
+            data.value(data.contains(QStringLiteral("samples"))
+                           ? QStringLiteral("samples")
+                           : QStringLiteral("sessions")).toArray();
+        for (const QJsonValue &item : items)
+            all.append(item);
+        if (items.isEmpty() || toMs <= reached ||
+            QDateTime::currentMSecsSinceEpoch() - toMs < 600000)
+            break;
+        reached = toMs;
+    }
+    return all;
+}
+
+void TestPhoneHealth::testPagesEndAndLoseNothing()
 {
     HealthStore store(m_tempDir.path() + QStringLiteral("/page.db"));
     QVERIFY(store.open());
-    // Rows 4998 to 5002 share a second, across the end of the page.
+    // Long values, a second with 999 samples across the end of a page, and
+    // more rows with one timestamp than a page has.
     const qint64 startMs = at(1, 0);
     QVector<HealthStore::Sample> rows;
-    for (int i = 0; i < 5100; ++i) {
-        const int second = i < 4998 ? i : i < 5003 ? 4998 : i;
-        rows.append(row("hr", startMs + second * 1000 + i % 2, 50 + i % 100));
-    }
+    for (int i = 0; i < 900; ++i)
+        rows.append(row("hr", startMs + i * 1000, 60 + i / 7.0));
+    for (int i = 1; i < 1000; ++i)
+        rows.append(row("hr", startMs + 900000 + i, 60 + i / 7.0));
+    for (int i = 0; i < 1500; ++i)
+        rows.append(row("hr", startMs + 902000, i));
+    for (int i = 0; i < 1100; ++i)
+        rows.append(row("hr", startMs + 903000 + i * 1000, 60));
     QVERIFY(store.writeSamples(rows));
+    QMap<QString, double> expected;
+    for (const HealthStore::Sample &sample : qAsConst(rows))
+        expected[QDateTime::fromMSecsSinceEpoch(sample.ts, Qt::UTC)
+                     .toString(Qt::ISODateWithMs)] = sample.value;
 
     PhoneHealth health(&store);
-    const QJsonObject first = take(health, "hr");
-    QCOMPARE(first.value(QStringLiteral("item_count")).toInt(), 5003);
-    QCOMPARE(first.value(QStringLiteral("to_ms")).toDouble(),
-             static_cast<double>(startMs + 4998 * 1000 + 1));
-    const QJsonObject second = take(health, "hr");
-    // The last two again, which the phone knows, and the rest.
-    QCOMPARE(second.value(QStringLiteral("item_count")).toInt(), 2 + 97);
-    QSet<QString> times;
-    for (const QJsonObject &page : {first, second}) {
-        const QJsonArray samples =
-            page.value(QStringLiteral("samples")).toArray();
-        for (const QJsonValue &sample : samples)
-            times.insert(
-                sample.toObject().value(QStringLiteral("t")).toString());
+    qint64 markMs = 0;
+    QMap<QString, double> phone;
+    const QJsonArray samples = sync(health, "hr", markMs);
+    QString before;
+    for (const QJsonValue &value : samples) {
+        const QJsonObject sample = value.toObject();
+        const QString time = sample.value(QStringLiteral("t")).toString();
+        QVERIFY(time > before);
+        before = time;
+        phone[time] = sample.value(QStringLiteral("v")).toDouble();
     }
-    QCOMPARE(times.size(), 4999 + 97);
-    QCOMPARE(take(health, "hr").value(QStringLiteral("item_count")).toInt(),
-             0);
+    QCOMPARE(phone, expected);
+    QCOMPARE(sync(health, "hr", markMs).size(), 0);
 }
 
-void TestPhoneHealth::testSamplesStoredBehindTheWatermark()
+void TestPhoneHealth::testSamplesStoredBehindThePhone()
 {
     HealthStore store(m_tempDir.path() + QStringLiteral("/behind.db"));
     QVERIFY(store.open());
     PhoneHealth health(&store);
     take(health, "hr");
     // HealthMonitor writes in batches: this was measured before the sync.
-    const qint64 lateMs = QDateTime::currentMSecsSinceEpoch() - 600000;
-    QVERIFY(store.writeSamples({row("hr", lateMs, 70)}));
-    QCOMPARE(take(health, "hr", QDateTime::currentMSecsSinceEpoch())
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    QVERIFY(store.writeSamples({row("hr", nowMs - 600000, 70)}));
+    QCOMPARE(take(health, "hr", nowMs)
                  .value(QStringLiteral("item_count")).toInt(), 1);
-    QCOMPARE(store.syncBackfill(QStringLiteral("hr")), qint64(0));
-    // One measured after it needs no mark.
-    QVERIFY(store.writeSamples(
-        {row("hr", QDateTime::currentMSecsSinceEpoch() + 1000, 70)}));
-    QCOMPARE(store.syncBackfill(QStringLiteral("hr")), qint64(0));
+    QCOMPARE(take(health, "hr", nowMs)
+                 .value(QStringLiteral("item_count")).toInt(), 0);
+}
+
+static QJsonObject workout(const QString &id, qint64 endMs, qint64 storedMs,
+                           int padding = 0)
+{
+    return {{QStringLiteral("session_id"), id},
+            {QStringLiteral("active"), false},
+            {QStringLiteral("status"), QStringLiteral("completed")},
+            {QStringLiteral("start_timestamp_ms"),
+             static_cast<double>(endMs - 60000)},
+            {QStringLiteral("end_timestamp_ms"), static_cast<double>(endMs)},
+            {QStringLiteral("updated_at_ms"), static_cast<double>(storedMs)},
+            {QStringLiteral("workout_payload"), QString(90000, 'p')},
+            {QStringLiteral("notes"), QString(padding, 'n')}};
+}
+
+void TestPhoneHealth::testWorkoutStoredLate()
+{
+    HealthStore store(m_tempDir.path() + QStringLiteral("/workout.db"));
+    QVERIFY(store.open());
+    PhoneHealth health(&store);
+    take(health, "workout_sessions");
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    // Ended days ago, imported now.
+    QVERIFY(store.saveWorkoutState(
+        workout(QStringLiteral("a"), at(3, 8), nowMs - 10)));
+    qint64 markMs = nowMs;
+    const QJsonArray sessions = sync(health, "workout_sessions", markMs);
+    QCOMPARE(sessions.size(), 1);
+    QVERIFY(!sessions.first().toObject().contains(
+        QStringLiteral("workout_payload")));
+    markMs += 2000;
+    QCOMPARE(sync(health, "workout_sessions", markMs).size(), 0);
+}
+
+void TestPhoneHealth::testWorkoutPagesAreBounded()
+{
+    HealthStore store(m_tempDir.path() + QStringLiteral("/workouts.db"));
+    QVERIFY(store.open());
+    // Stored within one second, as by an import.
+    for (int i = 0; i < 30; ++i)
+        QVERIFY(store.saveWorkoutState(workout(
+            QString::number(i), at(1, 8), at(1, 9) + i, 10000)));
+    PhoneHealth health(&store);
+    qint64 markMs = 0;
+    const QJsonArray sessions = sync(health, "workout_sessions", markMs);
+    QCOMPARE(sessions.size(), 30);
+    for (int i = 0; i < 30; ++i)
+        QCOMPARE(sessions.at(i).toObject()
+                     .value(QStringLiteral("session_id")).toString(),
+                 QString::number(i));
 }
 
 void TestPhoneHealth::testStepsAreWholeDays()
@@ -283,7 +439,6 @@ void TestPhoneHealth::testStepsAreWholeDays()
     QVERIFY(store.writeSamples({row("steps", at(0, 0), 5)}));
     QCOMPARE(takeSteps(health, QDateTime::currentMSecsSinceEpoch()),
              (Totals{{day(0), 105}}));
-    QCOMPARE(takeSteps(health), (Totals{{day(0), 105}}));
 }
 
 void TestPhoneHealth::testLateStepsResendTheirWholeDay()
@@ -301,12 +456,14 @@ void TestPhoneHealth::testLateStepsResendTheirWholeDay()
         {row("steps", at(2, 20, 30), 500, "mcu_hist")}).ok);
     const Totals update = takeSteps(
         health, QDateTime::currentMSecsSinceEpoch());
-    QCOMPARE(update, (Totals{{day(2), 2500}, {day(0), 10}}));
-    QCOMPARE(takeSteps(health), (Totals{{day(0), 10}}));
+    QCOMPARE(update, (Totals{{day(2), 2500}, {day(1), 0}, {day(0), 10}}));
+    QCOMPARE(takeSteps(health, QDateTime::currentMSecsSinceEpoch()),
+             (Totals{{day(0), 10}}));
     for (auto it = update.cbegin(); it != update.cend(); ++it)
         phone[it.key()] = it.value();
     QCOMPARE(phone,
-             (Totals{{day(3), 1000}, {day(2), 2500}, {day(0), 10}}));
+             (Totals{{day(3), 1000}, {day(2), 2500}, {day(1), 0},
+                     {day(0), 10}}));
 }
 
 void TestPhoneHealth::testManyStepRowsDoNotCutADay()
@@ -318,7 +475,7 @@ void TestPhoneHealth::testManyStepRowsDoNotCutADay()
         rows.append(row("steps", at(1, 1) + i * 1000, 1));
     QVERIFY(store.writeSamples(rows));
     PhoneHealth health(&store);
-    QCOMPARE(takeSteps(health), (Totals{{day(1), 12000}}));
+    QCOMPARE(takeSteps(health), (Totals{{day(1), 12000}, {day(0), 0}}));
 }
 
 void TestPhoneHealth::testStepsCountedTwiceAreCorrected()
@@ -327,12 +484,13 @@ void TestPhoneHealth::testStepsCountedTwiceAreCorrected()
     QVERIFY(store.open());
     QVERIFY(store.writeSamples({row("steps", at(1, 10), 300)}));
     PhoneHealth health(&store);
-    QCOMPARE(takeSteps(health), (Totals{{day(1), 300}}));
+    QCOMPARE(takeSteps(health), (Totals{{day(1), 300}, {day(0), 0}}));
     // The sensor hub's history says there were none.
     QVERIFY(store.importMcuRange(
         QStringLiteral("act"), at(1, 9), at(1, 11),
         {row("steps", at(1, 9), 0, "mcu_hist")}).ok);
-    QCOMPARE(takeSteps(health), (Totals{{day(1), 0}}));
+    QCOMPARE(takeSteps(health, QDateTime::currentMSecsSinceEpoch()),
+             (Totals{{day(1), 0}, {day(0), 0}}));
 }
 
 void TestPhoneHealth::testStepsFollowTheTimeZone_data()
@@ -374,12 +532,13 @@ void TestPhoneHealth::testStepsFollowTheTimeZone()
     QVERIFY(store.writeSamples(rows));
     PhoneHealth health(&store);
     takeSteps(health);
+    QCOMPARE(takeSteps(health, nowMs).size(), 1);
 
     qputenv("TZ", after);
     tzset();
-    // Whatever the phone is sent is a full day by the new clock.
-    const Totals totals = takeSteps(health);
-    QVERIFY(!totals.isEmpty() || QTime::currentTime() < QTime(0, 30));
+    // By the new clock every day has another total: all come again, once.
+    const Totals totals = takeSteps(health, nowMs);
+    int sum = 0;
     for (auto it = totals.cbegin(); it != totals.cend(); ++it) {
         const QDate date = QDate::fromString(it.key(), Qt::ISODate);
         int expected = 0;
@@ -387,7 +546,25 @@ void TestPhoneHealth::testStepsFollowTheTimeZone()
             expected += QDateTime::fromMSecsSinceEpoch(sample.ts).date() ==
                 date;
         QCOMPARE(it.value(), expected);
+        sum += it.value();
     }
+    QCOMPARE(sum, rows.size());
+    QCOMPARE(takeSteps(health, nowMs).size(), 1);
+
+    // Pruned at the old midnight, the first day may now be cut in two. It
+    // would replace the right total.
+    qputenv("TZ", before);
+    tzset();
+    takeSteps(health);
+    QVERIFY(store.pruneOlderThan(2));
+    const qint64 prunedMs =
+        QDate::currentDate().addDays(-2).startOfDay().toMSecsSinceEpoch();
+    qputenv("TZ", after);
+    tzset();
+    const Totals rest = takeSteps(health, nowMs);
+    QVERIFY(rest.size() >= 2);
+    QVERIFY(QDate::fromString(rest.firstKey(), Qt::ISODate).startOfDay()
+                .toMSecsSinceEpoch() >= prunedMs);
 
     // The days on which the clocks change have 23 and 25 hours.
     qputenv("TZ", "Europe/Rome");
@@ -403,7 +580,7 @@ void TestPhoneHealth::testStepsFollowTheTimeZone()
         rows.append(row("steps", from + i * 3600000, 1));
     QVERIFY(changing.writeSamples(rows));
     const QJsonArray days = changing.dailySteps(from);
-    QCOMPARE(days.size(), 3);
+    QVERIFY(days.size() >= 3);
     QCOMPARE(days.at(0).toObject().value(QStringLiteral("steps")).toInt(), 24);
     QCOMPARE(days.at(1).toObject().value(QStringLiteral("steps")).toInt(), 25);
     QCOMPARE(days.at(2).toObject().value(QStringLiteral("steps")).toInt(), 24);
@@ -418,7 +595,8 @@ void TestPhoneHealth::testPruningLeavesWholeDays()
                                 row("steps", at(3, 23, 59), 4)}));
     QVERIFY(store.pruneOlderThan(3));
     PhoneHealth health(&store);
-    QCOMPARE(takeSteps(health), (Totals{{day(3), 6}}));
+    QCOMPARE(takeSteps(health),
+             (Totals{{day(3), 6}, {day(2), 0}, {day(1), 0}, {day(0), 0}}));
 }
 
 QTEST_MAIN(TestPhoneHealth)

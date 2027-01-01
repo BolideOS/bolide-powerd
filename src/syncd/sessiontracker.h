@@ -42,7 +42,7 @@ public:
     void noteCompleted(const QString &channel);
 
 signals:
-    // "synced", "incomplete" or "no_phone".
+    // "synced", "incomplete" when an app that began is not done, or "no_phone".
     void finished(const QString &result);
 
 private:

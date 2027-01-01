@@ -18,6 +18,8 @@
 namespace {
 
 const QString kNotebookUid = QStringLiteral("bolide-phone-calendar");
+// mkcal clears deleted events by id across calendars. With this prefix none of
+// the user's own can be meant.
 const QString kEventPrefix = QStringLiteral("bolide-phone:");
 
 qint64 msOf(const QJsonObject &item, const QString &key)
@@ -105,8 +107,9 @@ bool replaceEvents(const QJsonArray &items)
     }
     for (const KCalendarCore::Event::Ptr &gone : qAsConst(old))
         ok = calendar->deleteEvent(gone) && ok;
-    // Gone for good: these events are only a copy.
-    ok = storage->save(mKCal::ExtendedStorage::PurgeDeleted) && ok;
+    // Gone for good: these events are only a copy. mkcal saves in steps; what a
+    // failure or crash leaves undone the next sync puts right.
+    ok = ok && storage->save(mKCal::ExtendedStorage::PurgeDeleted);
     storage->close();
     return ok;
 }

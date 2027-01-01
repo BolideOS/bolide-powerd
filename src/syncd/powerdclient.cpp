@@ -43,6 +43,7 @@ void PowerdClient::begin(std::function<void(const Terms *)> handler)
         const QJsonObject values = jsonOf(reply);
         Terms terms;
         terms.reason = values.value(QStringLiteral("reason")).toString();
+        terms.opened = values.value(QStringLiteral("opened")).toBool();
         terms.battery = values.value(QStringLiteral("battery")).toInt(-1);
         handler(&terms);
     });
@@ -60,8 +61,7 @@ void PowerdClient::request(const QString &category, qint64 sinceMs,
 {
     call(QStringLiteral("RequestPhoneHealth"), {category, sinceMs},
          [reply](const QDBusMessage &answer) {
-        if (succeeded(answer))
-            reply(jsonOf(answer));
+        reply(succeeded(answer) ? jsonOf(answer) : QJsonObject());
     });
 }
 

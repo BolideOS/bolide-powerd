@@ -12,8 +12,9 @@
 namespace {
 
 constexpr int kVersion = 1;
-// Pages are at most 32 KB, so this bounds a set to 4 MB.
-constexpr int kMaxPages = 128;
+// A message has at most 64 KB, so this bounds a set to 4 MB.
+constexpr int kMaxPages = 64;
+constexpr int kMaxItems = 5000;
 
 const QString kType = QStringLiteral("type");
 const QString kVersionKey = QStringLiteral("v");
@@ -38,8 +39,12 @@ void LinkChannel::setSink(const QString &set, SnapshotSink *sink)
 
 void LinkChannel::receive(const QJsonObject &message)
 {
-    m_queue.enqueue(message);
-    handleNext();
+    const QString type = message.value(kType).toString();
+    if (m_working)
+        sendAck(type, message.value(kDigest).toString(),
+                QStringLiteral("busy"));
+    else
+        handle(type, message);
 }
 
 void LinkChannel::reset()
@@ -47,15 +52,6 @@ void LinkChannel::reset()
     ++m_session;
     m_greeted = false;
     m_incoming.clear();
-    m_queue.clear();
-}
-
-void LinkChannel::handleNext()
-{
-    while (!m_storing && !m_queue.isEmpty()) {
-        const QJsonObject message = m_queue.dequeue();
-        handle(message.value(kType).toString(), message);
-    }
 }
 
 void LinkChannel::handle(const QString &type, const QJsonObject &message)
@@ -84,16 +80,27 @@ void LinkChannel::handleHello(const QJsonObject &message)
         sendAck(kHello, QString(), QStringLiteral("unsupported_version"));
         return;
     }
-    const qint64 timeMs = static_cast<qint64>(
-        message.value(QStringLiteral("time_ms")).toDouble());
-    if (m_setClock && timeMs > 0)
-        m_setClock(timeMs, message.value(QStringLiteral("tz")).toString());
-    emit send({
-        {kType, QStringLiteral("hello_ack")},
-        {kVersionKey, kVersion},
-        {QStringLiteral("name"), m_watchName},
-        {QStringLiteral("battery"), m_battery},
-        {QStringLiteral("digests"), m_state->digests()}});
+    const quint64 session = m_session;
+    const auto greet = [this, session] {
+        m_working = false;
+        emit clockBusy(false);
+        if (session != m_session)
+            return;
+        emit send({
+            {kType, QStringLiteral("hello_ack")},
+            {kVersionKey, kVersion},
+            {QStringLiteral("name"), m_watchName},
+            {QStringLiteral("battery"), m_battery},
+            {QStringLiteral("digests"), m_state->digests()}});
+    };
+    m_working = true;
+    emit clockBusy(true);
+    if (m_setClock)
+        m_setClock(static_cast<qint64>(
+                       message.value(QStringLiteral("time_ms")).toDouble()),
+                   message.value(QStringLiteral("tz")).toString(), greet);
+    else
+        greet();
 }
 
 void LinkChannel::handleSet(const QString &set, const QJsonObject &message)
@@ -119,6 +126,8 @@ void LinkChannel::handleSet(const QString &set, const QJsonObject &message)
     else if (page != incoming.nextPage || pages != incoming.pages ||
              digest != incoming.digest)
         error = QStringLiteral("page_order");
+    else if (incoming.items.size() + items.toArray().size() > kMaxItems)
+        error = QStringLiteral("too_large");
     if (!error.isEmpty()) {
         m_incoming.remove(set);
         sendAck(set, digest, error);
@@ -134,21 +143,24 @@ void LinkChannel::handleSet(const QString &set, const QJsonObject &message)
 
 void LinkChannel::store(const QString &set, const Incoming &incoming)
 {
-    m_storing = true;
     const quint64 session = m_session;
     const QString digest = incoming.digest;
     const int count = incoming.items.size();
-    // A failed store may have changed part of it.
-    m_state->setDigest(set, QString());
+    // Without a digest the phone sends the set again, so whatever happens from
+    // here on, a crash included, is repaired by the next sync.
+    if (!m_state->setDigest(set, QString())) {
+        sendAck(set, digest, QStringLiteral("store_failed"));
+        return;
+    }
+    m_working = true;
     m_sinks.value(set)->replace(
         incoming.items, [this, set, digest, session, count](bool ok) {
-        m_storing = false;
+        m_working = false;
         ok = ok && m_state->setDigest(set, digest);
         qInfo() << "Link:" << set << "items" << count << "stored" << ok;
         if (session == m_session)
             sendAck(set, digest,
                     ok ? QString() : QStringLiteral("store_failed"));
-        handleNext();
     });
 }
 

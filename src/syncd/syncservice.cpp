@@ -20,9 +20,10 @@ QString uuid(const char *number)
 }
 
 // BlueZ refuses all of these, subscribing included, until the connection is
-// encrypted, which takes pairing.
-const QStringList kWrite{QStringLiteral("encrypt-write"),
-                         QStringLiteral("write-without-response")};
+// encrypted, which takes pairing. Writing without response is not offered: when
+// it is, BlueZ 5.79 does not pass on our answer to a write with response either,
+// and the phone waits for it in vain.
+const QStringList kWrite{QStringLiteral("encrypt-write")};
 const QStringList kNotify{QStringLiteral("encrypt-notify")};
 const QStringList kRead{QStringLiteral("encrypt-read")};
 
@@ -48,6 +49,10 @@ SyncService::SyncService(const QDBusConnection &systemBus,
     attach(data, kMicrocoreChannel, [this](const QJsonObject &message) {
         m_microcore.receiveData(message);
     });
+    m_microcore.setPrivacy(
+        [this] { return !m_bluez.hasOtherListener(m_phone); });
+    connect(&m_link, &LinkChannel::clockBusy,
+            &m_microcore, &MicrocoreChannel::hold);
     watchState->setReader([this] { return m_microcore.watchState(); });
     connect(&m_microcore, &MicrocoreChannel::sendControl, this,
             [this, control](const QJsonObject &message) {
@@ -73,18 +78,18 @@ SyncService::SyncService(const QDBusConnection &systemBus,
     connect(&m_bluez, &BluezLink::deviceDisconnected,
             this, &SyncService::onDisconnected);
     connect(&m_bluez, &BluezLink::failed, this,
-            [this] { finish(QStringLiteral("failed")); });
+            [this] { report(QStringLiteral("failed")); });
 }
 
 void SyncService::start(const PowerdClient::Terms &terms)
 {
-    m_reason = terms.reason;
+    m_terms = terms;
     m_link.setBattery(terms.battery);
     m_microcore.setBattery(terms.battery);
     // Someone asking for a sync may be setting up another app: wait for it.
     m_tracker = new SessionTracker(
-        m_reason == QLatin1String("manual") ? QSet<QString>()
-                                            : m_state.channels(), this);
+        m_terms.reason == QLatin1String("manual") ? QSet<QString>()
+                                                  : m_state.channels(), this);
     m_tracker->setTiming(m_timing);
     connect(m_tracker, &SessionTracker::finished, this, &SyncService::finish);
     connect(&m_bluez, &BluezLink::deviceConnected,
@@ -103,10 +108,16 @@ void SyncService::onReady()
     }
     m_state.forgetPhones(unpaired);
     // Bluetooth came on for something else, and there is no phone to expect.
-    if (m_reason == QLatin1String("bluetooth") && m_state.phones().isEmpty())
+    if (m_terms.reason == QLatin1String("bluetooth") &&
+        m_state.phones().isEmpty())
         finish(QStringLiteral("no_phone"));
+    // Only someone at the watch can have a new phone to pair. Bluetooth that is
+    // on for other things keeps its setting: headphones need it to pair.
+    else if (m_terms.reason == QLatin1String("manual"))
+        m_bluez.publish(BluezLink::Pairing::On);
     else
-        m_bluez.publish();
+        m_bluez.publish(m_terms.opened ? BluezLink::Pairing::Off
+                                       : BluezLink::Pairing::Keep);
 }
 
 void SyncService::attach(GattCharacteristic *characteristic,
@@ -115,16 +126,13 @@ void SyncService::attach(GattCharacteristic *characteristic,
     // Every characteristic puts its own messages together: the two apps of a
     // phone write at the same time.
     characteristic->setWriter(
-        [this, characteristic, channel, receive](
-            const QByteArray &value,
-            const GattCharacteristic::Request &request) {
-        if (!accept(request))
-            return false;
+        [this](const GattCharacteristic::Request &request) {
+        return accept(request);
+    }, [this, characteristic, channel, receive](const QByteArray &value) {
         m_tracker->noteTraffic(channel);
         const QJsonObject message = m_assemblers[characteristic].add(value);
         if (!message.isEmpty())
             receive(message);
-        return true;
     });
 }
 
@@ -132,12 +140,14 @@ bool SyncService::accept(const GattCharacteristic::Request &request)
 {
     if (m_finished || !m_tracker)
         return false;
-    if (m_phone.isEmpty()) {
-        m_phone = request.device;
+    const QString address = m_bluez.address(request.device);
+    if (m_phoneAddress.isEmpty()) {
+        m_phoneAddress = address;
         qInfo() << "Sync: a phone connected, MTU" << request.mtu;
     }
-    if (request.device != m_phone)
+    if (address.isEmpty() || address != m_phoneAddress)
         return false;
+    m_phone = request.device;
     m_mtu = request.mtu;
     return true;
 }
@@ -166,7 +176,7 @@ void SyncService::onDisconnected(const QString &device)
 void SyncService::onCompleted(const QString &channel)
 {
     qInfo() << "Sync:" << channel << "is done";
-    m_state.noteCompleted(channel, m_bluez.address(m_phone));
+    m_state.noteCompleted(channel, m_phoneAddress);
     m_tracker->noteCompleted(channel);
 }
 
@@ -175,5 +185,15 @@ void SyncService::finish(const QString &result)
     if (m_finished)
         return;
     m_finished = true;
+    m_bluez.close(m_terms.opened ? m_phone : QString(),
+                  [this, result] { report(result); });
+}
+
+void SyncService::report(const QString &result)
+{
+    m_finished = true;
+    if (m_reported)
+        return;
+    m_reported = true;
     emit finished(result, !m_state.phones().isEmpty());
 }

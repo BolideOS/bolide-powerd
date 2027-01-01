@@ -1,14 +1,14 @@
 #ifndef PHONESYNC_H
 #define PHONESYNC_H
 
-#include <QDBusServiceWatcher>
+#include "helperprobe.h"
+
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
 #include <QTimer>
 #include <functional>
 
-class QDBusConnection;
 class RadioController;
 class SubsystemController;
 
@@ -17,22 +17,32 @@ class SubsystemController;
 // started once Bluetooth is up, asks for the terms with begin() and reports
 // with finish(). A sync that goes silent is ended here.
 //
-// Bluetooth is switched off afterwards only if the sync switched it on and the
-// user has not asked for it since.
+// The sync has a Bluetooth requirement of its own, so what the user, a workout
+// or a profile asked for is never touched. If something else has come to use
+// Bluetooth by the end, such as headphones, it is left to the idle shutdown.
 class PhoneSync : public QObject
 {
     Q_OBJECT
     Q_DISABLE_COPY(PhoneSync)
 
 public:
-    // "start" or "stop" the sync service.
-    using Service = std::function<void(const QString &action)>;
+    struct Service {
+        // Starts the sync service and calls back once it has ended, or could
+        // not start.
+        std::function<void(std::function<void()> ended)> start;
+        std::function<void()> stop;
+    };
+    // Tells whether anything is connected to Bluetooth or looking for it.
+    using Probe =
+        std::function<void(std::function<void(HelperProbe::Activity)>)>;
 
     struct Timing {
         int bluetoothMs = 2 * 60 * 1000;
         int beginMs = 40 * 1000;
         // Past bolide-syncd's own limit of ten minutes.
         int syncMs = 11 * 60 * 1000;
+        // To turn Bluetooth off again.
+        int closingMs = 30 * 1000;
     };
 
     PhoneSync(RadioController *radios, SubsystemController *subsystems,
@@ -41,10 +51,7 @@ public:
 
     void setService(Service service);
     void setTiming(const Timing &timing);
-    // To notice when bolide-syncd dies without a word.
-    void setBusConnection(const QDBusConnection &bus);
-    // True while something else needs Bluetooth, such as playing audio.
-    void setBusyGuard(std::function<bool()> busy);
+    void setProbe(Probe probe);
     // The system would suspend in the middle of a sync. Timed, like every
     // lock powerd takes.
     void setWakeLockDirectory(const QString &directory);
@@ -54,12 +61,18 @@ public:
     QString request(const QString &reason);
     bool active() const { return m_stage != Stage::Idle; }
 
-    // For bolide-syncd. The reply says why it runs.
+    // For bolide-syncd. Only the first to begin after the service was started
+    // is listened to, by its unique bus name; begin() gives anyone else an
+    // empty object. The terms are the reason and, as "opened", whether
+    // Bluetooth is on only for this sync.
     QJsonObject begin(const QString &caller);
-    // Result is "synced", "incomplete", "no_phone" or "failed". phoneKnown
-    // says whether a paired phone is worth waiting for when the user turns
-    // Bluetooth on.
-    void finish(const QString &result, bool phoneKnown);
+    // Whether the caller is in charge of the running sync.
+    bool servedBy(const QString &caller) const;
+    // Result is "synced", "incomplete", "no_phone" or "failed"; anything else
+    // counts as "failed". phoneKnown says whether a paired phone is worth
+    // waiting for when the user turns Bluetooth on.
+    void finish(const QString &caller, const QString &result,
+                bool phoneKnown);
 
     QJsonObject toJson() const;
 
@@ -68,13 +81,16 @@ signals:
     void finished();
 
 private:
-    enum class Stage { Idle, WaitingForBluetooth, Starting, Syncing };
+    enum class Stage { Idle, WaitingForBluetooth, Starting, Syncing, Closing };
 
     void load();
     void save() const;
     void enter(Stage stage, int limitMs);
-    void startService(const QString &reason);
+    void startService();
     void end(const QString &result);
+    void fail(const char *why);
+    void releaseBluetooth(bool inUse);
+    void close();
     void onBluetoothState(const QString &state);
     void holdWakeLock(int ms);
     void releaseWakeLock();
@@ -84,14 +100,18 @@ private:
     QString m_statePath;
     Service m_service;
     Timing m_timing;
-    std::function<bool()> m_busy;
-    QDBusServiceWatcher m_watcher;
+    Probe m_probe;
     QString m_wakeLockDirectory;
     bool m_wakeLockHeld = false;
 
     Stage m_stage = Stage::Idle;
     QTimer m_limit;
     QString m_reason;
+    QString m_caller;
+    // Tells an answer to this sync from one to an earlier sync.
+    quint64 m_serial = 0;
+    bool m_bluetoothUp = false;
+    bool m_opened = false;
 
     bool m_phoneKnown = false;
     QString m_lastResult;
