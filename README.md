@@ -1286,14 +1286,17 @@ phone may not have although its mark is past them (stored late, corrected, or
 imported) come along: every write to heart rate, steps or finished workouts
 notes its oldest row in `phone_unsent` within the same transaction. An ACK that
 echoes `category`, `range_id`, `to_ms` and `checksum` of the last reply settles
-that note, unless something was written since the reply. Without the ACK the
+that note, unless something was written since the reply, and becomes the mark
+that is used when `since` lies in the future. Without the ACK the
 data is sent again.
 
 A reply stays below 64 KB. One that is full ends at its last item, and the phone
 asks again from its `to_ms`. `data_hr` has one sample per millisecond, in order.
 Every entry of `data_steps` is the complete total of that local day so far, 0
 included, and replaces what the phone had. After a change of the time zone all
-days are sent again. Workouts go out in the order they were stored.
+days are sent again. Workouts go out in the order they were stored, oldest first;
+where several stored at once do not fit one reply, the watch remembers the last id
+and `to_ms` moves on by a millisecond.
 
 ## Phone sync
 

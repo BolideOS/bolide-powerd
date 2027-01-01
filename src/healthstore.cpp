@@ -1591,8 +1591,7 @@ QJsonObject HealthStore::latestUnfinishedWorkoutState() const
     return result;
 }
 
-QJsonArray HealthStore::recentWorkouts(
-    int limit, qint64 storedFromMs, QVector<qint64> *storedMs) const
+QJsonArray HealthStore::recentWorkouts(int limit) const
 {
     QJsonArray result;
     if (!m_db || limit <= 0)
@@ -1602,15 +1601,14 @@ QJsonArray HealthStore::recentWorkouts(
         qBound(1, limit, MAX_WORKOUT_READ_RESULTS);
     sqlite3_stmt *stmt = nullptr;
     const int rc = sqlite3_prepare_v2(m_db,
-        "SELECT state_json, updated_at FROM workout_state "
+        "SELECT state_json FROM workout_state "
         "WHERE active = 0 AND status IN "
         "('completed', 'completed_after_restart', 'stale_finalized') "
-        "AND updated_at >= ? ORDER BY updated_at DESC LIMIT ?",
+        "ORDER BY updated_at DESC LIMIT ?",
         -1, &stmt, nullptr);
     if (rc != SQLITE_OK)
         return result;
-    sqlite3_bind_int64(stmt, 1, storedFromMs);
-    sqlite3_bind_int(stmt, 2, MAX_WORKOUT_READ_RESULTS);
+    sqlite3_bind_int(stmt, 1, MAX_WORKOUT_READ_RESULTS);
     QSet<QString> sourceIdentities;
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         const char *json = reinterpret_cast<const char *>(
@@ -1628,13 +1626,43 @@ QJsonArray HealthStore::recentWorkouts(
             sourceIdentities.insert(identity);
         }
         result.append(workout);
-        if (storedMs)
-            storedMs->append(sqlite3_column_int64(stmt, 1));
         if (result.size() >= boundedLimit)
             break;
     }
     sqlite3_finalize(stmt);
     return result;
+}
+
+void HealthStore::visitStoredWorkouts(
+    qint64 fromMs, const QString &afterId, qint64 toMs,
+    const std::function<bool(const StoredWorkout &)> &visitor) const
+{
+    sqlite3_stmt *stmt = nullptr;
+    const QByteArray after = afterId.toUtf8();
+    if (m_db && sqlite3_prepare_v2(m_db,
+            "SELECT updated_at, session_id, state_json FROM workout_state "
+            "WHERE active = 0 AND status IN "
+            "('completed', 'completed_after_restart', 'stale_finalized') "
+            "AND updated_at BETWEEN ?1 AND ?2 "
+            "AND (updated_at > ?1 OR session_id > ?3) "
+            "ORDER BY updated_at, session_id",
+            -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, fromMs);
+        sqlite3_bind_int64(stmt, 2, toMs);
+        sqlite3_bind_text(stmt, 3, after.constData(), -1, SQLITE_STATIC);
+        bool more = true;
+        while (more && sqlite3_step(stmt) == SQLITE_ROW) {
+            StoredWorkout workout;
+            workout.storedMs = sqlite3_column_int64(stmt, 0);
+            workout.id = QString::fromUtf8(reinterpret_cast<const char *>(
+                sqlite3_column_text(stmt, 1)));
+            workout.state = QJsonDocument::fromJson(QByteArray(
+                reinterpret_cast<const char *>(
+                    sqlite3_column_text(stmt, 2)))).object();
+            more = visitor(workout);
+        }
+    }
+    sqlite3_finalize(stmt);
 }
 
 QJsonObject HealthStore::workoutDetails(

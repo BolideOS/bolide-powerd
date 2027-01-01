@@ -36,6 +36,16 @@ public:
     bool acknowledge(const QJsonObject &message);
 
 private:
+    // The last workout of a full message. Several can have been stored at once
+    // and not fit together, so the time alone does not say where to go on.
+    struct WorkoutMark {
+        qint64 storedMs = -1;
+        QString id;
+        // What the phone was told. It goes on only while this grows.
+        qint64 toMs = 0;
+        // Something written since may belong before the mark.
+        qint64 revision = -1;
+    };
     struct Sent {
         QString rangeId;
         QString checksum;
@@ -43,15 +53,19 @@ private:
         qint64 revision = 0;
         // What is still unsent once this has arrived.
         qint64 nextMs = 0;
+        WorkoutMark workout;
     };
     // The items of a message, oldest first. toMs moves back to the last one
     // when they are not all.
     QJsonArray heartRate(qint64 fromMs, qint64 &toMs) const;
-    QJsonArray workouts(qint64 fromMs, qint64 &toMs) const;
+    QJsonArray workouts(qint64 fromMs, qint64 &toMs, WorkoutMark &last) const;
 
     HealthStore *m_store;
     // By category.
     QMap<QString, Sent> m_sent;
+    // Acknowledged. Not kept over a restart: then the workouts stored at that
+    // time are sent again.
+    WorkoutMark m_workoutMark;
 };
 
 #endif // PHONEHEALTH_H

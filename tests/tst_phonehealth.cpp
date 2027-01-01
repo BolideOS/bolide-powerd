@@ -5,7 +5,6 @@
 #include <QScopeGuard>
 #include <QTemporaryDir>
 
-#include <limits>
 #include <time.h>
 
 #include "healthstore.h"
@@ -23,12 +22,16 @@ private slots:
     void testUpgradeSendsEverythingOnce();
     void testNewPhoneGetsEverything();
     void testPhoneMarkInTheFuture();
+    void testPhoneMarkSlightlyInTheFuture();
     void testStoredBetweenAnswerAndAck();
     void testHubCorrectionIsSent();
     void testPagesEndAndLoseNothing();
     void testSamplesStoredBehindThePhone();
     void testWorkoutStoredLate();
     void testWorkoutPagesAreBounded();
+    void testLargeWorkoutBacklog_data();
+    void testLargeWorkoutBacklog();
+    void testWorkoutStoredBehindTheMark();
     void testStepsAreWholeDays();
     void testLateStepsResendTheirWholeDay();
     void testManyStepRowsDoNotCutADay();
@@ -132,7 +135,8 @@ void TestPhoneHealth::testAckCommitsOnlyExactRange()
     }
     QVERIFY(unsentMs() <= sample.ts);
     QVERIFY(health.acknowledge(ack));
-    QCOMPARE(unsentMs(), std::numeric_limits<qint64>::max());
+    QCOMPARE(unsentMs(), static_cast<qint64>(
+        ack.value(QStringLiteral("to_ms")).toDouble()) + 1);
 }
 
 void TestPhoneHealth::testUpgradeSendsEverythingOnce()
@@ -182,6 +186,20 @@ void TestPhoneHealth::testNewPhoneGetsEverything()
     QCOMPARE(sync(health, "hr", newPhone).size(), 2);
 }
 
+static QJsonObject workout(const QString &id, qint64 endMs, qint64 storedMs,
+                           int padding = 0)
+{
+    return {{QStringLiteral("session_id"), id},
+            {QStringLiteral("active"), false},
+            {QStringLiteral("status"), QStringLiteral("completed")},
+            {QStringLiteral("start_timestamp_ms"),
+             static_cast<double>(endMs - 60000)},
+            {QStringLiteral("end_timestamp_ms"), static_cast<double>(endMs)},
+            {QStringLiteral("updated_at_ms"), static_cast<double>(storedMs)},
+            {QStringLiteral("workout_payload"), QString(90000, 'p')},
+            {QStringLiteral("notes"), QString(padding, 'n')}};
+}
+
 void TestPhoneHealth::testPhoneMarkInTheFuture()
 {
     HealthStore store(m_tempDir.path() + QStringLiteral("/future.db"));
@@ -194,6 +212,33 @@ void TestPhoneHealth::testPhoneMarkInTheFuture()
     const QJsonObject data = take(health, "hr", futureMs);
     QCOMPARE(data.value(QStringLiteral("item_count")).toInt(), 1);
     QVERIFY(data.value(QStringLiteral("to_ms")).toDouble() < futureMs);
+}
+
+void TestPhoneHealth::testPhoneMarkSlightlyInTheFuture()
+{
+    HealthStore store(m_tempDir.path() + QStringLiteral("/skew.db"));
+    QVERIFY(store.open());
+    PhoneHealth health(&store);
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 futureMs = nowMs + 3 * 60000;
+    QVERIFY(store.writeSamples({row("hr", nowMs - 7200000, 60),
+                                row("hr", nowMs - 60000, 61),
+                                row("hr", nowMs + 60000, 62)}));
+    QVERIFY(store.saveWorkoutState(
+        workout(QStringLiteral("a"), nowMs - 7200000, nowMs - 7000000)));
+    // Never acknowledged: all of it, whatever the phone says.
+    QCOMPARE(take(health, "workout_sessions", futureMs)
+                 .value(QStringLiteral("item_count")).toInt(), 1);
+    const QJsonObject data = take(health, "hr", futureMs);
+    QCOMPARE(data.value(QStringLiteral("item_count")).toInt(), 2);
+    const qint64 ackedMs =
+        static_cast<qint64>(data.value(QStringLiteral("to_ms")).toDouble());
+    QVERIFY(ackedMs < futureMs);
+    // From then on from the last ACK. What has a time still to come waits.
+    QVERIFY(store.unsent(QStringLiteral("hr")).fromMs == ackedMs + 1);
+    const QJsonObject next = health.request(QStringLiteral("hr"), futureMs);
+    QCOMPARE(next.value(QStringLiteral("item_count")).toInt(), 0);
+    QVERIFY(next.value(QStringLiteral("from_ms")).toDouble() <= ackedMs + 1);
 }
 
 void TestPhoneHealth::testStoredBetweenAnswerAndAck()
@@ -371,20 +416,6 @@ void TestPhoneHealth::testSamplesStoredBehindThePhone()
                  .value(QStringLiteral("item_count")).toInt(), 0);
 }
 
-static QJsonObject workout(const QString &id, qint64 endMs, qint64 storedMs,
-                           int padding = 0)
-{
-    return {{QStringLiteral("session_id"), id},
-            {QStringLiteral("active"), false},
-            {QStringLiteral("status"), QStringLiteral("completed")},
-            {QStringLiteral("start_timestamp_ms"),
-             static_cast<double>(endMs - 60000)},
-            {QStringLiteral("end_timestamp_ms"), static_cast<double>(endMs)},
-            {QStringLiteral("updated_at_ms"), static_cast<double>(storedMs)},
-            {QStringLiteral("workout_payload"), QString(90000, 'p')},
-            {QStringLiteral("notes"), QString(padding, 'n')}};
-}
-
 void TestPhoneHealth::testWorkoutStoredLate()
 {
     HealthStore store(m_tempDir.path() + QStringLiteral("/workout.db"));
@@ -420,6 +451,62 @@ void TestPhoneHealth::testWorkoutPagesAreBounded()
         QCOMPARE(sessions.at(i).toObject()
                      .value(QStringLiteral("session_id")).toString(),
                  QString::number(i));
+}
+
+void TestPhoneHealth::testLargeWorkoutBacklog_data()
+{
+    QTest::addColumn<int>("perMs");
+    QTest::newRow("apart") << 1;
+    QTest::newRow("all at once") << 1200;
+}
+
+void TestPhoneHealth::testLargeWorkoutBacklog()
+{
+    QFETCH(int, perMs);
+    HealthStore store(m_tempDir.path() +
+                      QStringLiteral("/backlog%1.db").arg(perMs));
+    QVERIFY(store.open());
+    QStringList expected;
+    for (int i = 0; i < 1200; ++i) {
+        const QString id = QStringLiteral("w%1").arg(i, 4, 10, QLatin1Char('0'));
+        expected << id;
+        QJsonObject state = workout(id, at(1, 8), at(1, 9) + i / perMs, 300);
+        state.remove(QStringLiteral("workout_payload"));
+        QVERIFY(store.saveWorkoutState(state));
+    }
+    PhoneHealth health(&store);
+    qint64 markMs = 0;
+    QStringList received;
+    for (const QJsonValue &session :
+         sync(health, "workout_sessions", markMs))
+        received << session.toObject()
+                        .value(QStringLiteral("session_id")).toString();
+    QCOMPARE(received, expected);
+    QCOMPARE(sync(health, "workout_sessions", markMs).size(), 0);
+}
+
+void TestPhoneHealth::testWorkoutStoredBehindTheMark()
+{
+    HealthStore store(m_tempDir.path() + QStringLiteral("/behindmark.db"));
+    QVERIFY(store.open());
+    for (int i = 1; i <= 8; ++i)
+        QVERIFY(store.saveWorkoutState(workout(
+            QString::number(i), at(1, 8), at(1, 9), 10000)));
+    PhoneHealth health(&store);
+    const QJsonObject page = take(health, "workout_sessions");
+    QVERIFY(page.value(QStringLiteral("item_count")).toInt() < 8);
+    // Same time, and an id the first page has passed already.
+    QVERIFY(store.saveWorkoutState(workout(
+        QStringLiteral("0"), at(1, 8), at(1, 9), 10000)));
+    qint64 markMs =
+        static_cast<qint64>(page.value(QStringLiteral("to_ms")).toDouble());
+    QSet<QString> ids;
+    for (const QJsonValue &session :
+         sync(health, "workout_sessions", markMs))
+        ids << session.toObject()
+                   .value(QStringLiteral("session_id")).toString();
+    QVERIFY(ids.contains(QStringLiteral("0")));
+    QVERIFY(ids.contains(QStringLiteral("8")));
 }
 
 void TestPhoneHealth::testStepsAreWholeDays()

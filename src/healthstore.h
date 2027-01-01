@@ -93,9 +93,18 @@ public:
     QJsonArray querySessions(const QString &type, qint64 fromTs, qint64 toTs) const;
     bool saveWorkoutState(const QJsonObject &state);
     QJsonObject latestUnfinishedWorkoutState() const;
-    // Newest first. Those stored since storedFromMs, and when that was.
-    QJsonArray recentWorkouts(int limit = 10, qint64 storedFromMs = 0,
-                              QVector<qint64> *storedMs = nullptr) const;
+    QJsonArray recentWorkouts(int limit = 10) const;
+    // Finished workouts by the time they were stored and then by id, from
+    // fromMs to toMs. Of those stored at fromMs only the ones past afterId.
+    // Ends when the visitor returns false.
+    struct StoredWorkout {
+        qint64 storedMs = 0;
+        QString id;
+        QJsonObject state;
+    };
+    void visitStoredWorkouts(
+        qint64 fromMs, const QString &afterId, qint64 toMs,
+        const std::function<bool(const StoredWorkout &)> &visitor) const;
     static constexpr int MAX_WORKOUT_READ_RESULTS = 1000;
     static constexpr int MAX_WORKOUT_SAMPLE_PAGE_RESULTS = 500;
     QJsonObject workoutDetails(
@@ -137,7 +146,8 @@ public:
     };
     Unsent unsent(const QString &category) const;
     bool noteUnsent(const QString &category, qint64 fromMs);
-    // The phone has everything before nextMs. No effect if something was
+    // The phone has everything before nextMs, so that is its mark as far as we
+    // know. No effect if something was
     // noted since `revision`.
     bool settleUnsent(const QString &category, qint64 revision,
                       qint64 nextMs);
