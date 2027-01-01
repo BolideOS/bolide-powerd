@@ -1358,6 +1358,14 @@ Being paired is not enough to be served: a phone must have paired in that time, 
 have completed a sync before. All others are refused, such as one that was paired
 in some other way; remove that pairing on both sides and pair it again here.
 
+A phone is forgotten only once BlueZ, asked again, has the adapter and no pairing
+with it. That is checked when it is loaded or reported unpaired, or removed. One
+that is merely missing stays known: BlueZ announces its adapter before the devices,
+and removes the devices before the adapter. So a pairing removed while
+`bolide-syncd` is not running is not noticed. Should a phone be forgotten by
+mistake, `PairPhone` and a sync from the phone bring it back with the pairing it
+has (`forgotten` in `state.json`).
+
 Writes need a response: where BlueZ 5.79 may take writes without one, it never
 answers the others. The first phone to write is the only one served until
 the sync ends.
@@ -1384,7 +1392,9 @@ For the same reason another phone can pair only while the first is away.
 
 An app may cut a transfer and come back to start over. That is no failure as
 long as it finishes then; an incomplete set is dropped, and a notification that
-was shown before does not vibrate again.
+was shown before does not vibrate again. The log then says `Link: cut off after`
+with the last message, whether a set was unfinished (the phone stopped sending) and
+whether the watch still owed an answer.
 
 ### Instant
 

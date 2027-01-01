@@ -8,6 +8,7 @@
 #include "syncstate.h"
 
 #include <QDebug>
+#include <QElapsedTimer>
 
 namespace {
 
@@ -49,6 +50,11 @@ void LinkChannel::receive(const QJsonObject &message)
 
 void LinkChannel::reset()
 {
+    // Who was waiting for whom, should a sync end half way.
+    if (!m_last.isEmpty() && m_last != kSyncComplete)
+        qInfo() << "Link: cut off after" << m_last << "set unfinished:"
+                << !m_incoming.isEmpty() << "answer due:" << m_working;
+    m_last.clear();
     ++m_session;
     m_greeted = false;
     m_incoming.clear();
@@ -56,10 +62,13 @@ void LinkChannel::reset()
 
 void LinkChannel::handle(const QString &type, const QJsonObject &message)
 {
+    if (type != kHello && type != kSyncComplete && !m_sinks.contains(type)) {
+        qInfo() << "Link: ignoring an unknown message";
+        return;
+    }
+    m_last = type;
     if (type == kHello) {
         handleHello(message);
-    } else if (type != kSyncComplete && !m_sinks.contains(type)) {
-        qInfo() << "Link: ignoring an unknown message";
     } else if (!m_greeted) {
         sendAck(type, message.value(kDigest).toString(),
                 QStringLiteral("hello_expected"));
@@ -156,11 +165,14 @@ void LinkChannel::store(const QString &set, const Incoming &incoming)
         return;
     }
     m_working = true;
+    QElapsedTimer taken;
+    taken.start();
     m_sinks.value(set)->replace(
-        incoming.items, [this, set, digest, session, count](bool ok) {
+        incoming.items, [this, set, digest, session, count, taken](bool ok) {
         m_working = false;
         ok = ok && m_state->setDigest(set, digest);
-        qInfo() << "Link:" << set << "items" << count << "stored" << ok;
+        qInfo() << "Link:" << set << "items" << count << "stored" << ok
+                << "in ms" << taken.elapsed();
         if (session == m_session)
             sendAck(set, digest,
                     ok ? QString() : QStringLiteral("store_failed"));

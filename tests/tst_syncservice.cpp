@@ -126,6 +126,30 @@ public:
         m_bus.send(signal);
     }
 
+    // BlueZ announces each object by itself, the adapter first.
+    void announce(const QString &path)
+    {
+        QDBusMessage signal = objectSignal(QStringLiteral("InterfacesAdded"));
+        signal << QVariant::fromValue(QDBusObjectPath(path))
+               << QVariant::fromValue(objects.value(QDBusObjectPath(path)));
+        m_bus.send(signal);
+    }
+
+    void withdraw(const QString &path)
+    {
+        QDBusMessage signal = objectSignal(QStringLiteral("InterfacesRemoved"));
+        signal << QVariant::fromValue(QDBusObjectPath(path))
+               << QStringList(objects.take(QDBusObjectPath(path)).keys());
+        m_bus.send(signal);
+    }
+
+    static QDBusMessage objectSignal(const QString &name)
+    {
+        return QDBusMessage::createSignal(
+            QStringLiteral("/"),
+            QStringLiteral("org.freedesktop.DBus.ObjectManager"), name);
+    }
+
     BluezObjects objects;
     QStringList calls;
     QStringList refused;
@@ -328,6 +352,12 @@ private slots:
     void testOneAdvertisementIsEnough();
     void testRefusedServicesFail();
     void testBluetoothAloneNeedsAKnownPhone();
+    void testAdapterBeforeItsDevices_data();
+    void testAdapterBeforeItsDevices();
+    void testForgetsOnlyOnEvidence_data();
+    void testForgetsOnlyOnEvidence();
+    void testForgottenByMistake_data();
+    void testForgottenByMistake();
     void testBothAppsAtOnce();
     void testPairingOnlyWhenAsked_data();
     void testPairingOnlyWhenAsked();
@@ -366,6 +396,7 @@ private:
     void say(const char *id, const QJsonObject &message);
     void syncLink();
     void listen(bool on);
+    QStringList phones() const;
     bool showSnapshot(const QJsonArray &items);
 
     QDBusConnection m_bluezBus{QString()};
@@ -584,6 +615,127 @@ void TestSyncService::testBluetoothAloneNeedsAKnownPhone()
     QTRY_COMPARE(m_finished->count(), 1);
     QCOMPARE(m_finished->first(),
              (QVariantList{QStringLiteral("no_phone"), QStringList()}));
+}
+
+QStringList TestSyncService::phones() const
+{
+    return SyncState(m_dir->filePath("state.json")).phones();
+}
+
+void TestSyncService::testAdapterBeforeItsDevices_data()
+{
+    QTest::addColumn<QString>("reason");
+    QTest::addColumn<bool>("loaded");
+    for (const char *reason : {"bluetooth", "instant", "scheduled"}) {
+        QTest::addRow("%s", reason) << reason << true;
+        QTest::addRow("%s, devices later", reason) << reason << false;
+    }
+}
+
+void TestSyncService::testAdapterBeforeItsDevices()
+{
+    QFETCH(QString, reason);
+    QFETCH(bool, loaded);
+    const BluezObjects all = m_bluez->objects;
+    m_bluez->objects.clear();
+    start(reason, 20000, true, reason == QLatin1String("instant"));
+    QTRY_COMPARE(m_bluez->calls.size(), 1);
+    QTest::qWait(50);
+
+    m_bluez->objects = all;
+    if (!loaded) {
+        for (const QString &path : {kPhone, kOther, kHeadphones})
+            m_bluez->objects.remove(QDBusObjectPath(path));
+    }
+    m_bluez->announce(kAdapterPath);
+    if (loaded)
+        m_bluez->announce(kPhone);
+    QTRY_VERIFY(!m_bluez->advertisements.isEmpty());
+    if (!loaded) {
+        QTest::qWait(50);
+        m_bluez->objects = all;
+        m_bluez->announce(kPhone);
+    }
+    m_bluez->setConnected(kPhone, true);
+    say("b002", json("{'type':'hello','v':1}"));
+    QCOMPARE(phones(), (QStringList{QStringLiteral("AA"),
+                                    QStringLiteral("BB")}));
+    QCOMPARE(m_finished->count(), 0);
+}
+
+void TestSyncService::testForgetsOnlyOnEvidence_data()
+{
+    QTest::addColumn<QString>("event");
+    QTest::addColumn<bool>("forgotten");
+    QTest::newRow("loaded without a pairing") << "loaded" << true;
+    QTest::newRow("pairing read late") << "late" << false;
+    QTest::newRow("pairing ended") << "unpaired" << true;
+    QTest::newRow("removed") << "removed" << true;
+    QTest::newRow("removed with the adapter") << "adapter" << false;
+    QTest::newRow("BlueZ ends") << "ends" << false;
+    QTest::newRow("its second object removed") << "merged" << false;
+}
+
+void TestSyncService::testForgetsOnlyOnEvidence()
+{
+    QFETCH(QString, event);
+    QFETCH(bool, forgotten);
+    const QString twin = kAdapterPath + QStringLiteral("/dev_RPA_AA");
+    if (event == QLatin1String("merged"))
+        m_bluez->objects[QDBusObjectPath(twin)] =
+            m_bluez->objects.value(QDBusObjectPath(kPhone));
+    start(QStringLiteral("instant"), 1, false, true);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 1);
+    if (event == QLatin1String("loaded")) {
+        m_bluez->addPhone(kPhone, false);
+        m_bluez->announce(kPhone);
+    } else if (event == QLatin1String("late")) {
+        m_bluez->addPhone(kPhone, false);
+        m_bluez->announce(kPhone);
+        m_bluez->addPhone(kPhone, true);
+    } else if (event == QLatin1String("unpaired")) {
+        m_bluez->addPhone(kPhone, false);
+        m_bluez->change(kPhone, kDevice, QStringLiteral("Paired"), false);
+    } else if (event == QLatin1String("merged")) {
+        m_bluez->withdraw(twin);
+    } else {
+        if (event == QLatin1String("ends"))
+            m_bluez->refused << QStringLiteral("GetManagedObjects");
+        m_bluez->withdraw(kPhone);
+        if (event == QLatin1String("adapter"))
+            m_bluez->withdraw(kAdapterPath);
+    }
+    QTRY_COMPARE(m_bluez->calls.count(QStringLiteral("GetManagedObjects")), 2);
+    QTest::qWait(50);
+    QCOMPARE(phones().contains(QStringLiteral("AA")), !forgotten);
+    QVERIFY(phones().contains(QStringLiteral("BB")));
+}
+
+void TestSyncService::testForgottenByMistake_data()
+{
+    QTest::addColumn<QString>("reason");
+    QTest::addColumn<bool>("served");
+    QTest::newRow("the user lets phones in") << "pairing" << true;
+    QTest::newRow("by itself") << "scheduled" << false;
+}
+
+void TestSyncService::testForgottenByMistake()
+{
+    QFETCH(QString, reason);
+    QFETCH(bool, served);
+    m_phonesKnown = false;
+    {
+        SyncState state(m_dir->filePath("state.json"));
+        state.addPhone(QStringLiteral("AA"));
+        state.forgetPhone(QStringLiteral("AA"));
+    }
+    start(reason);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    const auto frames = Framer::encode(json("{'type':'hello','v':1}"), 97);
+    QCOMPARE(write("b002", frames.first()).isEmpty(), served);
+    QCOMPARE(phones().contains(QStringLiteral("AA")), served);
+    // Paired, but never let in.
+    QVERIFY(!write("b002", frames.first(), kOther).isEmpty());
 }
 
 void TestSyncService::testBothAppsAtOnce()

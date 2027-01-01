@@ -226,7 +226,7 @@ void TestSyncProtocol::testStateSurvivesRestart()
     QCOMPARE(state.digests(), json("{'calendar':'aa'}"));
     QCOMPARE(state.channels(), QSet<QString>{QStringLiteral("link")});
     QCOMPARE(state.phones(), QStringList{QStringLiteral("11:22")});
-    state.forgetPhones({QStringLiteral("11:22")});
+    state.forgetPhone(QStringLiteral("11:22"));
     QVERIFY(state.channels().isEmpty());
     QVERIFY(SyncState(file("state.json")).phones().isEmpty());
 

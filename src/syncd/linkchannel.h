@@ -75,6 +75,8 @@ private:
     QMap<QString, Incoming> m_incoming;
     // The clock is being set or a set stored. The phone waits for the answer.
     bool m_working = false;
+    // The type of the last message since the phone connected.
+    QString m_last;
     quint64 m_session = 0;
 };
 

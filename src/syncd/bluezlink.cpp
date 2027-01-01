@@ -25,6 +25,8 @@ const QString kAdvertisingManager =
     QStringLiteral("org.bluez.LEAdvertisingManager1");
 const QString kConnected = QStringLiteral("Connected");
 const QString kPairable = QStringLiteral("Pairable");
+const QString kPaired = QStringLiteral("Paired");
+const QString kAddress = QStringLiteral("Address");
 // Audio sink and heart rate.
 const QStringList kAccessories{
     QStringLiteral("0000110b-0000-1000-8000-00805f9b34fb"),
@@ -62,6 +64,11 @@ void BluezLink::start()
     m_bus.connect(kService, QString(), kProperties,
                   QStringLiteral("PropertiesChanged"), this,
                   SLOT(onPropertiesChanged(QDBusMessage)));
+    load();
+}
+
+void BluezLink::load()
+{
     call(QStringLiteral("/"), kObjectManager,
          QStringLiteral("GetManagedObjects"), {},
          [this](const QDBusMessage &reply) {
@@ -127,18 +134,37 @@ void BluezLink::close(const QString &device, std::function<void()> done)
 
 QString BluezLink::address(const QString &device) const
 {
-    return m_devices.value(device).value(QStringLiteral("Address")).toString();
+    return m_devices.value(device).value(kAddress).toString();
 }
 
-QStringList BluezLink::pairedAddresses() const
+bool BluezLink::isPaired(const QString &device) const
 {
-    QStringList addresses;
-    for (const QVariantMap &device : m_devices) {
-        if (device.value(QStringLiteral("Paired")).toBool())
-            addresses.append(
-                device.value(QStringLiteral("Address")).toString());
-    }
-    return addresses;
+    return m_devices.value(device).value(kPaired).toBool();
+}
+
+void BluezLink::confirmUnpaired(const QString &address,
+                                std::function<void()> confirmed)
+{
+    // BlueZ loads its devices, and removes them with the adapter, in one go. It
+    // answers after that, or not at all if it is ending.
+    call(QStringLiteral("/"), kObjectManager,
+         QStringLiteral("GetManagedObjects"), {},
+         [address, confirmed](const QDBusMessage &reply) {
+        if (!succeeded(reply))
+            return;
+        const BluezObjects objects =
+            qdbus_cast<BluezObjects>(reply.arguments().value(0));
+        bool hasAdapter = false;
+        for (const BluezInterfaces &interfaces : objects) {
+            hasAdapter = hasAdapter || interfaces.contains(kAdapter);
+            const QVariantMap device = interfaces.value(kDevice);
+            if (device.value(kAddress).toString() == address &&
+                device.value(kPaired).toBool())
+                return;
+        }
+        if (hasAdapter)
+            confirmed();
+    });
 }
 
 bool BluezLink::hasOtherListener(const QString &device) const
@@ -160,14 +186,22 @@ bool BluezLink::hasOtherListener(const QString &device) const
 void BluezLink::onInterfacesAdded(const QDBusObjectPath &path,
                                   const BluezInterfaces &interfaces)
 {
-    addObject(path.path(), interfaces);
+    if (interfaces.contains(kDevice))
+        addObject(path.path(), interfaces);
+    // It is announced before its devices.
+    else if (m_adapter.isEmpty() && interfaces.contains(kAdapter))
+        load();
 }
 
 void BluezLink::onInterfacesRemoved(const QDBusObjectPath &path,
                                     const QStringList &interfaces)
 {
-    if (interfaces.contains(kDevice) && m_devices.remove(path.path()) > 0)
-        emit deviceDisconnected(path.path());
+    if (!interfaces.contains(kDevice) || !m_devices.contains(path.path()))
+        return;
+    const QString address = m_devices.take(path.path())
+                                .value(kAddress).toString();
+    emit deviceDisconnected(path.path());
+    emit maybeUnpaired(address);
 }
 
 void BluezLink::onPropertiesChanged(const QDBusMessage &message)
@@ -188,8 +222,10 @@ void BluezLink::onPropertiesChanged(const QDBusMessage &message)
         return;
     for (auto it = changed.cbegin(); it != changed.cend(); ++it)
         device->insert(it.key(), it.value());
-    if (changed.value(QStringLiteral("Paired")).toBool())
+    if (changed.value(kPaired).toBool())
         emit devicePaired(message.path());
+    else if (changed.contains(kPaired))
+        emit maybeUnpaired(address(message.path()));
     if (!changed.contains(kConnected))
         return;
     if (changed.value(kConnected).toBool())
@@ -205,6 +241,8 @@ void BluezLink::addObject(const QString &path,
         m_devices.insert(path, interfaces.value(kDevice));
         if (m_devices.value(path).value(kConnected).toBool())
             emit deviceConnected(path);
+        if (!isPaired(path))
+            emit maybeUnpaired(address(path));
     }
     if (m_adapter.isEmpty() && interfaces.contains(kAdapter) &&
         interfaces.contains(kGattManager) &&

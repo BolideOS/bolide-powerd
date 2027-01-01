@@ -39,7 +39,10 @@ public:
 
     // Of a device known to BlueZ, by its object path.
     QString address(const QString &device) const;
-    QStringList pairedAddresses() const;
+    bool isPaired(const QString &device) const;
+    // Asks BlueZ and goes on only if it has an adapter and no such pairing.
+    void confirmUnpaired(const QString &address,
+                         std::function<void()> confirmed);
     // Whether a device other than this one is connected and could have
     // subscribed to our values: BlueZ sends them to everyone who did.
     // Headphones and heart rate straps do not, but anything can say that it is
@@ -56,6 +59,8 @@ signals:
     void deviceDisconnected(const QString &device);
     // The user has just confirmed its code.
     void devicePaired(const QString &device);
+    // It is gone or not paired, which also happens while BlueZ starts or ends.
+    void maybeUnpaired(const QString &address);
     // BlueZ left, or refused the services.
     void failed();
 
@@ -69,6 +74,7 @@ private slots:
 private:
     using Handler = std::function<void(const QDBusMessage &reply)>;
 
+    void load();
     void addObject(const QString &path, const BluezInterfaces &interfaces);
     void set(const QString &property, bool on, std::function<void()> next);
     void setPairable(bool on, std::function<void()> next);

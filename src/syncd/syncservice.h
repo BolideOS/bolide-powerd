@@ -64,6 +64,8 @@ private:
     using Receiver = std::function<void(const QJsonObject &message)>;
 
     void onReady();
+    bool expectsPhone() const;
+    void onMaybeUnpaired(const QString &address);
     void attach(GattCharacteristic *characteristic, const QString &channel,
                 Receiver receive);
     bool accept(const GattCharacteristic::Request &request);

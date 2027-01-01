@@ -90,6 +90,8 @@ SyncService::SyncService(const QDBusConnection &systemBus,
     connect(&m_microcore, &MicrocoreChannel::acknowledged,
             this, [this] { m_healthConfirmed = true; });
     connect(&m_bluez, &BluezLink::devicePaired, this, &SyncService::onPaired);
+    connect(&m_bluez, &BluezLink::maybeUnpaired,
+            this, &SyncService::onMaybeUnpaired);
     connect(&m_bluez, &BluezLink::ready, this, &SyncService::onReady);
     connect(&m_bluez, &BluezLink::deviceDisconnected,
             this, &SyncService::onDisconnected);
@@ -134,16 +136,7 @@ void SyncService::start(const PowerdClient::Terms &terms)
 
 void SyncService::onReady()
 {
-    const QStringList paired = m_bluez.pairedAddresses();
-    QStringList unpaired;
-    for (const QString &phone : m_state.phones()) {
-        if (!paired.contains(phone))
-            unpaired.append(phone);
-    }
-    m_state.forgetPhones(unpaired);
-    // Bluetooth came on for something else, and there is no phone to expect.
-    if (m_terms.reason == QLatin1String("bluetooth") &&
-        m_state.phones().isEmpty())
+    if (!expectsPhone())
         finish(QStringLiteral("no_phone"));
     // Only someone at the watch can have a new phone to pair, and powerd lets it.
     // Bluetooth that is on for other things keeps its setting: headphones need
@@ -155,6 +148,25 @@ void SyncService::onReady()
     else
         m_bluez.publish(m_terms.opened ? BluezLink::Pairing::Off
                                        : BluezLink::Pairing::Keep);
+}
+
+bool SyncService::expectsPhone() const
+{
+    // Bluetooth may have come on for something else.
+    return m_terms.reason != QLatin1String("bluetooth") ||
+        !m_state.phones().isEmpty();
+}
+
+void SyncService::onMaybeUnpaired(const QString &address)
+{
+    if (!m_state.phones().contains(address))
+        return;
+    m_bluez.confirmUnpaired(address, [this, address] {
+        qInfo() << "Sync: forgot a phone that is no longer paired";
+        m_state.forgetPhone(address);
+        if (!expectsPhone())
+            finish(QStringLiteral("no_phone"));
+    });
 }
 
 void SyncService::attach(GattCharacteristic *characteristic,
@@ -184,7 +196,10 @@ bool SyncService::accept(const GattCharacteristic::Request &request)
     if (m_finished || !m_tracker)
         return false;
     const QString address = m_bluez.address(request.device);
-    if (m_newPhones.contains(request.device))
+    // One forgotten by mistake has its pairing still, and does not pair again.
+    if (m_newPhones.contains(request.device) ||
+        (isPairing() && m_state.wasForgotten(address) &&
+         m_bluez.isPaired(request.device)))
         m_state.addPhone(address);
     if (!m_state.phones().contains(address)) {
         qWarning() << "Sync: refused a phone that was not paired for this";

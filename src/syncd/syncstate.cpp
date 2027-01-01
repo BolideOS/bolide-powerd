@@ -14,6 +14,7 @@ namespace {
 const QString kDigests = QStringLiteral("digests");
 const QString kChannels = QStringLiteral("channels");
 const QString kPhones = QStringLiteral("phones");
+const QString kForgotten = QStringLiteral("forgotten");
 
 } // namespace
 
@@ -26,6 +27,8 @@ SyncState::SyncState(const QString &path)
         m_channels.insert(channel.toString());
     for (const QJsonValue &phone : root.value(kPhones).toArray())
         m_phones.append(phone.toString());
+    for (const QJsonValue &phone : root.value(kForgotten).toArray())
+        m_forgotten.append(phone.toString());
 }
 
 bool SyncState::setDigest(const QString &set, const QString &digest)
@@ -42,6 +45,7 @@ void SyncState::addPhone(const QString &address)
     if (address.isEmpty() || m_phones.contains(address))
         return;
     m_phones.append(address);
+    m_forgotten.removeAll(address);
     save();
 }
 
@@ -54,13 +58,11 @@ bool SyncState::noteCompleted(const QString &channel)
     return true;
 }
 
-void SyncState::forgetPhones(const QStringList &addresses)
+void SyncState::forgetPhone(const QString &address)
 {
-    bool changed = false;
-    for (const QString &address : addresses)
-        changed = m_phones.removeAll(address) > 0 || changed;
-    if (!changed)
+    if (m_phones.removeAll(address) == 0)
         return;
+    m_forgotten.append(address);
     // The next phone may have other apps.
     if (m_phones.isEmpty())
         m_channels.clear();
@@ -72,5 +74,6 @@ bool SyncState::save() const
     return PrivateFile::write(m_path, QJsonDocument(QJsonObject{
         {kDigests, m_digests},
         {kChannels, QJsonArray::fromStringList(m_channels.values())},
-        {kPhones, QJsonArray::fromStringList(m_phones)}}));
+        {kPhones, QJsonArray::fromStringList(m_phones)},
+        {kForgotten, QJsonArray::fromStringList(m_forgotten)}}));
 }

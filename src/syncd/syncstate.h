@@ -29,7 +29,11 @@ public:
     void addPhone(const QString &address);
     // Whether that is a new one.
     bool noteCompleted(const QString &channel);
-    void forgetPhones(const QStringList &addresses);
+    void forgetPhone(const QString &address);
+    bool wasForgotten(const QString &address) const
+    {
+        return m_forgotten.contains(address);
+    }
 
 private:
     bool save() const;
@@ -38,6 +42,7 @@ private:
     QJsonObject m_digests;
     QSet<QString> m_channels;
     QStringList m_phones;
+    QStringList m_forgotten;
 };
 
 #endif // SYNCSTATE_H
