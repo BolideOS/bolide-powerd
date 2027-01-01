@@ -403,8 +403,15 @@ bool HealthStore::createTables()
         ok &= exec("ALTER TABLE phone_unsent ADD COLUMN after_id "
                    "TEXT NOT NULL DEFAULT ''");
     }
-    ok &= findCompleteSteps();
-    ok &= exec("DROP TABLE IF EXISTS sync_backfill");
+    // Only versions before phone_unsent make this table. One that ran after us
+    // did not note what it stored or pruned, so everything goes out once
+    // more. findCompleteSteps() drops the table.
+    const bool olderVersionRan = columnExists(
+        QStringLiteral("sync_backfill"), QStringLiteral("category"));
+    if (olderVersionRan)
+        ok &= exec("UPDATE phone_unsent SET from_ms=0, after_id='', "
+                   "late_ms=9223372036854775807");
+    ok &= findCompleteSteps(olderVersionRan);
 
     ok &= exec(
         "CREATE TABLE IF NOT EXISTS step_counter_state ("
@@ -436,12 +443,12 @@ bool HealthStore::createTables()
 
 // Earlier versions pruned to the minute and did not note it: the oldest day may
 // be a part of one.
-bool HealthStore::findCompleteSteps()
+bool HealthStore::findCompleteSteps(bool again)
 {
     sqlite3_stmt *stmt = nullptr;
     const QDate today = QDate::currentDate();
     qint64 oldest = 0;
-    bool known = false;
+    qint64 known = 0;
     if (sqlite3_prepare_v2(m_db,
             "SELECT complete_from_ms, (SELECT MIN(ts) FROM health_samples "
             "WHERE metric IN ('steps','steps_superseded') AND ts>=?) "
@@ -452,19 +459,26 @@ bool HealthStore::findCompleteSteps()
     sqlite3_bind_int64(stmt, 1, today.addDays(-366).startOfDay()
                                     .toMSecsSinceEpoch());
     if (sqlite3_step(stmt) == SQLITE_ROW) {
-        known = sqlite3_column_int64(stmt, 0) != 0;
+        known = sqlite3_column_int64(stmt, 0);
         oldest = sqlite3_column_int64(stmt, 1);
     }
     sqlite3_finalize(stmt);
     const QDate day = QDateTime::fromMSecsSinceEpoch(oldest).date();
-    // With the clock behind, wait for the next start.
-    if (known || day > today)
+    if (known != 0 && !again)
         return true;
-    const qint64 from = oldest == 0 ? 1
-        : qMin(day.addDays(1), today).startOfDay().toMSecsSinceEpoch();
+    // With the clock behind, wait for the next start.
+    if (day > today)
+        return true;
+    const qint64 todayMs = today.startOfDay().toMSecsSinceEpoch();
+    const qint64 from = qMax(
+        // One set by a clock that was ahead means nothing.
+        known <= todayMs ? known : 0,
+        oldest == 0 ? 1
+            : qMin(day.addDays(1).startOfDay().toMSecsSinceEpoch(), todayMs));
     return runUpdate(
         "UPDATE phone_unsent SET complete_from_ms=? WHERE category='steps'",
-        [from](sqlite3_stmt *stmt) { sqlite3_bind_int64(stmt, 1, from); });
+        [from](sqlite3_stmt *stmt) { sqlite3_bind_int64(stmt, 1, from); }) &&
+        exec("DROP TABLE IF EXISTS sync_backfill");
 }
 
 // ─── Write ──────────────────────────────────────────────────────────────────
