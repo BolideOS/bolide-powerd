@@ -46,6 +46,8 @@ public:
             openPairing;
         // No new phone can pair any more, whatever the service did.
         std::function<void()> endPairing;
+        // Ends the phone's connection if there still is one, then calls back.
+        std::function<void(std::function<void()> done)> disconnect;
     };
     // Tells whether anything is connected to Bluetooth or looking for it.
     using Probe =
@@ -138,6 +140,7 @@ private:
     bool canGoLive() const { return m_live && whyPaused().isEmpty(); }
     void updateLive();
     void serviceEnded();
+    void letGo();
     void probe(int triesLeft);
     void releaseBluetooth(bool inUse);
     void close();
@@ -161,6 +164,7 @@ private:
     // Tells an answer to this sync from one to an earlier sync.
     quint64 m_serial = 0;
     bool m_serviceRuns = false;
+    bool m_slowToStop = false;
     bool m_failed = false;
     bool m_bluetoothUp = false;
     bool m_opened = false;

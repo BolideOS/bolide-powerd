@@ -32,6 +32,7 @@ set(POWERD_CORE_SOURCES
     phonehealth.cpp
     buscaller.cpp
     pairingwindow.cpp
+    phonedisconnect.cpp
     phonesync.cpp
     mcedisplayadapter.cpp
     mcecompatibilitybridge.cpp
@@ -83,6 +84,7 @@ set(POWERD_CORE_HEADERS
     phonehealth.h
     buscaller.h
     pairingwindow.h
+    phonedisconnect.h
     phonesync.h
     mcedisplayadapter.h
     mcecompatibilitybridge.h

@@ -14,3 +14,5 @@ Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
 Environment="QT_MESSAGE_PATTERN=%%{if-fatal}<2>%%{endif}%%{if-critical}<3>%%{endif}%%{if-warning}<4>%%{endif}%%{if-info}<6>%%{endif}%%{if-debug}<7>%%{endif}%%{message}"
 ExecStart=/usr/bin/bolide-syncd
 NoNewPrivileges=yes
+# powerd waits 30 s, and the phone can connect again as long as this runs.
+TimeoutStopSec=15

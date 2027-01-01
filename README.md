@@ -1322,10 +1322,12 @@ phone until the next sync, and everything else is synced. The sync has a
 Bluetooth requirement of its own
 (`phone-sync`), so Bluetooth goes off afterwards unless the user, a workout or a
 profile wants it. If something else is connected by then, such as headphones, it
-is left to the idle shutdown. That is checked once `bolide-syncd` has let go of
-the phone, up to 3 times if the answer is unclear; then Bluetooth goes off. Only the main process of `bolide-syncd.service`
-may begin a sync, fetch health data or end it; powerd asks the bus and systemd
-who is calling.
+is left to the idle shutdown. That is checked once `bolide-syncd` has ended and
+let go of the phone; if it crashed, powerd disconnects the phones in its
+`state.json` itself. The check is made up to 3 times if the answer is unclear;
+then Bluetooth goes off. Only the main process of `bolide-syncd.service` may
+begin a sync, fetch health data or end it; powerd asks the bus and systemd who is
+calling.
 
 It offers two GATT services through BlueZ, for two independent phone apps:
 
@@ -1360,7 +1362,10 @@ BlueZ sends a value to every connected device that has subscribed, and restores
 subscriptions of paired devices without a word. So no health data is sent, or
 announced, while another device is connected. The exception is headphones and heart
 rate straps that the watch itself has connected to, which the kernel tells. Ones
-that connected by themselves hold health data back until they are gone.
+that connected by themselves hold health data back until they are gone. Known
+limit: an accessory the user paired and that the watch connected to is trusted
+with that. A malicious one could subscribe and read the health data that is sent
+to the phone meanwhile.
 
 A sync ends 2 s after every app that has synced before is done, 20 s after the
 last one when another may still come, after 2 minutes of silence, or after 10

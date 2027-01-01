@@ -42,6 +42,7 @@
 #include "phonehealth.h"
 #include "buscaller.h"
 #include "pairingwindow.h"
+#include "phonedisconnect.h"
 #include "phonesync.h"
 #include "clocksettingswatcher.h"
 #include "displaybrightness.h"
@@ -520,7 +521,14 @@ int main(int argc, char *argv[])
         [&pairing](int seconds, std::function<void()> failed) {
             pairing.open(seconds, std::move(failed));
         },
-        [&pairing] { pairing.close(); }});
+        [&pairing] { pairing.close(); },
+        [home](std::function<void()> done) {
+            disconnectPhones(
+                QDBusConnection::systemBus(),
+                syncPhones(home + QStringLiteral(
+                    "/.local/share/bolide-syncd/state.json")),
+                std::move(done));
+        }});
     phoneSync.setProbe([&app](std::function<void(HelperProbe::Activity)> report) {
         HelperProbe::run(
             &app, QStringLiteral("/usr/libexec/bolide-bluetooth-activity"),
