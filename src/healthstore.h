@@ -136,21 +136,20 @@ public:
     // ─── What the phone may not have yet ─────────────────────────────────
 
     // Everything of a category ("hr", "steps" or "workout_sessions") from
-    // fromMs on. Each write notes its oldest row in the same transaction and
-    // raises the revision, so an acknowledgement settles only what was there
-    // when the phone was answered.
+    // fromMs on; of the workouts stored at fromMs only those after afterId.
+    // Each write notes its oldest row in the same transaction. Those notes are
+    // kept apart until the next unsent(), so that a write in the middle of a
+    // sync neither gets lost nor undoes what the phone has acknowledged.
     static constexpr qint64 kAllSent = std::numeric_limits<qint64>::max();
     struct Unsent {
         qint64 fromMs = kAllSent;
-        qint64 revision = -1;
+        QString afterId;
     };
-    Unsent unsent(const QString &category) const;
+    // False when the database cannot be used.
+    bool unsent(const QString &category, Unsent &unsent);
     bool noteUnsent(const QString &category, qint64 fromMs);
-    // The phone has everything before nextMs, so that is its mark as far as we
-    // know. No effect if something was
-    // noted since `revision`.
-    bool settleUnsent(const QString &category, qint64 revision,
-                      qint64 nextMs);
+    // The phone has everything that unsent() gave before this.
+    bool settleUnsent(const QString &category, const Unsent &next);
     // In another time zone than before the days have other totals: all of them
     // are unsent again.
     bool noteStepsZone(const QString &zone);
@@ -181,9 +180,10 @@ public:
 
 private:
     bool createTables();
+    bool findCompleteSteps();
     bool noteUnsentSamples(const QVector<Sample> &samples);
-    bool updateUnsent(const char *sql,
-                      const std::function<void(sqlite3_stmt *)> &bind);
+    bool runUpdate(const char *sql,
+                   const std::function<void(sqlite3_stmt *)> &bind);
     bool columnExists(const QString &table, const QString &column) const;
     bool writeSamplesInternal(const QVector<Sample> &samples,
                               const StepCounterState *state,

@@ -1286,18 +1286,23 @@ phone may not have although its mark is past them (stored late, corrected, or
 imported) come along: every write to heart rate, steps or finished workouts
 notes its oldest row in `phone_unsent` within the same transaction. An ACK that
 echoes `category`, `range_id`, `to_ms` and `checksum` of the last reply settles
-that note, unless something was written since the reply, and becomes the mark
+that note and becomes the mark
 that is used when `since` lies in the future. Without the ACK the
 data is sent again.
 
 A reply stays below 64 KB. One that is full ends at its last item and has
 `has_more` true: there is more, and the phone asks again from its `to_ms`.
-Otherwise `has_more` is false. `data_hr` has one sample per millisecond, in order.
+Otherwise `has_more` is false. `data_hr` has one reading for a timestamp (in milliseconds), in order: of several
+stored for the same one the last counts, on the watch and on the phone.
 Every entry of `data_steps` is the complete total of that local day so far, 0
-included, and replaces what the phone had. After a change of the time zone all
+included, and replaces what the phone had. A day that pruning may have cut is never
+sent; after an update from a version that did not note this, that is the oldest
+one. After a change of the time zone all
 days are sent again. Workouts go out in the order they were stored, oldest first;
-where several stored at once do not fit one reply, the watch remembers the last id
-and `to_ms` moves on by a millisecond.
+where several stored at once do not fit one reply, `to_ms` moves on by a
+millisecond. The watch keeps the time and id of the last acknowledged one in the
+database, so new workouts and restarts do not send it back. What is written behind
+that place is noted separately and goes out next.
 
 ## Phone sync
 
