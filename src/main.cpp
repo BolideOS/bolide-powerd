@@ -410,12 +410,6 @@ int main(int argc, char *argv[])
                        << "updated health settings";
         }
     });
-    QObject::connect(&radioController,
-                     &RadioController::syncWindowChanged,
-                     &userLifecycle,
-                     [&](bool active) {
-        userLifecycle.setDemand(QStringLiteral("sync"), active);
-    });
     auto updateLifecycleSubsystemDemands = [&]() {
         const bool bluetooth =
             subsystems.isActive(QStringLiteral("bluetooth"));
@@ -532,6 +526,19 @@ int main(int argc, char *argv[])
                      [&radioController] {
         radioController.bleIdle().activityMayHaveChanged();
     });
+    // Either kind of sync keeps the user's session up: notifications go to it.
+    bool radioSyncWindow = false;
+    const auto updateSyncDemand = [&] {
+        userLifecycle.setDemand(QStringLiteral("sync"),
+                                radioSyncWindow || phoneSync.active());
+    };
+    QObject::connect(&radioController, &RadioController::syncWindowChanged,
+                     &userLifecycle, [&](bool active) {
+        radioSyncWindow = active;
+        updateSyncDemand();
+    });
+    QObject::connect(&phoneSync, &PhoneSync::changed,
+                     &userLifecycle, updateSyncDemand);
     PhoneHealth phoneHealth(&healthStore);
 
     // A radio the user switched on does not stay on for good: with nothing
@@ -561,14 +568,10 @@ int main(int argc, char *argv[])
     // through the idle shutdown above.
     RadioSyncScheduler radioSync(
         configDir + QLatin1String("/radio-sync.json"), &app);
-    radioSync.setStarter([&radioController, &phoneSync, &profileManager](
-                             const QString &radio) {
-        if (radio != QLatin1String("bluetooth"))
-            return radioController.startScheduledSync(radio);
-        // Week mode stops the user's session, which most of a sync is for.
-        return profileManager.activeProfileId() == QLatin1String("week")
-            ? QStringLiteral("week_mode")
-            : phoneSync.request(QStringLiteral("scheduled"));
+    radioSync.setStarter([&radioController, &phoneSync](const QString &radio) {
+        return radio == QLatin1String("bluetooth")
+            ? phoneSync.request(QStringLiteral("scheduled"))
+            : radioController.startScheduledSync(radio);
     });
     radioSync.start();
 

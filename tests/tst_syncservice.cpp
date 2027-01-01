@@ -206,7 +206,10 @@ public:
     {
         const QVariantList arguments = message.arguments();
         calls << message.member();
-        if (message.member() == refused) {
+        if (absent) {
+            bus.send(message.createErrorReply(QDBusError::ServiceUnknown,
+                                              QString()));
+        } else if (message.member() == refused) {
             bus.send(message.createErrorReply(QStringLiteral("x.Failed"),
                                               QString()));
         } else if (message.member() == QLatin1String("Notify")) {
@@ -258,6 +261,7 @@ public:
     QList<Entry> entries;
     QStringList calls;
     QString refused;
+    bool absent = false;
     // The user dismisses this one while it is being replaced.
     uint dismissing = 0;
 
@@ -322,6 +326,8 @@ private slots:
     void testNotificationsFollowTheSnapshot();
     void testDismissedStayAway();
     void testDismissedWhileReplaced();
+    void testNotificationsWaitForTheSession();
+    void testWithoutASessionTheRestIsSynced();
     void testNotificationLimits();
     void testNotificationFailureIsReported();
 
@@ -781,6 +787,50 @@ void TestSyncService::testDismissedWhileReplaced()
     m_lipstick->dismissing = m_lipstick->entries.first().id;
     QVERIFY(showSnapshot({item("a", QStringLiteral("A2"))}));
     QCOMPARE(m_lipstick->titles(), QStringList{QStringLiteral("A2")});
+}
+
+void TestSyncService::testNotificationsWaitForTheSession()
+{
+    const QJsonArray items{item("a", QStringLiteral("A"))};
+    // No session bus yet, and lipstick comes up later still.
+    m_sink.reset(new NotificationSink(QDBusConnection(QStringLiteral("none")),
+                                      m_dir->filePath("seen.json")));
+    m_lipstick->absent = true;
+    QTimer::singleShot(300, this, [this] { m_lipstick->absent = false; });
+    QVERIFY(showSnapshot(items));
+    QCOMPARE(m_lipstick->titles(), QStringList{QStringLiteral("A")});
+}
+
+void TestSyncService::testWithoutASessionTheRestIsSynced()
+{
+    class AcceptingSink : public SnapshotSink
+    {
+    public:
+        void replace(const QJsonArray &, Done done) override { done(true); }
+    } calendar;
+    m_lipstick->absent = true;
+    m_sink->setPatience(0);
+    start(QStringLiteral("scheduled"));
+    m_service->link().setSink(QStringLiteral("calendar"), &calendar);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    const auto answer = [this](const char *message) {
+        m_heard.remove("b003");
+        say("b002", json(message));
+        return QTest::qWaitFor([&] { return m_heard.contains("b003"); })
+            ? m_heard.value("b003").last() : QJsonObject();
+    };
+    answer("{'type':'hello','v':1}");
+    QCOMPARE(answer("{'type':'notifications','digest':'n','items':[]}")
+                 .value(QStringLiteral("error")).toString(),
+             QStringLiteral("store_failed"));
+    QVERIFY(answer("{'type':'calendar','digest':'c','items':[]}")
+                .value(QStringLiteral("ok")).toBool());
+    say("a002", json("{'type':'request_data','category':'hr'}"));
+    QTRY_COMPARE(m_heard.value("a003").size(), 1);
+    // The phone sends what has no digest again.
+    QCOMPARE(answer("{'type':'hello','v':1}")
+                 .value(QStringLiteral("digests")).toObject(),
+             (QJsonObject{{QStringLiteral("calendar"), QStringLiteral("c")}}));
 }
 
 void TestSyncService::testNotificationLimits()

@@ -4,6 +4,7 @@
 #include "phonesync.h"
 #include "radiocontroller.h"
 #include "subsystemcontroller.h"
+#include "userlifecyclecontroller.h"
 
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -80,6 +81,8 @@ private slots:
     void testWifiSyncWindowIsLeftAlone();
     void testWakeLockLastsForTheSync();
     void testResultIsKept();
+    void testScheduleInWeek_data();
+    void testScheduleInWeek();
 
 private:
     void create();
@@ -405,6 +408,111 @@ void TestPhoneSync::testWakeLockLastsForTheSync()
     QVERIFY(!m_sync->active());
     QVERIFY(written("wake_unlock").startsWith(
         QStringLiteral("bolide_phone_sync")));
+}
+
+void TestPhoneSync::testScheduleInWeek_data()
+{
+    QTest::addColumn<QString>("session");
+    QTest::addColumn<bool>("otherLease");
+    QTest::addColumn<QString>("ending");
+    QTest::newRow("running") << "running" << false << "synced";
+    QTest::newRow("stopped") << "stopped" << false << "synced";
+    QTest::newRow("being stopped") << "stopping" << false << "synced";
+    QTest::newRow("another lease") << "stopped" << true << "synced";
+    QTest::newRow("no phone") << "stopped" << false << "no_phone";
+    QTest::newRow("service dies") << "stopped" << false << "crash";
+    QTest::newRow("no Bluetooth") << "stopped" << false << "broken";
+}
+
+void TestPhoneSync::testScheduleInWeek()
+{
+    QFETCH(QString, session);
+    QFETCH(bool, otherLease);
+    QFETCH(QString, ending);
+    const QDir state(m_dir->filePath("lifecycle"));
+    QVERIFY(state.mkpath(QStringLiteral("leases")));
+    const auto write = [&state](const char *name, const QString &text) {
+        QFile file(state.filePath(QLatin1String(name)));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(text.toUtf8());
+    };
+    const auto read = [&state](const char *name) {
+        QFile file(state.filePath(QLatin1String(name)));
+        file.open(QIODevice::ReadOnly);
+        return QString::fromUtf8(file.readAll());
+    };
+    UserLifecycleController lifecycle(state.path());
+    lifecycle.setActiveProfile(QStringLiteral("week"));
+    lifecycle.setAlarmPresent(false);
+    lifecycle.start();
+    const bool running = session == QLatin1String("running");
+    write("mode", running ? QStringLiteral("compat") : QStringLiteral("week"));
+    write("applied", running ? QStringLiteral("unchanged")
+                             : QStringLiteral("off"));
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const QString lease = QStringLiteral(
+        "version=1\nowner=other\nkind=settings\nactive=1\n"
+        "expires_unix=%1\n").arg(now + 60);
+    // A running session is not to be stopped before the sync begins.
+    if (running)
+        write("leases/other.lease", lease);
+    lifecycle.setDisplayState(QStringLiteral("off"));
+    QVERIFY(read("transaction.request").isEmpty());
+    QFile::remove(state.filePath("leases/other.lease"));
+    const QString generation = QStringLiteral("%1-%2-7").arg(now).arg(now + 60);
+    if (session == QLatin1String("stopping"))
+        write("stop.lock", QStringLiteral(
+            "version=1\ngeneration=%1\nmode=week\nphase=stopping\n"
+            "updated_unix=%2\n").arg(generation).arg(now));
+    if (otherLease)
+        write("leases/other.lease", lease);
+
+    const auto demanded = [&lifecycle] {
+        return lifecycle.diagnostics().value(QStringLiteral("demands"))
+            .toObject().value(QStringLiteral("sync")).toBool();
+    };
+    // As main() does.
+    connect(m_sync.get(), &PhoneSync::changed, &lifecycle, [&] {
+        lifecycle.setDemand(QStringLiteral("sync"), m_sync->active());
+    });
+    if (ending == QLatin1String("broken"))
+        m_runner.broken = kBluetooth;
+    QCOMPARE(m_sync->request(QStringLiteral("scheduled")),
+             QStringLiteral("started"));
+    QVERIFY(demanded());
+    lifecycle.evaluateNow();
+    if (session == QLatin1String("stopping")) {
+        QVERIFY(read("stop.cancel").contains(generation));
+        QVERIFY(QFile::remove(state.filePath("stop.lock")));
+    } else if (!running) {
+        const QString request = read("transaction.request");
+        QVERIFY(request.contains(QStringLiteral("operation=compat\n")));
+        QVERIFY(request.contains(QStringLiteral("display=preserve\n")));
+    }
+    // Brought back, with or without timed.
+    write("mode", QStringLiteral("compat"));
+    write("applied", QStringLiteral("unchanged"));
+    QFile::remove(state.filePath("transaction.request"));
+
+    if (ending != QLatin1String("broken")) {
+        QTRY_COMPARE(m_service, QStringList{QStringLiteral("start")});
+        lifecycle.setAlarmPresent(false);
+        lifecycle.evaluateNow();
+        QVERIFY(read("transaction.request").isEmpty());
+        m_sync->begin(kSyncd);
+        if (ending == QLatin1String("crash"))
+            m_serviceEnded();
+        else
+            finish(ending);
+    }
+    QTRY_VERIFY(!m_sync->active());
+    QVERIFY(!demanded());
+    lifecycle.setAlarmPresent(false);
+    lifecycle.evaluateNow();
+    QCOMPARE(read("transaction.request")
+                 .contains(QStringLiteral("operation=week-idle\n")),
+             !otherLease);
+    m_sync->disconnect(&lifecycle);
 }
 
 void TestPhoneSync::testResultIsKept()

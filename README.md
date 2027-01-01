@@ -1300,8 +1300,12 @@ days are sent again. Workouts go out in the order they were stored.
 `bolide-syncd` syncs with the phone over Bluetooth LE. It runs only while a
 sync may happen: powerd starts it once Bluetooth is up, for the schedule, for
 `SyncNow`, or when the user turns Bluetooth on and a phone has synced before.
-Headphones alone never start it, and the schedule pauses in Week mode, which
-stops the user's session. The sync has a Bluetooth requirement of its own
+Headphones alone never start it. The schedule works in every profile. While a
+sync runs, powerd holds the `sync` lifecycle demand, which brings back or keeps
+the user's session with the display as it is; afterwards Week idle returns. The
+notifications need that session: if it is not up within 15 s, they stay on the
+phone until the next sync, and everything else is synced. The sync has a
+Bluetooth requirement of its own
 (`phone-sync`), so Bluetooth goes off afterwards unless the user, a workout or a
 profile wants it. If something else is connected by then, such as headphones, it
 is left to the idle shutdown. Only the `bolide-syncd` that powerd started may

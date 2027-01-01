@@ -14,6 +14,7 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QSharedPointer>
+#include <QTimer>
 
 namespace {
 
@@ -25,6 +26,7 @@ const QString kFingerprintHint = QStringLiteral("x-bolide-fingerprint");
 
 constexpr int kMaxNotifications = 50;
 constexpr int kMaxTextLength = 500;
+constexpr int kRetryMs = 1000;
 
 // Counts the calls a snapshot takes and reports once, when all are answered.
 struct Pending {
@@ -101,8 +103,29 @@ NotificationSink::NotificationSink(const QDBusConnection &session,
 
 void NotificationSink::replace(const QJsonArray &items, Done done)
 {
+    replaceBy(QDeadlineTimer(m_patienceMs), items, done);
+}
+
+void NotificationSink::replaceBy(const QDeadlineTimer &deadline,
+                                 const QJsonArray &items, Done done)
+{
+    if (!m_bus.isConnected()) {
+        // A connection that failed is never tried again under its name.
+        const QString name = QStringLiteral("notifications");
+        QDBusConnection::disconnectFromBus(name);
+        m_bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus,
+                                              name);
+    }
     call(QStringLiteral("GetNotifications"), {kOwner},
-         [this, items, done](const QDBusMessage &reply) {
+         [this, deadline, items, done](const QDBusMessage &reply) {
+        const QDBusError::ErrorType error = QDBusError(reply).type();
+        if ((error == QDBusError::ServiceUnknown ||
+             error == QDBusError::Disconnected) && !deadline.hasExpired()) {
+            QTimer::singleShot(kRetryMs, this, [this, deadline, items, done] {
+                replaceBy(deadline, items, done);
+            });
+            return;
+        }
         ShownMap shown;
         QList<uint> strays;
         if (!readShown(reply, &shown, &strays)) {

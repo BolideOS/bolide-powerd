@@ -9,6 +9,7 @@
 #include "snapshotsink.h"
 
 #include <QDBusConnection>
+#include <QDeadlineTimer>
 #include <QMap>
 #include <QObject>
 #include <QString>
@@ -25,6 +26,9 @@ class QDBusMessage;
 //
 // At most one notification per sync vibrates: the newest one that is new to
 // the watch and not silent on the phone.
+//
+// The user's session may still be starting. It is waited for, but not for
+// longer than the phone waits for an answer.
 class NotificationSink : public QObject, public SnapshotSink
 {
     Q_OBJECT
@@ -34,6 +38,7 @@ public:
                      QObject *parent = nullptr);
 
     void replace(const QJsonArray &items, Done done) override;
+    void setPatience(int ms) { m_patienceMs = ms; }
 
 private:
     struct Notification;
@@ -44,6 +49,8 @@ private:
     // By the phone's id.
     using ShownMap = QMap<QString, Shown>;
 
+    void replaceBy(const QDeadlineTimer &deadline, const QJsonArray &items,
+                   Done done);
     bool readShown(const QDBusMessage &reply, ShownMap *shown,
                    QList<uint> *strays) const;
     void apply(const QJsonArray &items, const ShownMap &shown,
@@ -55,6 +62,7 @@ private:
 
     QDBusConnection m_bus;
     QString m_seenPath;
+    int m_patienceMs = 15000;
 };
 
 #endif // NOTIFICATIONSINK_H
