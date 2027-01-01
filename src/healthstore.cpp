@@ -23,6 +23,13 @@ constexpr int kLegacyBatchMaxRows = 100;
 constexpr int kLegacyReadMaxRows = 500;
 constexpr int kLegacyMaxJsonBytes = 1024 * 1024;
 
+// Of every row that counts in a step day.
+#define FIRST_STEP \
+    "SELECT MIN(ts) FROM (" \
+    "SELECT MIN(ts) AS ts FROM health_samples WHERE metric='steps' " \
+    "UNION ALL " \
+    "SELECT MIN(ts) FROM health_samples WHERE metric='steps_superseded')"
+
 bool legacyKindSupported(const QString &kind)
 {
     static const QSet<QString> kinds = {
@@ -383,35 +390,45 @@ bool HealthStore::createTables()
     // everything that is still here goes out once. `zone` is the time zone the
     // phone's step days were counted in. Step days that begin before
     // `complete_from_ms` may have lost rows to pruning; 0 is not known yet.
+    // `revision` is for versions up to b281dc9, which cannot store anything
+    // without it.
     ok &= exec(
         "CREATE TABLE IF NOT EXISTS phone_unsent ("
         "  category TEXT PRIMARY KEY,"
         "  from_ms INTEGER NOT NULL DEFAULT 0,"
+        "  revision INTEGER NOT NULL DEFAULT 0,"
         "  zone TEXT,"
         "  complete_from_ms INTEGER NOT NULL DEFAULT 0"
         ")");
     ok &= exec(
         "INSERT OR IGNORE INTO phone_unsent (category) "
         "VALUES ('hr'), ('steps'), ('workout_sessions')");
-    if (!columnExists(QStringLiteral("phone_unsent"),
-                      QStringLiteral("late_ms"))) {
-        ok &= exec("ALTER TABLE phone_unsent ADD COLUMN late_ms "
-                   "INTEGER NOT NULL DEFAULT 9223372036854775807");
-    }
-    if (!columnExists(QStringLiteral("phone_unsent"),
-                      QStringLiteral("after_id"))) {
-        ok &= exec("ALTER TABLE phone_unsent ADD COLUMN after_id "
-                   "TEXT NOT NULL DEFAULT ''");
-    }
-    // Only versions before phone_unsent make this table. One that ran after us
-    // did not note what it stored or pruned, so everything goes out once
-    // more. findCompleteSteps() drops the table.
-    const bool olderVersionRan = columnExists(
-        QStringLiteral("sync_backfill"), QStringLiteral("category"));
-    if (olderVersionRan)
-        ok &= exec("UPDATE phone_unsent SET from_ms=0, after_id='', "
-                   "late_ms=9223372036854775807");
-    ok &= findCompleteSteps(olderVersionRan);
+    const auto addColumn = [this, &ok](const char *table, const char *column,
+                                       const char *type) {
+        if (!columnExists(QLatin1String(table), QLatin1String(column)))
+            ok &= exec(QStringLiteral("ALTER TABLE %1 ADD COLUMN %2 %3")
+                           .arg(QLatin1String(table), QLatin1String(column),
+                                QLatin1String(type)).toUtf8().constData());
+    };
+    addColumn("phone_unsent", "revision", "INTEGER NOT NULL DEFAULT 0");
+    addColumn("phone_unsent", "late_ms",
+              "INTEGER NOT NULL DEFAULT 9223372036854775807");
+    addColumn("phone_unsent", "after_id", "TEXT NOT NULL DEFAULT ''");
+    // No step row is older than this unless another version stored it.
+    addColumn("phone_unsent", "first_ms",
+              "INTEGER NOT NULL DEFAULT 9223372036854775807");
+    // Rows another version stored do not have these. The indexes hold only
+    // such rows.
+    addColumn("health_samples", "noted", "INTEGER NOT NULL DEFAULT 0");
+    addColumn("workout_state", "noted_at", "INTEGER");
+    // Not reason enough to stop recording: the next start tries again.
+    if (ok && !takeOver())
+        qWarning() << "HealthStore: cannot take over from another version";
+    ok = ok &&
+        exec("CREATE INDEX IF NOT EXISTS idx_sample_not_noted "
+             "ON health_samples(noted) WHERE noted=0") &&
+        exec("CREATE INDEX IF NOT EXISTS idx_workout_not_noted "
+             "ON workout_state(noted_at) WHERE noted_at IS NOT updated_at");
 
     ok &= exec(
         "CREATE TABLE IF NOT EXISTS step_counter_state ("
@@ -441,17 +458,23 @@ bool HealthStore::createTables()
     return ok;
 }
 
-// Earlier versions pruned to the minute and did not note it: the oldest day may
-// be a part of one.
-bool HealthStore::findCompleteSteps(bool again)
+// Another version may have stored or pruned something since this one last ran,
+// without a note of it that this one understands. Then everything goes out once
+// more: the phone ignores what it has.
+bool HealthStore::takeOver()
 {
-    sqlite3_stmt *stmt = nullptr;
     const QDate today = QDate::currentDate();
-    qint64 oldest = 0;
     qint64 known = 0;
+    qint64 oldest = 0;
+    bool changed = false;
+    sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(m_db,
             "SELECT complete_from_ms, (SELECT MIN(ts) FROM health_samples "
-            "WHERE metric IN ('steps','steps_superseded') AND ts>=?) "
+            "WHERE metric IN ('steps','steps_superseded') AND ts>=?), "
+            "EXISTS(SELECT 1 FROM health_samples WHERE noted=0) OR "
+            "EXISTS(SELECT 1 FROM workout_state "
+            "WHERE noted_at IS NOT updated_at) OR "
+            "(first_ms<9223372036854775807 AND first_ms IS NOT (" FIRST_STEP ")) "
             "FROM phone_unsent WHERE category='steps'",
             -1, &stmt, nullptr) != SQLITE_OK)
         return false;
@@ -461,12 +484,17 @@ bool HealthStore::findCompleteSteps(bool again)
     if (sqlite3_step(stmt) == SQLITE_ROW) {
         known = sqlite3_column_int64(stmt, 0);
         oldest = sqlite3_column_int64(stmt, 1);
+        changed = sqlite3_column_int(stmt, 2) != 0;
     }
     sqlite3_finalize(stmt);
-    const QDate day = QDateTime::fromMSecsSinceEpoch(oldest).date();
-    if (known != 0 && !again)
+    if (known != 0 && !changed)
         return true;
-    // With the clock behind, wait for the next start.
+    if (changed && !exec("UPDATE phone_unsent SET from_ms=0, after_id='', "
+                         "late_ms=9223372036854775807"))
+        return false;
+    // Older versions pruned to the minute: the oldest day may be a part of one.
+    // With the clock behind, that waits for the next start.
+    const QDate day = QDateTime::fromMSecsSinceEpoch(oldest).date();
     if (day > today)
         return true;
     const qint64 todayMs = today.startOfDay().toMSecsSinceEpoch();
@@ -475,10 +503,25 @@ bool HealthStore::findCompleteSteps(bool again)
         known <= todayMs ? known : 0,
         oldest == 0 ? 1
             : qMin(day.addDays(1).startOfDay().toMSecsSinceEpoch(), todayMs));
-    return runUpdate(
-        "UPDATE phone_unsent SET complete_from_ms=? WHERE category='steps'",
-        [from](sqlite3_stmt *stmt) { sqlite3_bind_int64(stmt, 1, from); }) &&
-        exec("DROP TABLE IF EXISTS sync_backfill");
+    const bool ok = exec("BEGIN IMMEDIATE") &&
+        runUpdate("UPDATE phone_unsent SET complete_from_ms=? "
+                  "WHERE category='steps'", [from](sqlite3_stmt *stmt) {
+            sqlite3_bind_int64(stmt, 1, from);
+        }) &&
+        noteFirstStep() &&
+        exec("UPDATE health_samples SET noted=1 WHERE noted=0") &&
+        exec("UPDATE workout_state SET noted_at=updated_at "
+             "WHERE noted_at IS NOT updated_at") &&
+        exec("COMMIT");
+    if (!ok)
+        exec("ROLLBACK");
+    return ok;
+}
+
+bool HealthStore::noteFirstStep()
+{
+    return exec("UPDATE phone_unsent SET first_ms=IFNULL((" FIRST_STEP "),"
+                "9223372036854775807) WHERE category='steps'");
 }
 
 // ─── Write ──────────────────────────────────────────────────────────────────
@@ -589,8 +632,8 @@ bool HealthStore::insertSampleRows(const QVector<Sample> &samples)
     int rc = sqlite3_prepare_v2(m_db,
         "INSERT INTO health_samples "
         "(ts, metric, value, quality, source, source_ts, metadata, "
-        "workout_session_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "workout_session_id, noted) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
         -1, &stmt, nullptr);
     if (rc != SQLITE_OK) {
         qWarning() << "HealthStore: prepare failed:"
@@ -1570,15 +1613,16 @@ bool HealthStore::saveWorkoutState(const QJsonObject &state)
     const int rc = sqlite3_prepare_v2(m_db,
         "INSERT INTO workout_state "
         "(session_id, active, paused, status, workout_type, profile_id, "
-        "previous_profile_id, start_ts, last_heartbeat, updated_at, state_json) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "previous_profile_id, start_ts, last_heartbeat, updated_at, state_json, "
+        "noted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?10) "
         "ON CONFLICT(session_id) DO UPDATE SET "
         "active=excluded.active, paused=excluded.paused, "
         "status=excluded.status, workout_type=excluded.workout_type, "
         "profile_id=excluded.profile_id, "
         "previous_profile_id=excluded.previous_profile_id, "
         "start_ts=excluded.start_ts, last_heartbeat=excluded.last_heartbeat, "
-        "updated_at=excluded.updated_at, state_json=excluded.state_json",
+        "updated_at=excluded.updated_at, state_json=excluded.state_json, "
+        "noted_at=excluded.noted_at",
         -1, &stmt, nullptr);
     if (rc != SQLITE_OK)
         return false;
@@ -2614,8 +2658,8 @@ QJsonObject HealthStore::importWorkoutEnvelopeInternal(
     int rc = sqlite3_prepare_v2(m_db,
         "INSERT INTO workout_state "
         "(session_id, active, paused, status, workout_type, profile_id, "
-        "previous_profile_id, start_ts, last_heartbeat, updated_at, state_json) "
-        "VALUES (?, 0, 0, 'completed', ?, ?, NULL, ?, ?, ?, ?)",
+        "previous_profile_id, start_ts, last_heartbeat, updated_at, state_json, "
+        "noted_at) VALUES (?, 0, 0, 'completed', ?, ?, NULL, ?, ?, ?, ?, ?6)",
         -1, &stateStmt, nullptr);
     if (rc != SQLITE_OK) {
         rollback();
@@ -2643,7 +2687,8 @@ QJsonObject HealthStore::importWorkoutEnvelopeInternal(
     rc = sqlite3_prepare_v2(m_db,
         "INSERT INTO health_samples "
         "(ts, metric, value, quality, source, source_ts, metadata, "
-        "workout_session_id) VALUES (?, ?, ?, 0, 'companion_import', ?, ?, ?)",
+        "workout_session_id, noted) "
+        "VALUES (?, ?, ?, 0, 'companion_import', ?, ?, ?, 1)",
         -1, &sampleStmt, nullptr);
     if (rc != SQLITE_OK) {
         rollback();
@@ -4743,10 +4788,11 @@ bool HealthStore::noteUnsent(const QString &category, qint64 fromMs)
 {
     const QByteArray name = category.toUtf8();
     return runUpdate(
-        "UPDATE phone_unsent SET late_ms=MIN(late_ms,?) WHERE category=?", [&](sqlite3_stmt *stmt) {
+        "UPDATE phone_unsent SET late_ms=MIN(late_ms,?) WHERE category=?",
+        [&](sqlite3_stmt *stmt) {
         sqlite3_bind_int64(stmt, 1, fromMs);
         sqlite3_bind_text(stmt, 2, name.constData(), -1, SQLITE_STATIC);
-    });
+    }) && (category != QLatin1String("steps") || noteFirstStep());
 }
 
 bool HealthStore::unsent(const QString &category, Unsent &unsent)
@@ -4824,7 +4870,7 @@ bool HealthStore::pruneOlderThan(int days)
             "WHERE category='steps'", [&](sqlite3_stmt *stmt) {
             bindCutoff(stmt);
             sqlite3_bind_int64(stmt, 2, todayMs);
-        });
+        }) && noteFirstStep();
     ok = ok && runUpdate(
              "DELETE FROM workout_state WHERE active = 0 AND updated_at < ?",
              bindCutoff) &&
