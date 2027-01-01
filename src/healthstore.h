@@ -19,6 +19,8 @@ public:
     explicit HealthStore(const QString &dbPath, QObject *parent = nullptr);
     ~HealthStore();
 
+    // How long samples are kept, to be set before open().
+    void setRetentionDays(int days) { m_retentionDays = days; }
     bool open();
     void close();
     bool isOpen() const { return m_db != nullptr; }
@@ -199,6 +201,7 @@ private:
     QJsonObject importWorkoutV2Envelope(
         const QJsonObject &envelope, const QString &payloadJson);
     QString m_dbPath;
+    int m_retentionDays = 30;
     sqlite3 *m_db;
     friend class TestDBusInterface;
 };

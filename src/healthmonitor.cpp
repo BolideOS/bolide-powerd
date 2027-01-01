@@ -981,6 +981,8 @@ void HealthMonitor::applySettings(const HealthSettings &userSettings)
         activityConfigToJson(m_settings.activity) !=
         activityConfigToJson(settings.activity);
     m_settings = settings;
+    if (m_store)
+        m_store->setRetentionDays(m_settings.retentionDays);
     configureActivityClassifier();
     emit settingsChanged(m_settings);
 
@@ -3407,6 +3409,8 @@ void HealthMonitor::loadSettings()
         qWarning() << "HealthMonitor: Ignoring invalid health settings:" << m_settingsReloadFault;
     }
     m_settings = withProfilePolicy(m_userSettings);
+    if (m_store)
+        m_store->setRetentionDays(m_settings.retentionDays);
     configureActivityClassifier();
 }
 

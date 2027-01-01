@@ -501,9 +501,11 @@ bool HealthStore::takeOver()
                          "late_ms=9223372036854775807"))
         return false;
     qint64 from = known;
-    // Older versions pruned to the minute: the oldest day may be a part of one.
-    if (known == 0 || pruned) {
-        const QDate day = QDateTime::fromMSecsSinceEpoch(oldest).date();
+    const QDate day = QDateTime::fromMSecsSinceEpoch(oldest).date();
+    // Older versions pruned to the minute: the oldest day may be a part of one,
+    // if it is old enough. A day more makes up for changes of the clock.
+    if (pruned || (known == 0 && oldest != 0 &&
+                   day <= today.addDays(1 - m_retentionDays))) {
         // With the clock behind, that waits for the next start.
         if (day > today)
             return true;
@@ -514,6 +516,8 @@ bool HealthStore::takeOver()
             oldest == 0 ? 1
                 : qMin(day.addDays(1).startOfDay().toMSecsSinceEpoch(),
                        todayMs));
+    } else if (known == 0) {
+        from = 1;
     }
     const bool ok = exec("BEGIN IMMEDIATE") &&
         runUpdate("UPDATE phone_unsent SET complete_from_ms=? "

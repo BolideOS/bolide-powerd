@@ -1297,7 +1297,7 @@ stored for the same one the last counts, on the watch and on the phone.
 Every entry of `data_steps` is the complete total of that local day so far, 0
 included, and replaces what the phone had. A day that pruning may have cut is never
 sent; after an update from a version that did not note this, that is the oldest
-one. If any other version of powerd stored or pruned something in between,
+one if it is about as old as the retention period. If any other version of powerd stored or pruned something in between,
 everything that is still there is sent once more. Only if it pruned, the oldest
 step day is left out: older versions could cut it in two. This version marks its own rows
 (`noted`), so a look at the start finds the others; the first start after an
