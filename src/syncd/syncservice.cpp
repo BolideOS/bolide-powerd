@@ -116,10 +116,12 @@ void SyncService::start(const PowerdClient::Terms &terms)
     setBattery(terms.battery);
     m_link.setLive(terms.live);
     m_microcore.setLive(terms.live);
-    // Someone asking for a sync may be setting up another app: wait for it.
+    // Someone asking for a sync may be setting up the other app: wait for it.
     m_tracker = new SessionTracker(
-        isPairing() || m_terms.reason == QLatin1String("manual")
-            ? QSet<QString>() : m_state.channels(), this);
+        isPairing() ? QSet<QString>()
+        : m_terms.reason == QLatin1String("manual")
+            ? QSet<QString>{kLinkChannel, kMicrocoreChannel}
+            : m_state.channels(), this);
     SessionTracker::Timing timing = m_timing;
     if (isPairing()) {
         // powerd says when it is over.

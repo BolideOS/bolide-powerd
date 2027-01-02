@@ -1361,7 +1361,7 @@ again after a connection until the duration is over.
 
 A new phone pairs only after `PairPhone`, which only the user's session may call.
 powerd then starts one timer of 5 minutes that nothing extends. Pairing ends with
-it, 2 s after an app or phone has synced for the first time, with
+it, 3 s after an app or phone has synced for the first time, with
 `CancelPairPhone` (the page was left), in airplane mode, and when `bolide-syncd`
 fails or dies. powerd alone opens and closes BlueZ's `Pairable` for it
 (`PairingWindow`), one step at a time. BlueZ gets the same 5 minutes as
@@ -1393,9 +1393,11 @@ limit: an accessory the user paired and that the watch connected to is trusted
 with that. A malicious one could subscribe and read the health data that is sent
 to the phone meanwhile.
 
-A sync ends 2 s after every app that has synced before is done, 20 s after the
-last one when another may still come, after 2 minutes of silence, or after 10
-minutes; `PairPhone` waits all of its 5 minutes. Its results are `synced`, `incomplete` (an app that began is not done),
+A sync ends 3 s after every app that has synced before is done (for `SyncNow`:
+both apps), 20 s after the last one when another may still come, after 2 minutes
+of silence, or after 10 minutes; `PairPhone` waits all of its 5 minutes. Once an
+app is done, a phone that connects again, or an app that starts over, extends
+nothing until it is done once more; what it began may be cut off. Its results are `synced`, `incomplete` (an app that began is not done),
 `no_phone` and `failed`.
 
 The first app finds the watch by either service UUID, under the watch's host
@@ -1406,7 +1408,7 @@ For the same reason another phone can pair only while the first is away.
 
 An app may cut a transfer and come back to start over. That is no failure as
 long as it finishes then; an incomplete set is dropped, and a notification that
-was shown before does not vibrate again. The log then says `Link: cut off after`
+was shown before does not vibrate again. A warning in the log then says `Link: cut off after`
 with the last message, whether a set was unfinished (the phone stopped sending) and
 whether the watch still owed an answer.
 

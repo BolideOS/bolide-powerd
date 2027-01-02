@@ -6,6 +6,7 @@
 #ifndef SESSIONTRACKER_H
 #define SESSIONTRACKER_H
 
+#include <QDeadlineTimer>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -23,10 +24,11 @@ public:
         // Nobody connects, or an app goes quiet before it is done, as while
         // it receives a long answer.
         int silenceMs = 2 * 60 * 1000;
-        // One app is done and no other has begun; it may be on its way.
+        // From the last time an app was done, for another that may be on its
+        // way. Coming back without getting done does not extend it.
         int afterCompletionMs = 20 * 1000;
         // Everyone is done: let the last answer reach the phone.
-        int settleMs = 2000;
+        int settleMs = 3000;
         int limitMs = 10 * 60 * 1000;
     };
 
@@ -65,6 +67,9 @@ private:
     QSet<QString> m_completed;
     bool m_synced = false;
     bool m_noMore = false;
+    // Everyone is done, and only a new app can keep it from ending.
+    bool m_ending = false;
+    QDeadlineTimer m_wait;
     QTimer m_idle;
     QTimer m_limit;
 };

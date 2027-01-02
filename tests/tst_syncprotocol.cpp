@@ -126,6 +126,9 @@ private slots:
     void testTrackerKeepsWaitingForABusyApp();
     void testTrackerBrokenOff();
     void testTrackerHardLimit();
+    void testTrackerComingBackExtendsNothing_data();
+    void testTrackerComingBackExtendsNothing();
+    void testTrackerLetsANewAppIn();
 
 private:
     QString file(const char *name) const
@@ -701,6 +704,67 @@ void TestSyncProtocol::testTrackerWaitsForTheOther()
     QCOMPARE(finished.count(), 0);
     QTRY_COMPARE_WITH_TIMEOUT(result(finished), QStringLiteral("synced"),
                               1000);
+}
+
+void TestSyncProtocol::testTrackerComingBackExtendsNothing_data()
+{
+    QTest::addColumn<bool>("bothDone");
+    QTest::addColumn<bool>("otherStalls");
+    QTest::addColumn<int>("atLeastMs");
+    QTest::newRow("both are done") << true << false << 100;
+    QTest::newRow("the other never came") << false << false << 300;
+    QTest::newRow("the other went quiet") << false << true << 600;
+}
+
+void TestSyncProtocol::testTrackerComingBackExtendsNothing()
+{
+    QFETCH(bool, bothDone);
+    QFETCH(bool, otherStalls);
+    QFETCH(int, atLeastMs);
+    SessionTracker tracker({kLink, kMicrocore});
+    tracker.setTiming({600, 300, 100, 9000});
+    QSignalSpy finished(&tracker, &SessionTracker::finished);
+    tracker.start();
+    tracker.noteTraffic(kMicrocore);
+    tracker.noteCompleted(kMicrocore);
+    if (bothDone || otherStalls)
+        tracker.noteTraffic(kLink);
+    if (bothDone)
+        tracker.noteCompleted(kLink);
+    QElapsedTimer taken;
+    taken.start();
+    QTimer again;
+    connect(&again, &QTimer::timeout, &tracker, [&] {
+        if (!otherStalls)
+            tracker.noteDisconnection();
+        tracker.noteConnection();
+        tracker.noteTraffic(kMicrocore);
+    });
+    again.start(20);
+    QVERIFY(finished.wait(2000));
+    // Qt's timers may be 5% early.
+    QVERIFY(taken.elapsed() >= atLeastMs * 9 / 10);
+    QVERIFY(taken.elapsed() < atLeastMs + 150);
+    QCOMPARE(finished.first().first().toString(),
+             otherStalls ? QStringLiteral("incomplete")
+                         : QStringLiteral("synced"));
+}
+
+// Only one app is known, and the other one has just been set up.
+void TestSyncProtocol::testTrackerLetsANewAppIn()
+{
+    SessionTracker tracker({kLink});
+    tracker.setTiming({5000, 5000, 50, 9000});
+    QSignalSpy finished(&tracker, &SessionTracker::finished);
+    tracker.start();
+    tracker.noteTraffic(kLink);
+    tracker.noteCompleted(kLink);
+    tracker.noteTraffic(kMicrocore);
+    QTest::qWait(150);
+    QCOMPARE(finished.count(), 0);
+    tracker.noteCompleted(kMicrocore);
+    QVERIFY(finished.wait(1000));
+    QCOMPARE(finished.first().first().toString(), QStringLiteral("synced"));
 }
 
 void TestSyncProtocol::testTrackerKeepsWaitingForABusyApp()

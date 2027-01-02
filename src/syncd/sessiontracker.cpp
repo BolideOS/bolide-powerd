@@ -25,7 +25,9 @@ void SessionTracker::start()
 
 void SessionTracker::noteConnection()
 {
-    restart();
+    // Later only getting done counts: a phone may come back again and again.
+    if (!m_synced)
+        restart();
 }
 
 void SessionTracker::noteDisconnection()
@@ -37,9 +39,12 @@ void SessionTracker::noteDisconnection()
 void SessionTracker::noteTraffic(const QString &channel)
 {
     m_seen.insert(channel);
+    const bool others = !m_completed.contains(m_busy);
     m_busy.insert(channel);
-    // An app that starts over is done only when it says so again.
-    m_completed.remove(channel);
+    if (!m_completed.contains(channel))
+        m_ending = false;
+    else if (others)
+        return;
     restart();
 }
 
@@ -49,6 +54,7 @@ void SessionTracker::noteCompleted(const QString &channel)
     m_busy.remove(channel);
     m_completed.insert(channel);
     m_synced = true;
+    m_wait.setRemainingTime(m_timing.afterCompletionMs);
     restart();
 }
 
@@ -60,16 +66,18 @@ void SessionTracker::expectNoMore()
 
 void SessionTracker::restart()
 {
-    if (!m_limit.isActive())
+    if (!m_limit.isActive() || m_ending)
         return;
-    const QSet<QString> needed = m_expected + m_seen;
-    if (!m_synced || !m_busy.isEmpty())
+    const bool allDone = !m_expected.isEmpty() &&
+        m_completed.contains(m_expected + m_seen);
+    if (!m_synced || !m_completed.contains(m_busy)) {
         m_idle.start(m_timing.silenceMs);
-    else if (m_noMore ||
-             (!m_expected.isEmpty() && m_completed.contains(needed)))
+    } else if (m_busy.isEmpty() && (m_noMore || allDone)) {
+        m_ending = allDone;
         m_idle.start(m_timing.settleMs);
-    else
-        m_idle.start(m_timing.afterCompletionMs);
+    } else {
+        m_idle.start(static_cast<int>(m_wait.remainingTime()));
+    }
 }
 
 void SessionTracker::finish()

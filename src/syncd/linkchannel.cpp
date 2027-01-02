@@ -16,6 +16,8 @@ constexpr int kVersion = 1;
 // A message has at most 64 KB, so this bounds a set to 4 MB.
 constexpr int kMaxPages = 64;
 constexpr int kMaxItems = 5000;
+// The phone waits 20 s for the answer.
+constexpr int kSlowStoreMs = 5000;
 
 const QString kType = QStringLiteral("type");
 const QString kVersionKey = QStringLiteral("v");
@@ -52,8 +54,8 @@ void LinkChannel::reset()
 {
     // Who was waiting for whom, should a sync end half way.
     if (!m_last.isEmpty() && m_last != kSyncComplete)
-        qInfo() << "Link: cut off after" << m_last << "set unfinished:"
-                << !m_incoming.isEmpty() << "answer due:" << m_working;
+        qWarning() << "Link: cut off after" << m_last << "set unfinished:"
+                   << !m_incoming.isEmpty() << "answer due:" << m_working;
     m_last.clear();
     ++m_session;
     m_greeted = false;
@@ -171,8 +173,11 @@ void LinkChannel::store(const QString &set, const Incoming &incoming)
         incoming.items, [this, set, digest, session, count, taken](bool ok) {
         m_working = false;
         ok = ok && m_state->setDigest(set, digest);
-        qInfo() << "Link:" << set << "items" << count << "stored" << ok
-                << "in ms" << taken.elapsed();
+        // Warnings are what the watch's journal keeps.
+        const qint64 ms = taken.elapsed();
+        (ok && ms <= kSlowStoreMs ? qInfo() : qWarning())
+            << "Link:" << set << "items" << count << "stored" << ok
+            << "in ms" << ms;
         if (session == m_session)
             sendAck(set, digest,
                     ok ? QString() : QStringLiteral("store_failed"));
