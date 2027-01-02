@@ -34,8 +34,7 @@ struct Pull {
 // Only records of complete minutes inside [fromSec, toSec) are kept.
 //   act   -> "steps" samples (minutes with steps), calories/distance in metadata
 //   hr    -> "hr" samples (bpm 30..220 is quality 0, the MCU quality is kept)
-//   sleep -> "mcu_sleep" samples, the raw per-minute state (its meaning is
-//            not decoded, so nothing reads it yet)
+//   sleep -> "mcu_sleep" samples, the raw per-minute state (see SleepNights)
 Pull parsePull(const QByteArray &output, const QString &kind,
                qint64 fromSec, qint64 toSec);
 

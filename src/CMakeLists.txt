@@ -28,6 +28,7 @@ set(POWERD_CORE_SOURCES
     automationengine.cpp
     activityclassifier.cpp
     healthstore.cpp
+    sleepnights.cpp
     bandstepsimport.cpp
     mcuhistorysync.cpp
     healthmonitor.cpp
@@ -82,6 +83,7 @@ set(POWERD_CORE_HEADERS
     automationengine.h
     activityclassifier.h
     healthstore.h
+    sleepnights.h
     bandstepsimport.h
     mcuhistorysync.h
     healthmonitor.h

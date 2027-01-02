@@ -265,9 +265,17 @@ accelerometry
 The candidate supports only coarse future trends or prompts and does not claim
 sleep stages.
 
-`GetHealthSummary`'s `sleep` block reflects that honesty constraint. When an
-imported `sleep_session` record exists for the day it is used verbatim
-(`source: "legacy_import"`). Otherwise powerd looks at the last ~20 hours of
+The sensor hub of a watch with `McuHistorySync` is a better witness: it scores
+each minute from motion and pulse by itself, also while Linux is off in BAND
+mode. `SleepNights` turns those minutes into one `sleep_session` record per
+night: sleep with less than 90 minutes awake in between is one night, and less
+than three hours asleep is not a night. The hub tells light from deep sleep and
+has no REM state, so `rem_minutes` stays `0`. The records are kept as long as
+the samples and are read like imported ones.
+
+`GetHealthSummary`'s `sleep` block reflects that honesty constraint. When a
+`sleep_session` record exists for the day it is used verbatim
+(`source: "sensor_hub"` or `"legacy_import"`). Otherwise powerd looks at the last ~20 hours of
 its own `movement` samples (the same still/active classification from the
 HR-wake movement burst above) inside a generous 21:00-11:00 local "night
 window", and reports the best-scoring run of mostly-still slots

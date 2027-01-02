@@ -2,9 +2,11 @@
 
 #include "mcuhistorysync.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QFile>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
 
@@ -36,6 +38,35 @@ double stepsTotal(const HealthStore &store, qint64 fromSec, qint64 toSec)
 {
     return sumValues(store.querySamples(
         QStringLiteral("steps"), fromSec * 1000, toSec * 1000, 10000));
+}
+
+// Seconds of a local time on the day `daysAgo` days back.
+qint64 localSec(int daysAgo, int hour, int minute = 0)
+{
+    return QDateTime(QDate::currentDate().addDays(-daysAgo),
+                     QTime(hour, minute)).toSecsSinceEpoch();
+}
+
+QVector<HealthStore::Sample> sleepMinutes(qint64 fromSec, qint64 toSec,
+                                          int state)
+{
+    QVector<HealthStore::Sample> samples;
+    for (qint64 ts = fromSec; ts < toSec; ts += 60)
+        samples.append(sample(ts, "mcu_sleep", state, "mcu_hist"));
+    return samples;
+}
+
+bool importSleep(HealthStore *store, const QVector<HealthStore::Sample> &part)
+{
+    return store->importMcuRange(QStringLiteral("sleep"), part.first().ts,
+                                 part.last().ts + 60000, part).ok;
+}
+
+QJsonArray nights(const HealthStore &store)
+{
+    return store.importedHealthRecords(
+        QStringLiteral("sleep_session"), 0, 100)
+        .value(QStringLiteral("records")).toArray();
 }
 
 } // namespace
@@ -279,6 +310,96 @@ private slots:
         QCOMPARE(store.syncWatermark(QStringLiteral("mcu_act")), qint64(0));
         // A failure backs off instead of hammering the MCU.
         QVERIFY(!sync.requestSync(QStringLiteral("retry")));
+    }
+
+    void theMinutesOfANightBecomeOneSleepRecord()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        HealthStore store(dir.filePath(QStringLiteral("health.db")));
+        QVERIFY(store.open());
+
+        // A nap is not a night.
+        QVERIFY(importSleep(&store, sleepMinutes(
+            localSec(1, 14), localSec(1, 15, 30), 1)));
+        QVERIFY(nights(store).isEmpty());
+
+        // Asleep from 20:00, and pulled before midnight for the first time.
+        QVector<HealthStore::Sample> hr;
+        for (qint64 ts = localSec(1, 20); ts < localSec(0, 5); ts += 120)
+            hr.append(sample(ts, "hr", ts < localSec(0, 1) ? 60 : 50,
+                             "mcu_hist"));
+        QVERIFY(store.importMcuRange(QStringLiteral("hr"), hr.first().ts,
+                                     hr.last().ts + 60000, hr).ok);
+        QVERIFY(importSleep(&store, sleepMinutes(
+            localSec(1, 20), localSec(1, 23, 30), 1)));
+        QCOMPARE(nights(store).size(), 1);
+
+        // Deep sleep, 40 minutes awake, and light sleep until 05:00.
+        QVector<HealthStore::Sample> rest = sleepMinutes(
+            localSec(1, 23, 30), localSec(0, 1), 2);
+        rest += sleepMinutes(localSec(0, 1), localSec(0, 1, 40), 0);
+        rest += sleepMinutes(localSec(0, 1, 40), localSec(0, 5), 1);
+        rest += sleepMinutes(localSec(0, 5), localSec(0, 5, 30), 0);
+        QVERIFY(importSleep(&store, rest));
+
+        const QJsonArray records = nights(store);
+        QCOMPARE(records.size(), 1);
+        const QJsonObject record = records.first().toObject();
+        const QJsonObject night =
+            record.value(QStringLiteral("payload")).toObject();
+        // Fitness rejects a record whose hash does not match.
+        QCOMPARE(record.value(QStringLiteral("payload_hash")).toString(),
+                 QString::fromLatin1(QCryptographicHash::hash(
+                     QJsonDocument(night).toJson(QJsonDocument::Compact),
+                     QCryptographicHash::Sha256).toHex()));
+        const auto number = [&night](const char *key) {
+            return night.value(QLatin1String(key)).toVariant().toLongLong();
+        };
+        QCOMPARE(number("start_time"), localSec(1, 20));
+        QCOMPARE(number("end_time"), localSec(0, 5));
+        QCOMPARE(number("light_minutes"), qint64(210 + 200));
+        QCOMPARE(number("deep_minutes"), qint64(90));
+        QCOMPARE(number("awake_minutes"), qint64(40));
+        QCOMPARE(number("duration_minutes"), qint64(500));
+        QCOMPARE(number("overnight_resting_hr"), qint64(50));
+        QVector<int> stages;
+        for (const QJsonValue &change :
+                 night.value(QStringLiteral("stage_timeline")).toArray())
+            stages.append(
+                change.toObject().value(QStringLiteral("stage")).toInt());
+        QCOMPARE(stages, (QVector<int>{1, 2, 0, 1}));
+
+        const QJsonObject summary = store.dailyHealthSummary(
+            localSec(0, 0) * 1000, localSec(0, 8) * 1000,
+            localSec(0, 8) * 1000)
+            .value(QStringLiteral("sleep")).toObject();
+        QCOMPARE(summary.value(QStringLiteral("source")).toString(),
+                 QStringLiteral("sensor_hub"));
+        QCOMPARE(summary.value(QStringLiteral("deep_minutes")).toInt(), 90);
+    }
+
+    void nightsAreMadeOfOlderMinutesAndGoWithThem()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        HealthStore store(dir.filePath(QStringLiteral("health.db")));
+        QVERIFY(store.open());
+        // As an earlier powerd left them: minutes without nights.
+        QVERIFY(store.writeSamples(
+            sleepMinutes(localSec(5, 1), localSec(5, 7), 1)));
+        QVERIFY(store.writeSamples(
+            sleepMinutes(localSec(2, 1), localSec(2, 6), 2)));
+        QVERIFY(nights(store).isEmpty());
+        store.close();
+        QVERIFY(store.open());
+        QCOMPARE(nights(store).size(), 2);
+
+        QVERIFY(store.pruneOlderThan(3));
+        QCOMPARE(nights(store).size(), 1);
+        QCOMPARE(nights(store).first().toObject()
+                     .value(QStringLiteral("payload")).toObject()
+                     .value(QStringLiteral("deep_minutes")).toInt(), 300);
     }
 
     void aSwitchedOffKindIsSkippedForGood()

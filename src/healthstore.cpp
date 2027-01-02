@@ -1,4 +1,5 @@
 #include "healthstore.h"
+#include "sleepnights.h"
 #include "workoutsummary.h"
 #include <QDebug>
 #include <QFileInfo>
@@ -10,6 +11,7 @@
 #include <QtMath>
 #include <climits>
 #include <functional>
+#include <limits>
 
 constexpr int HealthStore::MAX_WORKOUT_READ_RESULTS;
 constexpr int HealthStore::MAX_WORKOUT_SAMPLE_PAGE_RESULTS;
@@ -187,6 +189,9 @@ bool HealthStore::open()
         close();
         return false;
     }
+    // Minutes that were recorded before nights were made of them.
+    if (!storeFirstSleepNights())
+        qWarning() << "HealthStore: Could not store the nights slept so far";
 
     qInfo() << "HealthStore: Opened" << m_dbPath;
     return true;
@@ -775,14 +780,22 @@ HealthStore::McuRangeResult HealthStore::importMcuRange(
     }
     sqlite3_finalize(select);
     qint64 oldestChange = kAllSent;
+    qint64 oldestNonZeroChange = kAllSent;
+    const auto noteChange = [&](qint64 ts, double before, double after) {
+        oldestChange = qMin(oldestChange, ts);
+        if (before != 0 || after != 0)
+            oldestNonZeroChange = qMin(oldestNonZeroChange, ts);
+    };
     for (const Sample &sample : samples) {
         const auto before = known.constFind(sample.ts);
-        if (before == known.cend() || *before != sample.value)
-            oldestChange = qMin(oldestChange, sample.ts);
+        if (before == known.cend())
+            noteChange(sample.ts, 0, sample.value);
+        else if (*before != sample.value)
+            noteChange(sample.ts, *before, sample.value);
         known.remove(sample.ts);
     }
     for (auto gone = known.cbegin(); gone != known.cend(); ++gone)
-        oldestChange = qMin(oldestChange, gone.key());
+        noteChange(gone.key(), *gone, 0);
 
     // The pull replaces what an earlier pull of the same minutes imported.
     ok = ok && runRange(
@@ -811,6 +824,10 @@ HealthStore::McuRangeResult HealthStore::importMcuRange(
     }
     if (ok && oldestChange != kAllSent)
         ok = noteUnsent(metric, oldestChange);
+    // Minutes awake make no night, so a day of them costs nothing here.
+    if (ok && kind == QLatin1String("sleep") &&
+        oldestNonZeroChange != kAllSent)
+        ok = storeSleepNights(oldestNonZeroChange);
 
     if (!ok || !exec("COMMIT")) {
         exec("ROLLBACK");
@@ -819,6 +836,105 @@ HealthStore::McuRangeResult HealthStore::importMcuRange(
     result.ok = true;
     result.inserted = samples.size();
     return result;
+}
+
+bool HealthStore::storeSleepNights(qint64 changedMs)
+{
+    QDate firstDay;
+    qint64 fromMs = 0;
+    if (changedMs > 0) {
+        firstDay = QDateTime::fromMSecsSinceEpoch(changedMs).date();
+        fromMs = firstDay.addDays(-1).startOfDay().toMSecsSinceEpoch();
+    }
+    bool ok = true;
+    const auto load = [&](const char *sql, qint64 from, qint64 to) {
+        QVector<SleepNights::Sample> rows;
+        sqlite3_stmt *stmt = nullptr;
+        ok = ok && sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr)
+                       == SQLITE_OK;
+        if (!ok)
+            return rows;
+        sqlite3_bind_int64(stmt, 1, from);
+        sqlite3_bind_int64(stmt, 2, to);
+        int rc;
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+            rows.append({sqlite3_column_int64(stmt, 0),
+                         sqlite3_column_double(stmt, 1)});
+        ok = rc == SQLITE_DONE;
+        sqlite3_finalize(stmt);
+        return rows;
+    };
+    const auto minutes = load(
+        "SELECT ts,value FROM health_samples WHERE metric='mcu_sleep' "
+        "AND ts>=? AND ts<=? AND value IN (1,2) ORDER BY ts",
+        fromMs, std::numeric_limits<qint64>::max());
+    if (!ok || minutes.isEmpty())
+        return ok;
+    const auto heartRates = load(
+        "SELECT ts,value FROM health_samples WHERE metric='hr' "
+        "AND ts>=? AND ts<=? AND quality=0",
+        minutes.first().first, minutes.last().first);
+
+    const QString kind = QStringLiteral("sleep_session");
+    for (const SleepNights::Night &night :
+             SleepNights::fromMinutes(minutes, heartRates)) {
+        const QDate day =
+            QDateTime::fromMSecsSinceEpoch(night.endMs).date();
+        // The start of an earlier night may not have been loaded.
+        if (firstDay.isValid() && day < firstDay)
+            continue;
+        const QString sourceId = QStringLiteral("mcu-sleep-")
+            + day.toString(Qt::ISODate);
+        const QByteArray id = sourceId.toUtf8();
+        const QByteArray destination =
+            legacyDestinationId(kLegacyImportVersion, kind, sourceId).toUtf8();
+        const QByteArray json = compactJson(SleepNights::payload(night));
+        const QByteArray hash = sha256(json).toUtf8();
+        // What an earlier pull saw of this night may have ended the day before.
+        ok = ok && runUpdate(
+            "DELETE FROM legacy_health_imports WHERE kind='sleep_session' "
+            "AND source_path='mcu_hist' AND created_at>? AND created_at<=?",
+            [&](sqlite3_stmt *stmt) {
+            sqlite3_bind_int64(stmt, 1, night.startMs);
+            sqlite3_bind_int64(stmt, 2, night.endMs);
+        }) && runUpdate(
+            "INSERT OR REPLACE INTO legacy_health_imports "
+            "(migration_version,kind,source_id,source_hash,payload_hash,"
+            "payload_json,destination_type,destination_id,status,source_path,"
+            "source_sha256,batch_sha256,created_at,updated_at) "
+            "VALUES (?1,'sleep_session',?2,?3,?3,?4,'sleep_session',?5,"
+            "'accepted','mcu_hist',?3,?3,?6,?7)", [&](sqlite3_stmt *stmt) {
+            sqlite3_bind_int(stmt, 1, kLegacyImportVersion);
+            sqlite3_bind_text(stmt, 2, id.constData(), -1, SQLITE_STATIC);
+            sqlite3_bind_text(stmt, 3, hash.constData(), -1, SQLITE_STATIC);
+            sqlite3_bind_text(stmt, 4, json.constData(), -1, SQLITE_STATIC);
+            sqlite3_bind_text(stmt, 5, destination.constData(), -1,
+                              SQLITE_STATIC);
+            sqlite3_bind_int64(stmt, 6, night.endMs);
+            sqlite3_bind_int64(stmt, 7, QDateTime::currentMSecsSinceEpoch());
+        });
+    }
+    return ok;
+}
+
+bool HealthStore::storeFirstSleepNights()
+{
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db,
+            "SELECT 1 FROM legacy_health_imports WHERE kind='sleep_session' "
+            "AND source_path='mcu_hist' LIMIT 1",
+            -1, &stmt, nullptr) != SQLITE_OK)
+        return false;
+    const int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc == SQLITE_ROW)
+        return true;
+    if (rc != SQLITE_DONE || !exec("BEGIN IMMEDIATE"))
+        return false;
+    if (storeSleepNights(0) && exec("COMMIT"))
+        return true;
+    exec("ROLLBACK");
+    return false;
 }
 
 bool HealthStore::replayReceiptExists(const QString &journalId,
@@ -1438,7 +1554,7 @@ QJsonObject HealthStore::dailyHealthSummary(
     sqlite3_stmt *sleepStmt = nullptr;
     rc = sqlite3_prepare_v2(
         m_db,
-        "SELECT payload_json,created_at "
+        "SELECT payload_json,created_at,source_path "
         "FROM legacy_health_imports "
         "WHERE kind='sleep_session' AND status='accepted' "
         "ORDER BY created_at DESC LIMIT 100",
@@ -1509,7 +1625,11 @@ QJsonObject HealthStore::dailyHealthSummary(
             sleep[QStringLiteral("recorded_at_ms")] =
                 static_cast<double>(recordEndMs);
             sleep[QStringLiteral("source")] =
-                QStringLiteral("legacy_import");
+                qstrcmp(reinterpret_cast<const char *>(
+                            sqlite3_column_text(sleepStmt, 2)),
+                        "mcu_hist") == 0
+                    ? QStringLiteral("sensor_hub")
+                    : QStringLiteral("legacy_import");
         }
     }
     sqlite3_finalize(sleepStmt);
@@ -4891,7 +5011,11 @@ bool HealthStore::pruneOlderThan(int days)
             bindCutoff(stmt);
             sqlite3_bind_int64(stmt, 2, todayMs);
         }) && noteFirstStep();
+    // The nights go with the minutes they were made of.
     ok = ok && runUpdate(
+             "DELETE FROM legacy_health_imports WHERE kind='sleep_session' "
+             "AND source_path='mcu_hist' AND created_at < ?", bindCutoff) &&
+        runUpdate(
              "DELETE FROM workout_state WHERE active = 0 AND updated_at < ?",
              bindCutoff) &&
         runUpdate("DELETE FROM workout_imports WHERE completed_at < ?",

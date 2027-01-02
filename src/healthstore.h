@@ -165,6 +165,7 @@ public:
     // same range ("steps_superseded") and the BAND windows it fully covers
     // ("steps_gap_resolved"), so the daily total counts each step once. An
     // empty pull changes nothing: it cannot tell silence from a lost history.
+    // A "sleep" pull also updates the nights the minutes belong to.
     struct McuRangeResult {
         bool ok = false;
         int inserted = 0;
@@ -193,6 +194,11 @@ private:
                               const QString *receiptId = nullptr);
     bool replayReceiptExists(const QString &journalId, bool *failed) const;
     bool insertSampleRows(const QVector<Sample> &samples);
+    // Turns the sensor hub's minutes of sleep into one "sleep_session" record
+    // per night, from the day of the oldest changed minute on (0: all). A
+    // night that goes on replaces what was stored of it.
+    bool storeSleepNights(qint64 changedMs);
+    bool storeFirstSleepNights();
     bool exec(const char *sql);
     QJsonObject locallyEstimatedSleepSession(qint64 generatedAtMs) const;
     QJsonObject importWorkoutEnvelopeInternal(
