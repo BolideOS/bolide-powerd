@@ -21,6 +21,9 @@ namespace {
 // In units of 0.625 ms: 250 ms, and the kernel's own 1.28 s.
 constexpr int kFast = 400;
 constexpr int kSlow = 2048;
+// In units of 1.25 ms: 15 ms, and the kernel's own 50 ms.
+constexpr int kFastConnection = 12;
+constexpr int kSlowConnection = 40;
 // For bolide-syncd to start advertising again.
 constexpr int kAwakeMs = 2000;
 
@@ -72,13 +75,13 @@ void PhoneSearch::setWakeLockDirectory(const QString &directory)
 void PhoneSearch::setFast(int limitMs)
 {
     // Never often without an end to it.
-    write(startTimer(limitMs) ? kFast : kSlow);
+    setInterval(startTimer(limitMs) ? kFast : kSlow);
 }
 
 void PhoneSearch::setSlow()
 {
     startTimer(0);
-    write(kSlow);
+    setInterval(kSlow);
 }
 
 bool PhoneSearch::startTimer(int ms)
@@ -89,14 +92,23 @@ bool PhoneSearch::startTimer(int ms)
     return ::timerfd_settime(m_timerFd, 0, &when, nullptr) == 0;
 }
 
-void PhoneSearch::write(int interval)
+void PhoneSearch::setPhoneMayBeFast(bool may)
+{
+    write("conn_min_interval", may ? kFastConnection : kSlowConnection);
+}
+
+void PhoneSearch::setInterval(int interval)
 {
     // The kernel refuses a minimum above the maximum, whichever comes first.
-    for (const char *name : {"min", "max", "min"}) {
-        QFile file(QStringLiteral("%1/adv_%2_interval")
-                       .arg(m_directory, QLatin1String(name)));
-        if (file.open(QIODevice::WriteOnly | QIODevice::ExistingOnly |
-                      QIODevice::Unbuffered))
-            file.write(QByteArray::number(interval));
-    }
+    for (const char *name :
+         {"adv_min_interval", "adv_max_interval", "adv_min_interval"})
+        write(name, interval);
+}
+
+void PhoneSearch::write(const char *name, int value)
+{
+    QFile file(m_directory + QLatin1Char('/') + QLatin1String(name));
+    if (file.open(QIODevice::WriteOnly | QIODevice::ExistingOnly |
+                  QIODevice::Unbuffered))
+        file.write(QByteArray::number(value));
 }

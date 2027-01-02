@@ -286,6 +286,8 @@ QJsonObject PhoneSync::begin(const QString &caller)
                   : m_timing.syncMs);
     m_caller = caller;
     search(true);
+    if (m_service.fastPhone)
+        m_service.fastPhone(true);
     if (m_reason == kPairing && m_service.openPairing) {
         QPointer<PhoneSync> self(this);
         m_service.openPairing(m_pairing.remainingTime() / 1000, [self] {
@@ -455,6 +457,8 @@ void PhoneSync::end(const QString &result)
 {
     m_caller.clear();
     search(false);
+    if (m_service.fastPhone)
+        m_service.fastPhone(false);
     const bool live = isLive();
     enter(Stage::Closing, m_timing.closingMs);
     if (!result.isEmpty()) {

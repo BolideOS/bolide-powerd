@@ -152,6 +152,7 @@ private:
     int m_pairingsEnded = 0;
     // The limit of each, or -1 for rarely.
     QList<int> m_searches;
+    bool m_fastPhone = false;
     int m_pairingSeconds = 0;
     std::function<void()> m_pairingFailed;
     bool m_slowToStop = false;
@@ -212,7 +213,8 @@ void TestPhoneSync::create()
         [this] { ++m_pairingsEnded; },
         [this](bool often, int limitMs) {
             m_searches << (often ? limitMs : -1);
-        }});
+        },
+        [this](bool may) { m_fastPhone = may; }});
     m_sync->setProbe([this](std::function<void(HelperProbe::Activity)> report) {
         ++m_probes;
         m_answerProbe = [this, report] { report(m_activity); };
@@ -1259,11 +1261,13 @@ void TestPhoneSync::testEasyToFindOnlyWhileNeeded()
     QVERIFY(m_searches.isEmpty());
     m_sync->begin(kSyncd);
     QCOMPARE(m_searches, QList<int>{0});
+    QVERIFY(m_fastPhone);
     // It ends with the sync, and nothing else has a say in it.
     m_sync->setSearching(false);
     QCOMPARE(m_searches.size(), 1);
     finish(QStringLiteral("synced"));
     QCOMPARE(m_searches, (QList<int>{0, -1}));
+    QVERIFY(!m_fastPhone);
     QTRY_VERIFY(!bluetoothRequested());
 
     m_service.clear();
@@ -1271,6 +1275,8 @@ void TestPhoneSync::testEasyToFindOnlyWhileNeeded()
     goLive();
     QVERIFY(value("live"));
     m_sync->setSearching(false);
+    // For when it connects again.
+    QVERIFY(m_fastPhone);
     m_sync->setSearching(true);
     const int limit = 2 * 60 * 1000;
     QCOMPARE(m_searches, (QList<int>{limit, -1, limit}));
@@ -1288,8 +1294,11 @@ void TestPhoneSync::testSearchIntervals()
     search.setWakeLockDirectory(m_dir->path());
     // Without debugfs there is nothing to set, and nothing is made.
     search.setFast();
+    search.setPhoneMayBeFast(true);
     QVERIFY(!QFile::exists(m_dir->filePath("adv_min_interval")));
-    for (const char *name : {"adv_min_interval", "adv_max_interval"}) {
+    QVERIFY(!QFile::exists(m_dir->filePath("conn_min_interval")));
+    for (const char *name :
+         {"adv_min_interval", "adv_max_interval", "conn_min_interval"}) {
         QFile file(m_dir->filePath(QLatin1String(name)));
         QVERIFY(file.open(QIODevice::WriteOnly));
     }
@@ -1297,6 +1306,10 @@ void TestPhoneSync::testSearchIntervals()
         return written("adv_min_interval") == QLatin1String(value) &&
             written("adv_max_interval") == QLatin1String(value);
     };
+    search.setPhoneMayBeFast(true);
+    QCOMPARE(written("conn_min_interval"), QStringLiteral("12"));
+    search.setPhoneMayBeFast(false);
+    QCOMPARE(written("conn_min_interval"), QStringLiteral("40"));
     QSignalSpy slowed(&search, &PhoneSearch::slowed);
     search.setFast();
     QVERIFY(interval("400"));

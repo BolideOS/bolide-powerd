@@ -11,9 +11,10 @@
 
 class QSocketNotifier;
 
-// How often the watch advertises itself to phones. The kernel (mgmt 1.14) takes
-// that only through debugfs, which may be missing; then it stays at its 1.28 s.
-// The kernel reads it each time it starts to advertise.
+// How often the watch advertises itself to phones, and who sets the pace once one
+// is connected. The kernel (mgmt 1.14) takes both only through debugfs, which may
+// be missing; then it stays at its 1.28 s and 50 to 70 ms. It reads the first each
+// time it starts to advertise, and the second as a phone connects.
 class PhoneSearch : public QObject
 {
     Q_OBJECT
@@ -28,6 +29,8 @@ public:
     // wakes the watch once at the end.
     void setFast(int limitMs = 0);
     void setSlow();
+    // The kernel asks a phone that is faster than its minimum to slow down.
+    void setPhoneMayBeFast(bool may);
 
 signals:
     // The time is over. Advertising has to start again for it to count.
@@ -35,7 +38,8 @@ signals:
 
 private:
     bool startTimer(int ms);
-    void write(int interval);
+    void setInterval(int interval);
+    void write(const char *name, int value);
 
     QString m_directory;
     QString m_wakeLockDirectory;

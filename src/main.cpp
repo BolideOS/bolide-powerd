@@ -531,7 +531,8 @@ int main(int argc, char *argv[])
                 phoneSearch.setFast(limitMs);
             else
                 phoneSearch.setSlow();
-        }});
+        },
+        [&phoneSearch](bool may) { phoneSearch.setPhoneMayBeFast(may); }});
     const auto bluetoothActivity =
         [&app, &audioLeases, home](RadioIdleWatch::Report report) {
         if (audioLeases.leaseCount() > 0)

@@ -1470,9 +1470,13 @@ end. New health data is told while the watch is up for it anyway. The timers:
 - kernel: a timer every 2 s while the watch is awake, for the advertisement; it does
   not wake the watch.
 
-BlueZ has no way for a peripheral to ask for a connection interval or a latency,
-and the kernel asks only when the one it gets is outside 50 to 70 ms. The phone
-app has to choose a low-power connection once it has nothing to send.
+BlueZ has no way for a peripheral to ask for a connection interval or a latency.
+The kernel asks once, as the phone connects, if the interval is outside
+`conn_min_interval` to `conn_max_interval` (50 to 70 ms). That overrode a phone that
+had asked for a fast connection, so powerd sets the minimum to 15 ms while a sync
+or Instant runs (`PhoneSearch`, same debugfs directory). Later changes by the phone
+are never checked against it, so the phone app has to choose a low-power connection
+once it has nothing to send. A strap that connects meanwhile gets that range too.
 
 Notifications go to lipstick, at most one of them vibrates, and those dismissed
 on the watch stay away. Events go to a read-only calendar of their own, "Phone".

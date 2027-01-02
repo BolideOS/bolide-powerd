@@ -49,6 +49,8 @@ public:
         // How easily a phone finds the watch: often, for this long (0: until
         // told otherwise), or rarely.
         std::function<void(bool often, int limitMs)> search;
+        // Whether a phone that connects may be as fast as it likes.
+        std::function<void(bool may)> fastPhone;
     };
     // Tells whether anything but the phone is connected to Bluetooth or looking
     // for it.
