@@ -335,6 +335,9 @@
       <arg name="ms" type="i" direction="in"/>
       <arg name="battery" type="i" direction="out"/>
     </method>
+    <method name="SetPhoneSearch">
+      <arg name="searching" type="b" direction="in"/>
+    </method>
     <method name="RequestPhoneHealth">
       <arg name="category" type="s" direction="in"/>
       <arg name="sinceMs" type="x" direction="in"/>
@@ -374,6 +377,7 @@
     <signal name="PhoneHealthChanged">
       <arg name="urgent" type="b"/>
     </signal>
+    <signal name="PhoneSearchSlowed"/>
 
     <signal name="WorkoutStarted">
       <arg name="workoutType" type="s"/>

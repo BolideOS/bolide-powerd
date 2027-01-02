@@ -46,6 +46,9 @@ public:
             openPairing;
         // No new phone can pair any more, whatever the service did.
         std::function<void()> endPairing;
+        // How easily a phone finds the watch: often, for this long (0: until
+        // told otherwise), or rarely.
+        std::function<void(bool often, int limitMs)> search;
     };
     // Tells whether anything but the phone is connected to Bluetooth or looking
     // for it.
@@ -62,6 +65,8 @@ public:
         // Before asking again what uses Bluetooth, when that is not clear.
         int probeMs = 2 * 1000;
         int pairingMs = 5 * 60 * 1000;
+        // An instant sync is easy to find for this long.
+        int searchMs = 2 * 60 * 1000;
     };
 
     PhoneSync(RadioController *radios, SubsystemController *subsystems,
@@ -105,6 +110,8 @@ public:
                 const QStringList &apps);
     // Keeps the system and the user's session up this much longer, from now.
     void hold(int ms);
+    // An instant sync has lost its phone, or got it back.
+    void setSearching(bool searching);
     // There is health data the phone has not seen.
     void noteHealthData(bool urgent);
 
@@ -138,6 +145,7 @@ private:
     QString whyPaused() const;
     bool canGoLive() const { return m_live && whyPaused().isEmpty(); }
     void updateLive();
+    void search(bool often);
     void serviceEnded();
     void probe(int triesLeft);
     void releaseBluetooth(bool inUse);

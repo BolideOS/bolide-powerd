@@ -23,6 +23,7 @@ protocol, the limits and the results.
 | `RadioSyncScheduler` | wakes the watch at the times the user chose |
 | `PhoneSync` | turns Bluetooth on, starts and stops `bolide-syncd`, turns Bluetooth off |
 | `PairingWindow` | lets new phones pair, and closes that again |
+| `PhoneSearch` | sets how often the watch advertises |
 | `PhoneHealth`, `HealthStore` | own the health data and what the phone still lacks |
 | `src/syncd/` (`bolide-syncd`) | carries the messages; runs only during a sync or while Instant is on, as the user, not as root |
 
@@ -41,7 +42,7 @@ protocol, the limits and the results.
   interval for the user.
 - Instant (`interval_minutes` -1) keeps Bluetooth and `bolide-syncd` on, but not
   the watch awake: no wake lock, no session, no periodic timer and no work
-  without traffic. It yields to BAND, a low battery, airplane mode and the off
+  without traffic. Losing the phone costs one alarm, 2 minutes later. It yields to BAND, a low battery, airplane mode and the off
   schedule, and gives up after 3 failures until the watch is used.
   Keep the list of wakeups under "Instant" in `README.md` true.
 - Never log message text, names, numbers or keys.

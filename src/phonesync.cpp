@@ -285,6 +285,7 @@ QJsonObject PhoneSync::begin(const QString &caller)
                   ? m_pairing.remainingTime() + m_timing.closingMs
                   : m_timing.syncMs);
     m_caller = caller;
+    search(true);
     if (m_reason == kPairing && m_service.openPairing) {
         QPointer<PhoneSync> self(this);
         m_service.openPairing(m_pairing.remainingTime() / 1000, [self] {
@@ -296,6 +297,18 @@ QJsonObject PhoneSync::begin(const QString &caller)
     return {{QStringLiteral("reason"), m_reason},
             {QStringLiteral("opened"), m_opened},
             {QStringLiteral("live"), canGoLive()}};
+}
+
+void PhoneSync::search(bool often)
+{
+    if (m_service.search)
+        m_service.search(often, often && isLive() ? m_timing.searchMs : 0);
+}
+
+void PhoneSync::setSearching(bool searching)
+{
+    if (m_stage == Stage::Live)
+        search(searching);
 }
 
 void PhoneSync::hold(int ms)
@@ -345,6 +358,8 @@ QJsonObject PhoneSync::toJson() const
     const bool pairing = m_pairing.isActive();
     return {
         {QStringLiteral("active"), active()},
+        // Instant is the user's choice, even if it is paused.
+        {QStringLiteral("live"), m_live},
         // Why an instant sync cannot run now.
         {QStringLiteral("paused"), m_live ? whyPaused() : QString()},
         {QStringLiteral("airplane"), m_radios->airplaneMode()},
@@ -381,8 +396,8 @@ void PhoneSync::load()
 void PhoneSync::save() const
 {
     QJsonObject root = toJson();
-    for (const char *passing : {"active", "paused", "airplane", "pairing",
-                                "starting", "name"})
+    for (const char *passing : {"active", "live", "paused", "airplane",
+                                "pairing", "starting", "name"})
         root.remove(QLatin1String(passing));
     QDir().mkpath(QFileInfo(m_statePath).absolutePath());
     QSaveFile file(m_statePath);
@@ -439,6 +454,7 @@ void PhoneSync::record(const QString &result)
 void PhoneSync::end(const QString &result)
 {
     m_caller.clear();
+    search(false);
     const bool live = isLive();
     enter(Stage::Closing, m_timing.closingMs);
     if (!result.isEmpty()) {

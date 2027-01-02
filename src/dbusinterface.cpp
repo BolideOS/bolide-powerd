@@ -1307,6 +1307,12 @@ int DBusInterface::HoldPhoneSync(int ms)
     return m_batteryMonitor->level();
 }
 
+void DBusInterface::SetPhoneSearch(bool searching)
+{
+    if (servesPhoneSync())
+        m_phoneSync->setSearching(searching);
+}
+
 QString DBusInterface::RequestPhoneHealth(const QString &category,
                                           qlonglong sinceMs)
 {

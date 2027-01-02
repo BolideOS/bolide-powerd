@@ -19,6 +19,7 @@
 #include <QHash>
 #include <QObject>
 #include <QSet>
+#include <QTimer>
 
 // One sync window: connects the two protocols to their Bluetooth services and
 // says when it is over. Only a phone that the user let in by pairing it, or that
@@ -52,6 +53,12 @@ public:
         m_bluez.setConnectedByWatch(std::move(check));
     }
 
+    void setLiveCheck(std::function<void(std::function<void(bool)>)> check)
+    {
+        m_askLive = std::move(check);
+    }
+    void advertiseAgain() { m_server.refreshAdvertisement(); }
+
 signals:
     // Result is SessionTracker's, or "failed". Apps are those that have
     // completed a sync with a phone that is still paired.
@@ -59,6 +66,8 @@ signals:
     // Instant only: stay awake this much longer, and nobody is busy any more.
     void hold(int ms);
     void synced(const QStringList &apps);
+    // Instant only: the phone is gone, or back.
+    void searching(bool searching);
 
 private:
     using Receiver = std::function<void(const QJsonObject &message)>;
@@ -85,6 +94,7 @@ private:
     void onDisconnected(const QString &device);
     void onCompleted(const QString &channel);
     void finish(const QString &result);
+    void sayGoodbye();
     void report(const QString &result);
 
     SyncState m_state;
@@ -113,6 +123,9 @@ private:
     bool m_healthUrgent = false;
     QDeadlineTimer m_healthTold{0};
     GattCharacteristic *m_control = nullptr;
+    GattCharacteristic *m_answers = nullptr;
+    std::function<void(std::function<void(bool live)>)> m_askLive;
+    QTimer m_goodbye;
     QHash<GattCharacteristic *, FrameAssembler> m_assemblers;
 };
 

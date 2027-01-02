@@ -197,7 +197,7 @@ public Q_SLOTS:
     // is ended for it.
     QString PairPhone();
     void CancelPairPhone();
-    // {active, paused, airplane, pairing, starting, name, phone_known, apps, last_result,
+    // {active, live, paused, airplane, pairing, starting, name, phone_known, apps, last_result,
     // last_ms, last_synced_ms}
     QString GetPhoneSyncState();
     // For the bolide-syncd that powerd started, and refused to anyone else:
@@ -206,6 +206,9 @@ public Q_SLOTS:
     void FinishPhoneSync(const QString &result, const QStringList &apps);
     // Keeps the watch awake for an instant sync. Returns the battery level.
     int HoldPhoneSync(int ms);
+    // Whether an instant sync waits for its phone. Advertising has to start
+    // again after this and after PhoneSearchSlowed.
+    void SetPhoneSearch(bool searching);
     // For bolide-syncd: Microcore's data messages and its acknowledgements.
     // An empty object for an unknown category.
     QString RequestPhoneHealth(const QString &category, qlonglong sinceMs);
@@ -238,6 +241,7 @@ Q_SIGNALS:
     void HeartRateStrapChanged();
     void PhoneSyncChanged();
     void PhoneHealthChanged(bool urgent);
+    void PhoneSearchSlowed();
     void DisplayTimeoutChanged(int ms);
 
 private Q_SLOTS:

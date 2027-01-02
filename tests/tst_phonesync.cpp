@@ -4,6 +4,7 @@
 #include "bluetoothactivity.h"
 #include "buscaller.h"
 #include "pairingwindow.h"
+#include "phonesearch.h"
 #include "phonesync.h"
 #include "radioidlewatch.h"
 #include "radiocontroller.h"
@@ -113,6 +114,8 @@ private slots:
     void testPairingWindow();
     void testPairingWindowThatDoesNotClose();
     void testPairingWindowThatDoesNotOpen();
+    void testEasyToFindOnlyWhileNeeded();
+    void testSearchIntervals();
     void testInstantEndsAProfileWindow();
     void testScheduleInWeek_data();
     void testScheduleInWeek();
@@ -147,6 +150,8 @@ private:
     std::unique_ptr<PhoneSync> m_sync;
     QStringList m_service;
     int m_pairingsEnded = 0;
+    // The limit of each, or -1 for rarely.
+    QList<int> m_searches;
     int m_pairingSeconds = 0;
     std::function<void()> m_pairingFailed;
     bool m_slowToStop = false;
@@ -183,6 +188,7 @@ void TestPhoneSync::create()
     cleanup();
     m_service.clear();
     m_pairingsEnded = 0;
+    m_searches.clear();
     m_slowToStop = false;
     m_probes = 0;
     m_subsystems.reset(new SubsystemController(&m_runner));
@@ -203,7 +209,10 @@ void TestPhoneSync::create()
             m_pairingSeconds = seconds;
             m_pairingFailed = failed;
         },
-        [this] { ++m_pairingsEnded; }});
+        [this] { ++m_pairingsEnded; },
+        [this](bool often, int limitMs) {
+            m_searches << (often ? limitMs : -1);
+        }});
     m_sync->setProbe([this](std::function<void(HelperProbe::Activity)> report) {
         ++m_probes;
         m_answerProbe = [this, report] { report(m_activity); };
@@ -1241,6 +1250,68 @@ void TestPhoneSync::testPairingWindowThatDoesNotOpen()
     window.open(300, [&failures] { ++failures; });
     QTRY_COMPARE(failures, 1);
     QTRY_COMPARE(adapter.set.mid(6), kCloses);
+}
+
+void TestPhoneSync::testEasyToFindOnlyWhileNeeded()
+{
+    m_sync->request(QStringLiteral("scheduled"));
+    QTRY_COMPARE(m_service.size(), 1);
+    QVERIFY(m_searches.isEmpty());
+    m_sync->begin(kSyncd);
+    QCOMPARE(m_searches, QList<int>{0});
+    // It ends with the sync, and nothing else has a say in it.
+    m_sync->setSearching(false);
+    QCOMPARE(m_searches.size(), 1);
+    finish(QStringLiteral("synced"));
+    QCOMPARE(m_searches, (QList<int>{0, -1}));
+    QTRY_VERIFY(!bluetoothRequested());
+
+    m_service.clear();
+    m_searches.clear();
+    goLive();
+    QVERIFY(value("live"));
+    m_sync->setSearching(false);
+    m_sync->setSearching(true);
+    const int limit = 2 * 60 * 1000;
+    QCOMPARE(m_searches, (QList<int>{limit, -1, limit}));
+    m_radios->setAirplaneMode(true);
+    QCOMPARE(m_searches.last(), -1);
+    // bolide-syncd asks for this before it lets go of the phone.
+    QVERIFY(value("live"));
+    m_sync->setLive(false);
+    QVERIFY(!value("live"));
+}
+
+void TestPhoneSync::testSearchIntervals()
+{
+    PhoneSearch search(m_dir->path());
+    search.setWakeLockDirectory(m_dir->path());
+    // Without debugfs there is nothing to set, and nothing is made.
+    search.setFast();
+    QVERIFY(!QFile::exists(m_dir->filePath("adv_min_interval")));
+    for (const char *name : {"adv_min_interval", "adv_max_interval"}) {
+        QFile file(m_dir->filePath(QLatin1String(name)));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+    }
+    const auto interval = [this](const char *value) {
+        return written("adv_min_interval") == QLatin1String(value) &&
+            written("adv_max_interval") == QLatin1String(value);
+    };
+    QSignalSpy slowed(&search, &PhoneSearch::slowed);
+    search.setFast();
+    QVERIFY(interval("400"));
+    search.setFast(50);
+    QVERIFY(interval("400"));
+    QTRY_COMPARE(slowed.count(), 1);
+    QVERIFY(interval("2048"));
+    QVERIFY(written("wake_lock").startsWith(
+        QStringLiteral("bolide_phone_search")));
+    // The phone is back in time.
+    search.setFast(50);
+    search.setSlow();
+    QVERIFY(interval("2048"));
+    QTest::qWait(100);
+    QCOMPARE(slowed.count(), 1);
 }
 
 void TestPhoneSync::testInstantEndsAProfileWindow()

@@ -19,6 +19,9 @@ constexpr int kTrafficMs = 30 * 1000;
 // For a phone to say something after it connected or was told something.
 constexpr int kReplyMs = 10 * 1000;
 constexpr int kHealthMs = 15 * 60 * 1000;
+// For the last words to reach a phone that listens only now and then. BlueZ
+// does not tell when they have.
+constexpr int kGoodbyeMs = 1500;
 
 QString uuid(const char *number)
 {
@@ -79,7 +82,7 @@ SyncService::SyncService(const QDBusConnection &systemBus,
     m_server.addService(uuid("b001"));
     attach(m_server.addCharacteristic(uuid("b002"), kWrite), kLinkChannel,
            [this](const QJsonObject &message) { m_link.receive(message); });
-    auto *answers = m_server.addCharacteristic(uuid("b003"), kNotify);
+    auto *answers = m_answers = m_server.addCharacteristic(uuid("b003"), kNotify);
     connect(&m_link, &LinkChannel::send, this,
             [this, answers](const QJsonObject &message) {
         send(answers, message);
@@ -146,8 +149,10 @@ void SyncService::onReady()
     else if (isInstant())
         m_bluez.publish(BluezLink::Pairing::Keep, true);
     else
+        // Only someone at the watch may be setting up another app.
         m_bluez.publish(m_terms.opened ? BluezLink::Pairing::Off
-                                       : BluezLink::Pairing::Keep);
+                                       : BluezLink::Pairing::Keep,
+                        m_terms.reason != QLatin1String("manual"));
 }
 
 bool SyncService::expectsPhone() const
@@ -273,6 +278,8 @@ void SyncService::onConnected(const QString &device)
     if (m_state.phones().contains(address) &&
         (m_phoneAddress.isEmpty() || m_phoneAddress == address))
         m_phone = device;
+    if (isInstant() && !m_finished && m_phone == device)
+        emit searching(false);
 }
 
 void SyncService::onDisconnected(const QString &device)
@@ -290,6 +297,10 @@ void SyncService::onDisconnected(const QString &device)
     // The kernel takes up to 2 s to advertise again, and only while awake.
     if (!m_finished)
         stayAwake(kReplyMs);
+    if (!m_finished && isInstant())
+        emit searching(true);
+    if (m_goodbye.isActive())
+        m_goodbye.start(0);
     m_mtu = 0;
     m_assemblers.clear();
     m_link.reset();
@@ -319,8 +330,32 @@ void SyncService::finish(const QString &result)
     if (m_finished)
         return;
     m_finished = true;
-    m_bluez.close(m_terms.opened || m_terms.live ? m_phone : QString(),
-                  [this, result] { report(result); });
+    m_goodbye.setSingleShot(true);
+    connect(&m_goodbye, &QTimer::timeout, this, [this, result] {
+        m_bluez.close(m_terms.opened || m_terms.live ? m_phone : QString(),
+                      [this, result] { report(result); });
+    });
+    if (!m_terms.live || m_phone.isEmpty() || !m_askLive) {
+        m_goodbye.start(0);
+        return;
+    }
+    m_askLive([this](bool live) {
+        if (!live && !m_phone.isEmpty())
+            sayGoodbye();
+        else
+            m_goodbye.start(0);
+    });
+}
+
+// The phone would go on waiting for the watch to come back.
+void SyncService::sayGoodbye()
+{
+    const QJsonObject message{{QStringLiteral("type"),
+                               QStringLiteral("watch_state")},
+                              {QStringLiteral("live"), false}};
+    send(m_control, message);
+    send(m_answers, message);
+    m_goodbye.start(kGoodbyeMs);
 }
 
 void SyncService::report(const QString &result)

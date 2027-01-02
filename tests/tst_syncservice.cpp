@@ -366,6 +366,9 @@ private slots:
     void testDisconnectMidMessageThenAgain();
     void testBluezGoesAway();
     void testLiveGoesOn();
+    void testLeavingInstantIsSaid_data();
+    void testLeavingInstantIsSaid();
+    void testSearchingFollowsThePhone();
     void testPairingEndsWithTheFirstApp();
     void testPairingOutlastsAKnownApp();
     void testOnlyApprovedPhones_data();
@@ -607,7 +610,7 @@ void TestSyncService::testBluetoothAloneNeedsAKnownPhone()
     SyncState(m_dir->filePath("state.json"))
         .addPhone(QStringLiteral("AA"));
     start(QStringLiteral("bluetooth"));
-    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 1);
 
     // Unpaired since: forgotten.
     m_bluez->addPhone(kPhone, false);
@@ -730,7 +733,7 @@ void TestSyncService::testForgottenByMistake()
         state.forgetPhone(QStringLiteral("AA"));
     }
     start(reason);
-    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    QTRY_COMPARE(m_bluez->advertisements.size(), served ? 2 : 1);
     const auto frames = Framer::encode(json("{'type':'hello','v':1}"), 97);
     QCOMPARE(write("b002", frames.first()).isEmpty(), served);
     QCOMPARE(phones().contains(QStringLiteral("AA")), served);
@@ -781,7 +784,7 @@ void TestSyncService::testBothAppsAtOnce()
     m_bluez->advertisements.clear();
     m_heard.clear();
     start(QStringLiteral("scheduled"), 20000);
-    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 1);
     say("b002", json("{'type':'hello','v':1}"));
     QTRY_COMPARE(m_heard.value("b003").size(), 1);
     QCOMPARE(m_heard.value("b003").first()
@@ -819,7 +822,7 @@ void TestSyncService::testPairingOnlyWhenAsked()
     QFETCH(QStringList, after);
     m_bluez->setPairable(before);
     start(reason, 300, opened);
-    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    QTRY_COMPARE(m_bluez->advertisements.size(), reason == QLatin1String("scheduled") ? 1 : 2);
     QCOMPARE(m_bluez->set, during);
     if (during == QStringList{QStringLiteral("Pairable off")}) {
         // The shell's prompt registers.
@@ -981,6 +984,62 @@ void TestSyncService::testLiveGoesOn()
     QVERIFY(m_bluez->calls.contains(QStringLiteral("Disconnect")));
 }
 
+void TestSyncService::testLeavingInstantIsSaid_data()
+{
+    QTest::addColumn<bool>("live");
+    QTest::addColumn<bool>("connected");
+    QTest::newRow("left") << false << true;
+    QTest::newRow("left, and nobody there") << false << false;
+    QTest::newRow("paused") << true << true;
+}
+
+void TestSyncService::testLeavingInstantIsSaid()
+{
+    QFETCH(bool, live);
+    QFETCH(bool, connected);
+    start(QStringLiteral("instant"), 1, false, true);
+    m_service->setLiveCheck(
+        [live](std::function<void(bool)> handler) { handler(live); });
+    QTRY_COMPARE(m_bluez->advertisements.size(), 1);
+    if (connected) {
+        m_bluez->setConnected(kPhone, true);
+        say("b002", json("{'type':'hello','v':1}"));
+        QTRY_COMPARE(m_heard.value("b003").size(), 1);
+        m_heard.clear();
+    }
+    QElapsedTimer taken;
+    taken.start();
+    m_service->stop();
+    if (!live && connected) {
+        const QJsonObject goodbye =
+            json("{'type':'watch_state','live':false}");
+        QTRY_COMPARE(m_heard.value("a002"), QList<QJsonObject>{goodbye});
+        QCOMPARE(m_heard.value("b003"), QList<QJsonObject>{goodbye});
+        QVERIFY(!m_bluez->calls.contains(QStringLiteral("Disconnect")));
+        // The phone hangs up by itself.
+        m_bluez->setConnected(kPhone, false);
+    }
+    QTRY_COMPARE(m_finished->count(), 1);
+    QVERIFY(taken.elapsed() < 1000);
+    QCOMPARE(m_bluez->calls.contains(QStringLiteral("Disconnect")), live);
+    QCOMPARE(m_heard.isEmpty(), live || !connected);
+}
+
+void TestSyncService::testSearchingFollowsThePhone()
+{
+    start(QStringLiteral("instant"), 1, false, true);
+    QSignalSpy searching(m_service.get(), &SyncService::searching);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 1);
+    m_bluez->setConnected(kHeadphones, true);
+    m_bluez->setConnected(kHeadphones, false);
+    m_bluez->setConnected(kPhone, true);
+    QTRY_COMPARE(searching.count(), 1);
+    QCOMPARE(searching.takeFirst().first().toBool(), false);
+    m_bluez->setConnected(kPhone, false);
+    QTRY_COMPARE(searching.count(), 1);
+    QCOMPARE(searching.takeFirst().first().toBool(), true);
+}
+
 void TestSyncService::testPairingEndsWithTheFirstApp()
 {
     // Instant follows, so the phone is told to stay, and let go of.
@@ -1061,7 +1120,7 @@ void TestSyncService::testOnlyApprovedPhones()
     if (served) {
         // Known from now on, even if it did not finish.
         start(QStringLiteral("scheduled"));
-        QTRY_COMPARE(m_bluez->advertisements.size(), 4);
+        QTRY_COMPARE(m_bluez->advertisements.size(), 3);
         QCOMPARE(write("b002", frames.first()), QString());
     }
 }
@@ -1159,7 +1218,7 @@ void TestSyncService::testCutTransferIsNoFailure()
     QFETCH(QString, reason);
     const bool instant = reason == QLatin1String("instant");
     start(reason, 300, !instant, instant);
-    QTRY_COMPARE(m_bluez->advertisements.size(), instant ? 1 : 2);
+    QTRY_COMPARE(m_bluez->advertisements.size(), reason == QLatin1String("manual") ? 2 : 1);
     const auto notifications = [this](const char *digest, const char *text,
                                       int pages) {
         say("b002", {{QStringLiteral("type"), QStringLiteral("notifications")},
@@ -1307,7 +1366,7 @@ void TestSyncService::testWithoutASessionTheRestIsSynced()
     m_sink->setPatience(0);
     start(QStringLiteral("scheduled"));
     m_service->link().setSink(QStringLiteral("calendar"), &calendar);
-    QTRY_COMPARE(m_bluez->advertisements.size(), 2);
+    QTRY_COMPARE(m_bluez->advertisements.size(), 1);
     const auto answer = [this](const char *message) {
         m_heard.remove("b003");
         say("b002", json(message));

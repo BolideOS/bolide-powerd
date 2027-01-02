@@ -132,6 +132,19 @@ GattCharacteristic *GattServer::addCharacteristic(const QString &uuid,
     return characteristic;
 }
 
+void GattServer::refreshAdvertisement()
+{
+    // BlueZ does that for any property, changed or not.
+    QDBusMessage signal = QDBusMessage::createTargetedSignal(
+        QStringLiteral("org.bluez"), m_advertisements.first(),
+        QStringLiteral("org.freedesktop.DBus.Properties"),
+        QStringLiteral("PropertiesChanged"));
+    signal << QStringLiteral("org.bluez.LEAdvertisement1")
+           << QVariantMap{{QStringLiteral("Discoverable"), true}}
+           << QStringList();
+    m_bus.send(signal);
+}
+
 QString GattServer::rootPath() const
 {
     return kRoot;

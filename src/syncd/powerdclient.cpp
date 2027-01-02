@@ -13,6 +13,9 @@
 
 namespace {
 
+// The phone is being let go of, and powerd may be gone.
+constexpr int kAskMs = 1000;
+
 bool succeeded(const QDBusMessage &reply)
 {
     return reply.type() == QDBusMessage::ReplyMessage;
@@ -34,6 +37,10 @@ PowerdClient::PowerdClient(const QDBusConnection &bus, QObject *parent)
                   QLatin1String(POWERD_INTERFACE),
                   QStringLiteral("PhoneHealthChanged"),
                   this, SIGNAL(healthChanged(bool)));
+    m_bus.connect(QLatin1String(POWERD_SERVICE), QLatin1String(POWERD_PATH),
+                  QLatin1String(POWERD_INTERFACE),
+                  QStringLiteral("PhoneSearchSlowed"),
+                  this, SIGNAL(searchSlowed()));
 }
 
 void PowerdClient::begin(std::function<void(const Terms *)> handler)
@@ -70,6 +77,20 @@ void PowerdClient::hold(int ms, std::function<void(int)> handler)
     });
 }
 
+void PowerdClient::setSearching(bool searching, std::function<void()> handler)
+{
+    call(QStringLiteral("SetPhoneSearch"), {searching},
+         [handler](const QDBusMessage &) { handler(); });
+}
+
+void PowerdClient::askLive(std::function<void(bool)> handler)
+{
+    call(QStringLiteral("GetPhoneSyncState"), {},
+         [handler](const QDBusMessage &reply) {
+        handler(jsonOf(reply).value(QStringLiteral("live")).toBool(true));
+    }, kAskMs);
+}
+
 void PowerdClient::request(const QString &category, qint64 sinceMs,
                            Reply reply)
 {
@@ -90,14 +111,15 @@ void PowerdClient::acknowledge(const QJsonObject &message, Accepted done)
 }
 
 void PowerdClient::call(const QString &method, const QVariantList &arguments,
-                        std::function<void(const QDBusMessage &)> handler)
+                        std::function<void(const QDBusMessage &)> handler,
+                        int timeoutMs)
 {
     QDBusMessage message = QDBusMessage::createMethodCall(
         QLatin1String(POWERD_SERVICE), QLatin1String(POWERD_PATH),
         QLatin1String(POWERD_INTERFACE), method);
     message.setArguments(arguments);
     auto *watcher =
-        new QDBusPendingCallWatcher(m_bus.asyncCall(message), this);
+        new QDBusPendingCallWatcher(m_bus.asyncCall(message, timeoutMs), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this,
             [method, handler](QDBusPendingCallWatcher *finished) {
         finished->deleteLater();

@@ -1342,8 +1342,22 @@ It offers two GATT services through BlueZ, for two independent phone apps:
   and contacts, each with a digest. A set the watch has already is not sent
   again. `hello` also sets the clock and the time zone.
 
-Both need a paired, encrypted connection, and each UUID has an advertisement of
-its own because two do not fit in one.
+Both need a paired, encrypted connection. For `SyncNow` and `PairPhone` each UUID
+has an advertisement of its own, because two do not fit in one, and the kernel
+swaps them every 2 s. All other syncs have only the first: a phone that knows the
+watch looks for its address.
+
+`bolide-powerd` has the watch advertise every 250 ms during a sync, so that a phone
+with its screen off finds it soon, and every 1.28 s otherwise (`PhoneSearch`).
+With mgmt 1.14 this goes only through
+`/sys/kernel/debug/bluetooth/hci0/adv_{min,max}_interval`; without debugfs it
+stays at 1.28 s. In Instant it is 250 ms for 2 minutes after the start or the loss
+of the phone. The kernel reads the interval only when it starts to advertise, so
+`bolide-syncd` makes BlueZ refresh the advertisement after each change.
+
+Do not give the advertisement a long `Duration`. With a single one the kernel
+sends the controller nothing when the 2 s are over. But it refuses to advertise
+again after a connection until the duration is over.
 
 A new phone pairs only after `PairPhone`, which only the user's session may call.
 powerd then starts one timer of 5 minutes that nothing extends. Pairing ends with
@@ -1427,7 +1441,10 @@ lock. The sync is paused, and its requirement gone, while:
 After a failure Bluetooth is switched off and on, unless something else uses it.
 When instant is switched off or paused, Bluetooth goes off as after any other
 sync, so headphones keep it on. If the user switched Bluetooth off, it goes off
-at once. `SyncNow` keeps the
+at once. When the user chooses another interval or Off while a phone is connected,
+both apps first get `{"type":"watch_state","live":false}` (on `a002` and `b003`),
+and 1.5 s to hear it, unless they hang up before. A pause is not announced, as
+instant comes back. `SyncNow` keeps the
 connection and asks Microcore to sync. `PairPhone` interrupts instant; the phone
 is told `live` in it as well, so that it comes back.
 
@@ -1443,11 +1460,11 @@ end. New health data is told while the watch is up for it anyway. The timers:
 - `bolide-syncd`: none with nothing going on. While the user's session is not up,
   showing notifications is tried again every second for up to 15 s. Calls to
   other services have a time limit.
-- powerd: none with nothing going on. One ends each hold. Starting and stopping
+- powerd: none with nothing going on. One wakes the watch once, 2 minutes after the
+  phone was lost, to advertise less often. One ends each hold. Starting and stopping
   have time limits (under a wake lock), and so has pairing.
 - kernel: a timer every 2 s while the watch is awake, for the advertisement; it does
-  not wake the watch. One advertisement is enough here, as phones that know the
-  watch look for its address. BlueZ leaves the interval at the kernel's 1.28 s.
+  not wake the watch.
 
 BlueZ has no way for a peripheral to ask for a connection interval or a latency,
 and the kernel asks only when the one it gets is outside 50 to 70 ms. The phone
@@ -1711,8 +1728,8 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `SyncNow` | none | string | Turn Bluetooth on for a [phone sync](#phone-sync): `started`, `already_on`, `running`, `airplane` or `failed` |
 | `PairPhone` | none | string | The same, and a new phone can pair for 5 minutes; ends any other sync first. Same answers. Only for the user `ceres` |
 | `CancelPairPhone` | none | | Ends that at once. Only for the user `ceres` |
-| `GetPhoneSyncState` | none | JSON string | `{active, paused, airplane, pairing, starting, name, phone_known, apps, last_result, last_ms, last_synced_ms}`; `apps` are those that have completed a sync (`link` is SilentPulse, `microcore`); `paused` is why [instant](#instant) waits: `airplane`, `bluetooth_off`, `low_battery`, `band` or `failed`, else empty; `starting` while Bluetooth comes up; `PhoneSyncChanged` follows it |
-| `BeginPhoneSync`, `FinishPhoneSync`, `HoldPhoneSync`, `RequestPhoneHealth`, `AcknowledgePhoneHealth` | see the XML | | For `bolide-syncd` only |
+| `GetPhoneSyncState` | none | JSON string | `{active, live, paused, airplane, pairing, starting, name, phone_known, apps, last_result, last_ms, last_synced_ms}`; `apps` are those that have completed a sync (`link` is SilentPulse, `microcore`); `live` is whether the user chose instant; `paused` is why [instant](#instant) waits: `airplane`, `bluetooth_off`, `low_battery`, `band` or `failed`, else empty; `starting` while Bluetooth comes up; `PhoneSyncChanged` follows it |
+| `BeginPhoneSync`, `FinishPhoneSync`, `HoldPhoneSync`, `SetPhoneSearch`, `RequestPhoneHealth`, `AcknowledgePhoneHealth` | see the XML | | For `bolide-syncd` only |
 | `GetHeartRateStrap` | none | JSON string | The saved Bluetooth heart rate strap and its state; `{}` without the feature; see [Bluetooth heart rate strap](#bluetooth-heart-rate-strap) |
 | `SetHeartRateStrap` | `address: string, name: string` | bool | Save the strap to use in workouts and check it. An empty address forgets it. An invalid address returns false and changes nothing |
 | `CheckHeartRateStrap` | none | bool | Look for the saved strap for up to a minute and show its reading; false without a saved strap |

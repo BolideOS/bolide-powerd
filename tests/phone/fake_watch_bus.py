@@ -43,6 +43,8 @@ SERVED = {
             ("BeginPhoneSync", [], ["s"]),
             ("FinishPhoneSync", ["s", "as"], []),
             ("HoldPhoneSync", ["i"], ["i"]),
+            ("SetPhoneSearch", ["b"], []),
+            ("GetPhoneSyncState", [], ["s"]),
             ("RequestPhoneHealth", ["s", "x"], ["s"]),
             ("AcknowledgePhoneHealth", ["s"], ["b"])]},
     "/org/freedesktop/Notifications": {
@@ -89,7 +91,7 @@ class Fake:
         self.shown = {}
         self.log = {"advertised": [], "flags": {}, "health": [], "acks": 0,
                     "finished": None, "vibrations": 0, "clock": [], "set": [],
-                    "holds": [], "disconnects": 0}
+                    "holds": [], "disconnects": 0, "searches": []}
         for path, interfaces in SERVED.items():
             self.serve(path, interfaces)
         bus.signal_subscribe(None, PROPERTIES, "PropertiesChanged", None, None,
@@ -175,7 +177,7 @@ class Fake:
             self.device["UUIDs"] = GLib.Variant(
                 "as", self.device["UUIDs"].unpack() + uuids)
             # In range only once all of it is up.
-            if len(self.log["advertised"]) == (1 if LIVE else 2):
+            if len(self.log["advertised"]) == (2 if REASON == "pairing" else 1):
                 self.device["RSSI"] = GLib.Variant("n", -50)
             invocation.return_value(None)
 
@@ -202,6 +204,9 @@ class Fake:
         self.log["disconnects"] += sender == self.client
         self.set_connected(False)
         invocation.return_value(None)
+        # An instant sync is stopped, and then reports nothing.
+        if LIVE and sender == self.client:
+            self.loop.quit()
 
     def Get(self, _sender, path, arguments, invocation):
         source = (self.device if path == DEVICE
@@ -256,6 +261,14 @@ class Fake:
     def HoldPhoneSync(self, _sender, _path, arguments, invocation):
         self.log["holds"].append(arguments[0])
         invocation.return_value(GLib.Variant("(i)", (63,)))
+
+    def SetPhoneSearch(self, _sender, _path, arguments, invocation):
+        self.log["searches"].append(arguments[0])
+        invocation.return_value(None)
+
+    def GetPhoneSyncState(self, _sender, _path, _arguments, invocation):
+        # The user has just left Instant.
+        invocation.return_value(GLib.Variant("(s)", ('{"live": false}',)))
 
     def RequestPhoneHealth(self, _sender, _path, arguments, invocation):
         category = arguments[0]

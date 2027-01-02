@@ -42,6 +42,11 @@ public:
     // level. Live only.
     void hold(int ms, std::function<void(int battery)> handler);
 
+    // Whether an instant sync waits for its phone. Advertise again after it.
+    void setSearching(bool searching, std::function<void()> handler);
+    // Whether the user still wants instant syncs. Yes without an answer.
+    void askLive(std::function<void(bool live)> handler);
+
     void request(const QString &category, qint64 sinceMs,
                  Reply reply) override;
     void acknowledge(const QJsonObject &message, Accepted done) override;
@@ -49,10 +54,13 @@ public:
 signals:
     // There is health data the phone has not seen.
     void healthChanged(bool urgent);
+    // The watch may advertise less often now: advertise again.
+    void searchSlowed();
 
 private:
     void call(const QString &method, const QVariantList &arguments,
-              std::function<void(const QDBusMessage &reply)> handler);
+              std::function<void(const QDBusMessage &reply)> handler,
+              int timeoutMs = -1);
 
     QDBusConnection m_bus;
 };

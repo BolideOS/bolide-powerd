@@ -43,6 +43,7 @@
 #include "buscaller.h"
 #include "bluetoothactivity.h"
 #include "pairingwindow.h"
+#include "phonesearch.h"
 #include "phonesync.h"
 #include "clocksettingswatcher.h"
 #include "displaybrightness.h"
@@ -509,6 +510,9 @@ int main(int argc, char *argv[])
     };
     const QString syncUnit = QStringLiteral("bolide-syncd.service");
     PairingWindow pairing(QDBusConnection::systemBus());
+    PhoneSearch phoneSearch(
+        QStringLiteral("/sys/kernel/debug/bluetooth/hci0"));
+    phoneSearch.setWakeLockDirectory(QStringLiteral("/sys/power"));
     phoneSync.setService({
         [systemctl, syncUnit](std::function<void()> ended) {
             systemctl({QStringLiteral("start"), QStringLiteral("--wait"),
@@ -521,7 +525,13 @@ int main(int argc, char *argv[])
         [&pairing](int seconds, std::function<void()> failed) {
             pairing.open(seconds, std::move(failed));
         },
-        [&pairing] { pairing.close(); }});
+        [&pairing] { pairing.close(); },
+        [&phoneSearch](bool often, int limitMs) {
+            if (often)
+                phoneSearch.setFast(limitMs);
+            else
+                phoneSearch.setSlow();
+        }});
     const auto bluetoothActivity =
         [&app, &audioLeases, home](RadioIdleWatch::Report report) {
         if (audioLeases.leaseCount() > 0)
@@ -706,6 +716,8 @@ int main(int argc, char *argv[])
                             &displayController, &systemController,
                             &audioLeases, &wakeLeases, &radioSync,
                             &radioOffSchedule, &band);
+    QObject::connect(&phoneSearch, &PhoneSearch::slowed,
+                     &dbusIface, &DBusInterface::PhoneSearchSlowed);
     dbusIface.setPhoneSync(
         &phoneSync, &phoneHealth,
         [bus](const QString &caller) {

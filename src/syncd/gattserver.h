@@ -99,6 +99,8 @@ public:
                                           const QStringList &flags);
 
     QString rootPath() const;
+    // Makes BlueZ start the first advertisement again.
+    void refreshAdvertisement();
     // Shown where a phone is chosen. To be set before the advertisements are
     // registered.
     void setAdvertisedName(const QString &name) { m_name = name; }
