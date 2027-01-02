@@ -77,6 +77,11 @@ public:
     bool retryPending();
     void requestStateRefresh(const QString &subsystem);
     void requestShutdown();
+    // The native display controller sets the touch controller's sleep mode
+    // itself and nobody asks for the touch subsystem. Its helper can only
+    // work with the panel lit and would take a controller left listening for
+    // a tap for a fault, so transactions then skip it.
+    void setTouchOwnedByDisplay(bool owned) { m_touchOwnedByDisplay = owned; }
 
     bool isApplied(const QString &owner, const QString &subsystem) const;
     bool isRequirementsApplied(
@@ -155,6 +160,7 @@ private:
     bool m_initialized;
     bool m_initializationRequested;
     bool m_sensorStartupResetPending;
+    bool m_touchOwnedByDisplay = false;
     int m_asyncAttemptCount;
     QMap<QString, QSet<QString>> m_asyncSnapshot;
 

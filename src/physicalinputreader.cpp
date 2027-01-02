@@ -46,6 +46,37 @@ bool updateTouchContact(PhysicalWakeInput &input, const input_event &event)
     return false;
 }
 
+bool isTapWakeKey(const input_event &event)
+{
+    return event.type == EV_KEY && event.code == KEY_WAKEUP &&
+        event.value == 1;
+}
+
+void liftStuckContacts(const PhysicalWakeInput &input)
+{
+    if (!input.mtActiveSlots)
+        return;
+    std::vector<input_event> events;
+    const auto add = [&events](int type, int code, int value) {
+        input_event event = {};
+        event.type = type;
+        event.code = code;
+        event.value = value;
+        events.push_back(event);
+    };
+    for (int slot = 0; slot < 64; ++slot) {
+        if (input.mtActiveSlots & (quint64(1) << slot)) {
+            add(EV_ABS, ABS_MT_SLOT, slot);
+            add(EV_ABS, ABS_MT_TRACKING_ID, -1);
+        }
+    }
+    add(EV_SYN, SYN_REPORT, 0);
+    const ssize_t size = events.size() * sizeof(input_event);
+    if (::write(input.fd, events.data(), size) != size)
+        qWarning() << "Cannot lift the tap-to-wake contact:"
+                   << strerror(errno);
+}
+
 void runPhysicalInputReader(int stopFd, const QString &deviceDirectory,
                             const PhysicalInputDiscovery &discover,
                             const PhysicalInputCallback &onInput)

@@ -102,6 +102,7 @@ public:
     bool attached() const { return m_attached.load(); }
     int attachedSessionId() const { return m_sessionId.load(); }
     void dropConnection() { m_dropConnection.store(true); }
+    void sendReport() { m_sendReport.store(true); }
 
 protected:
     void run() override
@@ -157,6 +158,10 @@ protected:
                    client->state() == QLocalSocket::ConnectedState) {
                 while (client->bytesAvailable() > 0)
                     client->readAll();
+                if (m_sendReport.exchange(false)) {
+                    client->write(QByteArray(20, '\1'));
+                    client->flush();
+                }
                 client->waitForReadyRead(50);
             }
             m_dropConnection.store(false);
@@ -175,6 +180,7 @@ private:
     std::atomic<bool> m_ready{false};
     std::atomic<bool> m_listenFailed{false};
     std::atomic<bool> m_dropConnection{false};
+    std::atomic<bool> m_sendReport{false};
     std::atomic<bool> m_attached{false};
     std::atomic<int> m_connectionCount{0};
     std::atomic<int> m_sessionId{-1};
@@ -187,6 +193,7 @@ struct AutoSensorManagerState {
     std::atomic<int> startBeforeAttachment{0};
     std::atomic<int> lastReleasedSessionId{-1};
     std::atomic<bool> releaseSucceeds{true};
+    std::atomic<bool> standbyOverride{false};
 };
 
 class AutoSensorManager final : public QDBusVirtualObject
@@ -242,13 +249,16 @@ public:
             }
             return false;
         }
-        if (message.path() !=
-                QStringLiteral(
-                    "/SensorManager/stepcountersensor") ||
-            message.interface() !=
-                QLatin1String("local.StepCounterSensor")) {
+        const bool stepCounter =
+            message.path() ==
+                QLatin1String("/SensorManager/stepcountersensor") &&
+            message.interface() == QLatin1String("local.StepCounterSensor");
+        const bool wrist =
+            message.path() ==
+                QLatin1String("/SensorManager/wristgesturesensor") &&
+            message.interface() == QLatin1String("local.WristGestureSensor");
+        if (!stepCounter && !wrist)
             return false;
-        }
         if (message.member() == QLatin1String("emitStepCounter")) {
             const qulonglong timestamp =
                 message.arguments().value(0).toULongLong();
@@ -289,6 +299,8 @@ public:
         }
         if (message.member() ==
                 QLatin1String("setStandbyOverride")) {
+            m_state->standbyOverride.store(
+                message.arguments().value(1).toBool());
             return connection.send(
                 message.createReply(
                     QVariantList{QVariant::fromValue(true)}));
@@ -337,6 +349,7 @@ public:
     {
         return m_state.sessionReleases.load();
     }
+    bool standbyOverride() const { return m_state.standbyOverride.load(); }
     int startRequests() const
     {
         return m_state.startRequests.load();
@@ -368,6 +381,10 @@ protected:
                 QStringLiteral(
                     "/SensorManager/stepcountersensor"),
                 &fixture) ||
+            !connection.registerVirtualObject(
+                QStringLiteral(
+                    "/SensorManager/wristgesturesensor"),
+                &fixture) ||
             !connection.registerService(kService)) {
             m_failed.store(true);
             m_ready.store(true);
@@ -382,6 +399,9 @@ protected:
         connection.unregisterObject(
             QStringLiteral(
                 "/SensorManager/stepcountersensor"));
+        connection.unregisterObject(
+            QStringLiteral(
+                "/SensorManager/wristgesturesensor"));
         connection.unregisterObject(kPath);
         QDBusConnection::disconnectFromBus(m_connectionName);
     }
@@ -508,6 +528,7 @@ private slots:
     void nonresponsiveOwnerIsBoundedWithoutIntrospection();
     void replacementOwnerRejectsLateDiscovery();
     void sensorDataSocketAttachesBeforeStartAndReattaches();
+    void wristTiltReportsOncePerGesture();
     void stepCounterSignalUsesRegisteredDbusType();
     void unavailableSensorDataSocketReleasesWithoutStart();
     void truncatedSensorDataSocketReleasesWithoutStart();
@@ -644,6 +665,48 @@ void TestSensorFwDbus::sensorDataSocketAttachesBeforeStartAndReattaches()
     QCOMPARE(service.sessionRequests(), 2);
     QCOMPARE(service.startRequests(), 2);
 
+}
+
+void TestSensorFwDbus::wristTiltReportsOncePerGesture()
+{
+    ScopedSensorSocketRoot socketRoot;
+    QVERIFY(socketRoot.isValid());
+    LocalSensorPeer peer(socketRoot.socketPath());
+    peer.start();
+    QTRY_VERIFY_WITH_TIMEOUT(peer.ready(), 1000);
+    QVERIFY(!peer.listenFailed());
+
+    ThreadedSensorService service(
+        QStringLiteral("sensorfw-wrist-owner"), &peer);
+    service.start();
+    QTRY_VERIFY_WITH_TIMEOUT(service.ready(), 1000);
+    QVERIFY(!service.failed());
+
+    ScopedDbusConnection client(QStringLiteral("sensorfw-wrist-client"));
+    QVERIFY(client.isConnected());
+    SensorFwBackend backend(client.connection());
+    QTRY_VERIFY_WITH_TIMEOUT(backend.isReady(), 1000);
+    QSignalSpy tilted(&backend, &SensorController::wristTilted);
+
+    QVERIFY(backend.setWristTilt(true));
+    QTRY_COMPARE_WITH_TIMEOUT(service.startRequests(), 1, 1000);
+    QTRY_VERIFY_WITH_TIMEOUT(peer.attached(), 1000);
+    // Without the override the sensor would stop with the panel dark.
+    QTRY_VERIFY_WITH_TIMEOUT(service.standbyOverride(), 1000);
+    QTest::qWait(100);
+    QCOMPARE(tilted.count(), 0);
+
+    peer.sendReport();
+    QTRY_COMPARE_WITH_TIMEOUT(tilted.count(), 1, 1000);
+    // Asking again keeps the running session.
+    QVERIFY(backend.setWristTilt(true));
+    peer.sendReport();
+    QTRY_COMPARE_WITH_TIMEOUT(tilted.count(), 2, 1000);
+    QCOMPARE(service.sessionRequests(), 1);
+
+    QVERIFY(backend.setWristTilt(false));
+    QVERIFY(!backend.m_activeSensors
+                 .value(QStringLiteral("wristgesturesensor")).running);
 }
 
 void TestSensorFwDbus::stepCounterSignalUsesRegisteredDbusType()

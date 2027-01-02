@@ -61,6 +61,7 @@ public:
     QString backendName() const override { return QStringLiteral("sensorfw"); }
     bool setSensorInterval(const QString &sensorName, int intervalMs) override;
     int appliedIntervalMs(const QString &sensorName) const override;
+    bool setWristTilt(bool enabled) override;
     int lastHeartRate() const override;
     qint64 lastStepCount() const override;
     SensorReading lastHeartRateReading() const override;

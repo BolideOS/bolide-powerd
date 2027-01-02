@@ -668,6 +668,10 @@ bool BandController::loadState()
         m_policy.heartRate =
             object.value(QStringLiteral("heart_rate")).toBool();
     }
+    if (object.value(QStringLiteral("tilt_to_wake")).isBool()) {
+        m_policy.tiltToWake =
+            object.value(QStringLiteral("tilt_to_wake")).toBool();
+    }
     if (intValue(object.value(QStringLiteral("idle_before_enter_s")),
                  &value) && value >= 0 && value <= 24 * 3600) {
         m_policy.idleBeforeEnterS = value;
@@ -702,6 +706,7 @@ bool BandController::saveState() const
     object.insert(QStringLiteral("min_battery_percent"),
                   m_policy.minBatteryPercent);
     object.insert(QStringLiteral("heart_rate"), m_policy.heartRate);
+    object.insert(QStringLiteral("tilt_to_wake"), m_policy.tiltToWake);
     object.insert(QStringLiteral("idle_before_enter_s"),
                   m_policy.idleBeforeEnterS);
     object.insert(QStringLiteral("last_entry"), last);
@@ -955,6 +960,10 @@ bool BandController::setSchedule(const QString &json)
             if (!it.value().isBool())
                 return false;
             next.heartRate = it.value().toBool();
+        } else if (key == QLatin1String("tilt_to_wake")) {
+            if (!it.value().isBool())
+                return false;
+            next.tiltToWake = it.value().toBool();
         } else {
             return false;
         }
@@ -965,15 +974,17 @@ bool BandController::setSchedule(const QString &json)
         next.bedtimeMinute == m_policy.bedtimeMinute &&
         next.wakeMinute == m_policy.wakeMinute &&
         next.minBatteryPercent == m_policy.minBatteryPercent;
-    if (scheduleSame && next.heartRate == m_policy.heartRate)
+    if (scheduleSame && next.heartRate == m_policy.heartRate &&
+        next.tiltToWake == m_policy.tiltToWake) {
         return true;
+    }
     if (scheduleSame) {
         // Read at the next entry: tonight's window, a cancel and the idle
         // wait are not touched by it.
-        const bool previousHeartRate = m_policy.heartRate;
-        m_policy.heartRate = next.heartRate;
+        const Policy previous = m_policy;
+        m_policy = next;
         if (!saveState()) {
-            m_policy.heartRate = previousHeartRate;
+            m_policy = previous;
             return false;
         }
         publish();
@@ -1204,6 +1215,7 @@ bool BandController::commit(qint64 wakeEpoch, const QString &reason,
     // for any other the helper leaves the MCU's switch alone.
     if (heartRateSupported())
         text += QStringLiteral("hr=%1\n").arg(m_policy.heartRate ? 1 : 0);
+    text += QStringLiteral("tilt=%1\n").arg(m_policy.tiltToWake ? 1 : 0);
     const QByteArray contents = text.toUtf8();
     request.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
                            QFileDevice::ReadGroup | QFileDevice::ReadOther);
@@ -1468,6 +1480,7 @@ QJsonObject BandController::toJson()
     object.insert(QStringLiteral("min_battery_percent"),
                   m_policy.minBatteryPercent);
     object.insert(QStringLiteral("heart_rate"), m_policy.heartRate);
+    object.insert(QStringLiteral("tilt_to_wake"), m_policy.tiltToWake);
     object.insert(QStringLiteral("heart_rate_supported"),
                   heartRateSupported());
     object.insert(QStringLiteral("state"), stateName(m_state));
@@ -1497,6 +1510,7 @@ void BandController::publish()
     object.insert(QStringLiteral("min_battery_percent"),
                   m_policy.minBatteryPercent);
     object.insert(QStringLiteral("heart_rate"), m_policy.heartRate);
+    object.insert(QStringLiteral("tilt_to_wake"), m_policy.tiltToWake);
     object.insert(QStringLiteral("state"), stateName(shown));
     object.insert(QStringLiteral("wake"),
                   static_cast<double>(m_last.wakeEpoch));

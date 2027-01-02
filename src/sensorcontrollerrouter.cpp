@@ -8,6 +8,7 @@
 namespace {
 
 const int kBackendRetryMs = 30000;
+const int kTiltRetryMs = 10000;
 
 } // namespace
 
@@ -42,6 +43,11 @@ SensorControllerRouter::SensorControllerRouter(
             activateSensorFw();
         }
     });
+    m_tiltRetryTimer.setObjectName(QStringLiteral("tiltRetry"));
+    m_tiltRetryTimer.setSingleShot(true);
+    m_tiltRetryTimer.setInterval(kTiltRetryMs);
+    connect(&m_tiltRetryTimer, &QTimer::timeout,
+            this, [this] { setWristTilt(m_wristTilt); });
     if (m_subsystems) {
         connect(m_subsystems, &SubsystemController::subsystemStateChanged,
                 this, &SensorControllerRouter::onSubsystemStateChanged);
@@ -88,6 +94,11 @@ bool SensorControllerRouter::activateSensorFw()
             [this, candidate](const SensorReading &reading) {
         if (candidate == m_activeBackend)
             emit gpsReadingAvailable(reading);
+    });
+    connect(candidate, &SensorController::wristTilted, this,
+            [this, candidate] {
+        if (candidate == m_activeBackend)
+            emit wristTilted();
     });
     connect(candidate, &SensorController::backendChanged, this,
             [this, candidate](const QString &) {
@@ -149,6 +160,8 @@ bool SensorControllerRouter::finishPendingSensorBackend()
     if (m_activeBackend)
         m_activeBackend->deleteLater();
     m_activeBackend = candidate;
+    if (m_wristTilt)
+        setWristTilt(true);
     qInfo() << "SensorControllerRouter: using SensorFW backend";
     emit backendChanged(backendName());
     return true;
@@ -277,6 +290,20 @@ int SensorControllerRouter::appliedIntervalMs(const QString &sensorName) const
 {
     return m_activeBackend
         ? m_activeBackend->appliedIntervalMs(sensorName) : 0;
+}
+
+bool SensorControllerRouter::setWristTilt(bool enabled)
+{
+    m_wristTilt = enabled;
+    m_tiltRetryTimer.stop();
+    if (!m_activeBackend)
+        return !enabled;
+    if (m_activeBackend->setWristTilt(enabled))
+        return true;
+    // A SensorFW that just restarted can take half a minute to answer.
+    if (enabled)
+        m_tiltRetryTimer.start();
+    return false;
 }
 
 int SensorControllerRouter::lastHeartRate() const

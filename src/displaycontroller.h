@@ -8,6 +8,7 @@
 #include <QSet>
 #include <QTimer>
 
+#include <atomic>
 #include <functional>
 
 #include "profilemodel.h"
@@ -67,6 +68,20 @@ public:
     int inactivityTimeoutMs() const { return m_inactivityTimeoutMs; }
     bool setInactivityTimeoutMs(int ms);
 
+    // Gestures that light a dark panel on the native backend. They are the
+    // user's own choice for every profile, kept in a file and off until asked
+    // for. Each one costs idle power: a tap needs the touch controller to keep
+    // scanning, a tilt the wrist sensor.
+    enum class WakeGesture { Tap, Tilt };
+    void setWakeGestureStatePath(const QString &path);
+    // Safe to call from the input thread.
+    bool wakeGestureEnabled(WakeGesture gesture) const;
+    // Lights the panel for an enabled gesture. False when the gesture is off
+    // or the panel is already lit, so it never turns anything off.
+    bool handleWakeGesture(
+        WakeGesture gesture, qint64 inputMonotonicNs,
+        qint64 lifecycleRequestMonotonicNs = 0);
+
 signals:
     void operationFinished(quint64 operationId,
                            const QJsonObject &result);
@@ -74,6 +89,7 @@ signals:
     void displayStateChanged(const QString &state);
     void displayKnownChanged(bool known);
     void physicalButtonBlankedDisplay();
+    void wakeGesturesChanged();
     // Emitted before the backend is asked to light the display.
     void displayOnRequested();
 
@@ -274,6 +290,10 @@ private:
     void markStateFault(const QString &reason, bool retryable);
     void clearFaultIfApplied();
     void loadInactivityTimeout();
+    bool ownsWakeGestures() const;
+    void loadWakeGestures();
+    bool saveWakeGestures(bool tap, bool tilt);
+    quint64 setWakeGestures(const PolicyPatch &patch);
 
     DisplayBackend *m_backend;
     SubsystemController *m_subsystems;
@@ -326,12 +346,15 @@ private:
     bool m_recoveryQueued;
     bool m_touchContactDown = false;
     qint64 m_touchContactSinceNs = 0;
-    // Clears easy-wake in-process before a physical blank. Replaced by tests.
-    std::function<bool(QString *reason)> m_touchQuiesce;
+    // Sets easy-wake in-process before a panel blank. Replaced by tests.
+    std::function<bool(bool easyWake, QString *reason)> m_touchQuiesce;
     // Persisted inactivity timeout; defaults to the native 7 s timeout until
     // loaded from (or changed and saved to) m_inactivityTimeoutStatePath.
     int m_inactivityTimeoutMs;
     QString m_inactivityTimeoutStatePath;
+    std::atomic<bool> m_tapToWake{false};
+    std::atomic<bool> m_tiltToWake{false};
+    QString m_wakeGestureStatePath;
     friend class TestDisplayController;
 };
 

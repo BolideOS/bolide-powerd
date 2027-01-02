@@ -33,6 +33,8 @@ public:
     QString backendName() const override;
     bool setSensorInterval(const QString &sensorName, int intervalMs) override;
     int appliedIntervalMs(const QString &sensorName) const override;
+    // Remembered, and applied again to every new backend generation.
+    bool setWristTilt(bool enabled) override;
     int lastHeartRate() const override;
     qint64 lastStepCount() const override;
     SensorReading lastHeartRateReading() const override;
@@ -58,7 +60,9 @@ private:
     SensorController *m_activeBackend;
     int m_discoveryTimeoutMs;
     SensorConfig m_currentConfig;
+    bool m_wristTilt = false;
     QTimer m_retryTimer;
+    QTimer m_tiltRetryTimer{this};
 };
 
 #endif // SENSORCONTROLLERROUTER_H

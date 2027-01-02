@@ -742,10 +742,19 @@ Native display, HR and compatibility holds share the kernel's nanosecond
 timeout encoding; timed compatibility wake requests now actually last sixty
 seconds rather than sixty microseconds.
 The native backend runs no touch job. The kernel reads the touch controller's
-easy-wake flag only when the controller goes to sleep, so powerd clears it in
-process right before each panel-off request; a failed write is logged and the
-panel still goes dark. Touch jobs, with their 250 ms retry, exist only for the
-legacy MCE backend, whose tap-to-wake policy needs them.
+easy-wake flag only when the controller goes to sleep, so powerd sets or clears
+it, as tap to wake asks, in process right before each panel-off request; a
+failed write is logged and the panel still goes dark. Touch jobs, with their
+250 ms retry, exist only for the legacy MCE backend.
+
+On this backend tap and tilt to wake are two choices for the whole watch, not
+part of a profile. `SetDisplayPolicy` stores them in `wake-gestures.conf` in
+the configuration directory, both default to off, and `GetDisplayState` reports
+`wake_gestures_supported`. A gesture only ever lights a dark panel. A tap
+arrives as `KEY_WAKEUP` from the touch driver, which also leaves a made-up
+finger down; powerd writes the missing lift into the input node. A lift of the
+wrist arrives from SensorFW's `wristgesturesensor` (a wake-up sensor), which
+runs, with the sensor services it needs, only while tilt to wake is on.
 
 `BOLIDE_NATIVE_WAKE_TRACE=1` requests the opt-in frame callback during the
 native grant. Beluga key devices are clocked with `EVIOCSCLOCKID(CLOCK_MONOTONIC)`;
@@ -764,7 +773,7 @@ the first visible watch face remains the acceptance endpoint.
 | Path | Current owners and cutover blockers |
 | --- | --- |
 | Button to visible face | Powerd's evdev worker latches demand, requests the granted renderer and verifies the panel. Optional monotonic/frame diagnostics are bounded instrumentation, not optical proof. |
-| Blank, touch and suspend | `DisplayController` clears the easy-wake flag before blank, and the suspend helper waits for native powerd/compositor readiness without restarting MCE. |
+| Blank, touch and suspend | `DisplayController` sets the easy-wake flag to match tap to wake before blank, and the suspend helper waits for native powerd/compositor readiness without restarting MCE. |
 | Charger, battery, USB and safety | Kernel power-supply uevents refresh canonical battery state and the compatibility bridge publishes libmce-qt notifications. DSME, Android USB/pm-service and timed remain active. |
 | Alarms | Timed remains the RTC/alarm owner. Timed wake events acquire a bounded wake lock and the alarm presenter's display request acquires a visual lease. |
 
@@ -992,7 +1001,9 @@ in Settings): `enabled` (default true),
 08:00), local minutes since midnight 0..1439, and `min_battery_percent`
 (default 10, accepted range 5..90). `heart_rate` (default false) keeps
 recording heart rate while the AP is off; it only matters on a watch whose MCU
-has the BAND heart rate patch (`heart_rate_supported`, below). A window whose
+has the BAND heart rate patch (`heart_rate_supported`, below).
+`tilt_to_wake` (default false) lets a wrist lift light the BAND face; off, only
+the side button does. A window whose
 wake time is before its bedtime runs past midnight; the two may not be equal.
 `idle_before_enter_s`
 (default 600) lives only in the state file. Boundaries follow the local wall
@@ -1048,9 +1059,13 @@ expires_unix=<issued + 60>
 wake_epoch=<E>
 reason=<window|manual>
 hr=<0|1>
+tilt=<0|1>
 ```
 
-`hr` is written only when `heart_rate_supported` is true (see below): the helper
+`tilt` is `tilt_to_wake`, always written: the helper sends the MCU's lift-wrist
+switch (frame 372) in both cases, and the exit hook turns it back on after a
+window entered with `tilt=0`, because normal mode uses the same switch. `hr` is
+written only when `heart_rate_supported` is true (see below): the helper
 then sends the MCU's heart rate switch (frame 372 `SET_SWITCH_CMD`) between the
 battery 372 and the BAND 375, and the exit hook turns it back on after a window
 entered with `hr=0`, because the MCU has one persisted switch for NORMAL and
@@ -1081,7 +1096,7 @@ rest of that window. A manual `EnterBand` ignores suppression.
 
 ```json
 {"available":true,"enabled":true,"bedtime_minute":1320,"wake_minute":480,
- "min_battery_percent":10,"heart_rate":false,"heart_rate_supported":true,
+ "min_battery_percent":10,"heart_rate":false,"heart_rate_supported":true,"tilt_to_wake":false,
  "state":"disabled|armed|waiting_idle|entering|failed|suppressed",
  "next_entry_epoch":0,"next_wake_epoch":0,"vetoes":["lease"],
  "last":{"entry_epoch":0,"wake_epoch":0,"reason":"window|manual|unknown",
@@ -1710,8 +1725,8 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `GetHealthSummary` | none | JSON string | Read-only, bounded glance snapshot: today's persisted step deltas, latest genuine HR, recent step movement and a `sleep` block (imported sleep phases, or else a local still/active-movement estimate; honestly `available:false` when neither has enough data) |
 | `GetHealthLatest` | `metric, count` | JSON string | Bounded latest health sample read, at most 100 rows |
 | `GetHealthData` | `metric, fromTs, toTs` | JSON string | Read-only persisted health range |
-| `GetDisplayState` | none | JSON string | Truthful MCE, policy, touch, lease and battery state |
-| `SetDisplayPolicy` | `policyJson: string` | JSON result string | Atomically request readback-verified AOD/tilt/tap/blank policy |
+| `GetDisplayState` | none | JSON string | Truthful MCE, policy, touch, lease and battery state; `input_policy_supported` covers AOD, tilt, tap and blank, `wake_gestures_supported` tilt and tap alone |
+| `SetDisplayPolicy` | `policyJson: string` | JSON result string | Atomically request readback-verified AOD/tilt/tap/blank policy; the native backend takes only `tilt_enabled` and `tap_enabled` |
 | `RequestDisplayState` | `on: bool` | JSON result string | Serialize a wake or blank request |
 | `AcquireDisplayInputLease` | `purpose, ttlMs` | JSON result string | Acquire a caller-owned 1..300 second display-input/touch lease |
 | `RenewDisplayInputLease` | `leaseId, ttlMs` | JSON result string | Renew an owned display-input lease |
@@ -1730,7 +1745,7 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `GetRadioOffSchedule` | none | JSON string | Scheduled radio *off* nudge per radio (`bluetooth`, `wifi`): same `interval_minutes`/`start_minute`/`next_fire` shape as the sync schedule, reusing the identical `RadioSyncScheduler` mechanism (one-shot `CLOCK_REALTIME_ALARM` timers, no polling) for the opposite direction |
 | `SetRadioOffSchedule` | `radio: string, intervalMinutes: int, startMinute: int` | bool | Switch the radio off at the start time and every interval after it (e.g. "Bluetooth off from 23:00, every 8 h"); this is a nudge, not a lock — the user, a profile, or the sync schedule can still switch the radio back on inside the window; 0 switches the schedule off |
 | `GetBandSchedule` | none | JSON string | Bedtime Power Saver (BAND) policy, state, vetoes and the last entry; see [Bedtime Power Saver](#bedtime-power-saver-band-schedule) |
-| `SetBandSchedule` | `json: string` | bool | Partial update of `enabled`, `bedtime_minute`, `wake_minute`, `min_battery_percent`, `heart_rate`; anything unknown or out of range returns false and changes nothing |
+| `SetBandSchedule` | `json: string` | bool | Partial update of `enabled`, `bedtime_minute`, `wake_minute`, `min_battery_percent`, `heart_rate`, `tilt_to_wake`; anything unknown or out of range returns false and changes nothing |
 | `EnterBand` | `reason: string` | JSON string | Manual entry (`"manual"` or `"manual:<seconds>"`); runs the same vetoes, works while the schedule is disabled, never bypasses a veto. `"idle[:<seconds>]"` is for a button on a lit screen (Settings' **Start now**): when `display_on` is the only veto, it turns the panel off and enters once it reports off, dropping the request after 10 s; the reply detail is then `waiting_display_off`. Returns `{"ok":bool,"detail":"..."}` |
 | `CancelBand` | none | bool | Remove a pending request file and stop an entry that is not committed yet; false when there was nothing to cancel |
 | `SyncNow` | none | string | Turn Bluetooth on for a [phone sync](#phone-sync): `started`, `already_on`, `running`, `airplane` or `failed` |

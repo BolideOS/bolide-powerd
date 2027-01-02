@@ -10,6 +10,7 @@
 #include <QFile>
 #include <QDir>
 #include <QTemporaryDir>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -99,6 +100,37 @@ bool testInputRetirementAndRecovery()
     ok = descriptorCount() == initialDescriptors && ok;
     if (!ok)
         qCritical() << "Physical input retirement/recovery regression failed";
+    return ok;
+}
+
+bool testStuckContactIsLifted()
+{
+    int fds[2];
+    if (::pipe2(fds, O_CLOEXEC | O_NONBLOCK))
+        return false;
+    PhysicalWakeInput input{fds[1], true, true};
+    // Nothing held, nothing to say.
+    liftStuckContacts(input);
+    input_event event = {};
+    bool ok = ::read(fds[0], &event, sizeof(event)) == -1;
+    for (const auto &step :
+         {std::array<int, 3>{EV_ABS, ABS_MT_SLOT, 2},
+          {EV_ABS, ABS_MT_TRACKING_ID, 7}, {EV_SYN, SYN_REPORT, 0}}) {
+        event.type = step[0];
+        event.code = step[1];
+        event.value = step[2];
+        updateTouchContact(input, event);
+    }
+    ok = ok && input.contactDown;
+    liftStuckContacts(input);
+    // Reading back what it wrote clears the contact here as well.
+    while (::read(fds[0], &event, sizeof(event)) == sizeof(event))
+        updateTouchContact(input, event);
+    ok = ok && !input.contactDown && !input.mtActiveSlots;
+    ::close(fds[0]);
+    ::close(fds[1]);
+    if (!ok)
+        qCritical() << "Stuck tap-to-wake contact regression failed";
     return ok;
 }
 
@@ -272,7 +304,7 @@ int main()
 {
     qputenv("QT_FORCE_STDERR_LOGGING", "1");
     QThread::currentThread();
-    if (!testInputRetirementAndRecovery() ||
+    if (!testInputRetirementAndRecovery() || !testStuckContactIsLifted() ||
         !waitForCleanExit(SIGTERM, "SIGTERM") ||
         !waitForCleanExit(SIGINT, "SIGINT"))
         return 1;

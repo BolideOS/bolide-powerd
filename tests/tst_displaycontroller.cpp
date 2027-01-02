@@ -371,8 +371,10 @@ private slots:
     void nativeOffClearsEasyWakeWithoutTouchJobs_data();
     void nativeOffClearsEasyWakeWithoutTouchJobs();
     void rapidTogglingNeverWaitsForTouch();
+    void wakeGesturesAreChosenAndKept();
+    void wakeGestureOnlyLightsADarkPanel();
     void buttonGoesDarkWhileLeaseHoldsScreen();
-    void touchQuiesceClearsEasyWakeOnlyWhenSafe();
+    void touchQuiesceWritesEasyWakeOnlyWhenSafe();
     void lowPowerDisplayCapabilitiesDefaultToFalse();
     void inactivityTimeoutDefaultsTo7000Ms();
     void inactivityTimeoutRejectsUnlistedValues();
@@ -577,7 +579,7 @@ void TestDisplayController::startNativeOn()
     m_display = new DisplayController(
         m_mce, m_subsystems, nullptr, this);
     m_quiesceCalls = 0;
-    m_display->m_touchQuiesce = [this](QString *) {
+    m_display->m_touchQuiesce = [this](bool, QString *) {
         ++m_quiesceCalls;
         return true;
     };
@@ -612,9 +614,11 @@ void TestDisplayController::nativeOffClearsEasyWakeWithoutTouchJobs()
     QFETCH(bool, cleared);
     startNativeOn();
     int calls = 0;
+    int easyWakes = 0;
     bool beforeRequest = false;
-    m_display->m_touchQuiesce = [&](QString *reason) {
+    m_display->m_touchQuiesce = [&](bool easyWake, QString *reason) {
         ++calls;
+        easyWakes += easyWake;
         beforeRequest = pendingOff() == 0;
         if (!cleared)
             *reason = QStringLiteral("touch-asleep");
@@ -634,11 +638,94 @@ void TestDisplayController::nativeOffClearsEasyWakeWithoutTouchJobs()
     finishBlank();
     QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
     QCOMPARE(calls, 1);
+    QCOMPARE(easyWakes, 0);
     QVERIFY(beforeRequest);
     QCOMPARE(m_runner->touchStarts, 0);
     QCOMPARE(m_runner->touchStops, 0);
     QVERIFY(!m_display->diagnostics()
                  .value(QStringLiteral("blank_owed")).toBool());
+}
+
+void TestDisplayController::wakeGesturesAreChosenAndKept()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("wake-gestures.conf"));
+    startNativeOn();
+    m_display->setWakeGestureStatePath(path);
+    QSignalSpy finished(m_display, &DisplayController::operationFinished);
+    QSignalSpy changed(m_display, &DisplayController::wakeGesturesChanged);
+    const auto apply = [&](const QJsonObject &policy) {
+        const quint64 id = m_display->setPolicy(policy);
+        QTRY_VERIFY_WITH_TIMEOUT(!resultFor(finished, id).isEmpty(), 1000);
+    };
+    const auto outcome = [&finished]() {
+        return finished.last().at(1).toJsonObject()
+            .value(QStringLiteral("outcome")).toString();
+    };
+    QVERIFY(m_display->state()
+                .value(QStringLiteral("wake_gestures_supported")).toBool());
+    QVERIFY(!m_display->state()
+                 .value(QStringLiteral("tap_enabled")).toBool());
+    QVERIFY(!m_display->state()
+                 .value(QStringLiteral("tilt_enabled")).toBool());
+
+    apply({{QStringLiteral("tap_enabled"), true}});
+    QCOMPARE(outcome(), QStringLiteral("applied"));
+    QVERIFY(m_display->state()
+                .value(QStringLiteral("tap_enabled")).toBool());
+    QVERIFY(!m_display->state()
+                 .value(QStringLiteral("tilt_enabled")).toBool());
+    apply({{QStringLiteral("tilt_enabled"), true}});
+    QCOMPARE(changed.count(), 2);
+    // Always-on is still beyond this backend.
+    apply({{QStringLiteral("aod_enabled"), true},
+           {QStringLiteral("tap_enabled"), false}});
+    QCOMPARE(outcome(), QStringLiteral("rejected"));
+    QVERIFY(m_display->state()
+                .value(QStringLiteral("tap_enabled")).toBool());
+
+    // The touch controller keeps looking for a tap once the panel is dark.
+    bool easyWake = false;
+    m_display->m_touchQuiesce = [&](bool enable, QString *) {
+        easyWake = enable;
+        return true;
+    };
+    m_display->requestDisplayState(false);
+    finishBlank();
+    QVERIFY(easyWake);
+
+    startNativeOn();
+    QVERIFY(!m_display->wakeGestureEnabled(
+        DisplayController::WakeGesture::Tap));
+    m_display->setWakeGestureStatePath(path);
+    QVERIFY(m_display->wakeGestureEnabled(
+        DisplayController::WakeGesture::Tap));
+    QVERIFY(m_display->wakeGestureEnabled(
+        DisplayController::WakeGesture::Tilt));
+}
+
+void TestDisplayController::wakeGestureOnlyLightsADarkPanel()
+{
+    const auto tilt = DisplayController::WakeGesture::Tilt;
+    startNativeOn();
+    m_display->setPolicy({{QStringLiteral("tilt_enabled"), true}});
+    QVERIFY(!m_display->handleWakeGesture(tilt, 2000000, 2005000));
+    QVERIFY(m_display->displayOn());
+    QCOMPARE(pendingOff(), quint64(0));
+
+    m_display->requestDisplayState(false);
+    finishBlank();
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
+    QVERIFY(!m_display->handleWakeGesture(
+        DisplayController::WakeGesture::Tap, 3000000, 3005000));
+    QVERIFY(!m_display->displayOn());
+    QVERIFY(m_display->handleWakeGesture(tilt, 4000000, 4005000));
+    finishDisplayReadback(QStringLiteral("on"));
+    QVERIFY(m_display->displayOn());
+    // The panel goes dark again by itself.
+    QTRY_VERIFY_WITH_TIMEOUT(
+        m_display->m_nativeInactivityTimer.isActive(), 1000);
 }
 
 void TestDisplayController::rapidTogglingNeverWaitsForTouch()
@@ -689,7 +776,7 @@ void TestDisplayController::buttonGoesDarkWhileLeaseHoldsScreen()
     QCOMPARE(m_runner->touchStarts + m_runner->touchStops, 0);
 }
 
-void TestDisplayController::touchQuiesceClearsEasyWakeOnlyWhenSafe()
+void TestDisplayController::touchQuiesceWritesEasyWakeOnlyWhenSafe()
 {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -715,44 +802,50 @@ void TestDisplayController::touchQuiesceClearsEasyWakeOnlyWhenSafe()
     QString reason;
 
     // A tree outside /sys/devices is only accepted for tests.
-    QVERIFY(!TouchQuiesce::disableEasyWake(root, true, &reason));
+    QVERIFY(!TouchQuiesce::setEasyWake(false, root, true, &reason));
     QCOMPARE(reason, QStringLiteral("touch-node-outside-allowlist"));
     QCOMPARE(read(enable), QStringLiteral("1"));
 
     // The controller drops the write once it sleeps.
     put(device + QStringLiteral("/sleep_status"), "off\n");
-    QVERIFY(!TouchQuiesce::disableEasyWake(root, false, &reason));
+    QVERIFY(!TouchQuiesce::setEasyWake(false, root, false, &reason));
     QCOMPARE(reason, QStringLiteral("touch-asleep"));
     QCOMPARE(read(enable), QStringLiteral("1"));
     put(device + QStringLiteral("/sleep_status"), "on\n");
 
     put(device + QStringLiteral("/easy_wakeup_gesture"), "0x02\n");
-    QVERIFY(!TouchQuiesce::disableEasyWake(root, false, &reason));
+    QVERIFY(!TouchQuiesce::setEasyWake(false, root, false, &reason));
     QCOMPARE(reason, QStringLiteral("touch-easy-wake-gesture-not-one"));
     put(device + QStringLiteral("/easy_wakeup_gesture"), "0x01\n");
 
     put(device + QStringLiteral("/uevent"), "DRIVER=other\n");
-    QVERIFY(!TouchQuiesce::disableEasyWake(root, false, &reason));
+    QVERIFY(!TouchQuiesce::setEasyWake(false, root, false, &reason));
     QCOMPARE(reason, QStringLiteral("touch-driver-uevent-mismatch"));
     put(device + QStringLiteral("/uevent"),
         "DRIVER=cyttsp5_i2c_adapter\n");
 
-    QVERIFY(TouchQuiesce::disableEasyWake(root, false, &reason));
+    QVERIFY(TouchQuiesce::setEasyWake(false, root, false, &reason));
     QCOMPARE(read(enable), QStringLiteral("0"));
 
     // Already clear stays a success even while the panel sleeps.
     put(device + QStringLiteral("/sleep_status"), "off\n");
-    QVERIFY(TouchQuiesce::disableEasyWake(root, false, &reason));
+    QVERIFY(TouchQuiesce::setEasyWake(false, root, false, &reason));
+
+    QVERIFY(!TouchQuiesce::setEasyWake(true, root, false, &reason));
+    QCOMPARE(read(enable), QStringLiteral("0"));
+    put(device + QStringLiteral("/sleep_status"), "on\n");
+    QVERIFY(TouchQuiesce::setEasyWake(true, root, false, &reason));
+    QCOMPARE(read(enable), QStringLiteral("1"));
 
     const QString second = root + QStringLiteral("/0-0025");
     QVERIFY(QDir().mkpath(second));
     put(second + QStringLiteral("/easy_wakeup_enable"), "1\n");
-    QVERIFY(!TouchQuiesce::disableEasyWake(root, false, &reason));
+    QVERIFY(!TouchQuiesce::setEasyWake(false, root, false, &reason));
     QCOMPARE(reason, QStringLiteral("touch-node-ambiguous"));
 
     // No touch driver on the host: the default seam fails harmlessly.
-    QVERIFY(!TouchQuiesce::disableEasyWake(
-        dir.path() + QStringLiteral("/missing"), false, &reason));
+    QVERIFY(!TouchQuiesce::setEasyWake(
+        false, dir.path() + QStringLiteral("/missing"), false, &reason));
     QCOMPARE(reason, QStringLiteral("touch-driver-missing"));
 }
 

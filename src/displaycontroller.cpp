@@ -110,8 +110,8 @@ DisplayController::DisplayController(
     , m_blankReissues(0)
     , m_blankFailures(0)
     , m_recoveryQueued(false)
-    , m_touchQuiesce([](QString *reason) {
-          return TouchQuiesce::disableEasyWake(reason);
+    , m_touchQuiesce([](bool easyWake, QString *reason) {
+          return TouchQuiesce::setEasyWake(easyWake, reason);
       })
     , m_inactivityTimeoutMs(kDefaultInactivityTimeoutMs)
 {
@@ -259,6 +259,9 @@ quint64 DisplayController::setPolicy(const QJsonObject &policy)
         return rejectOperation(
             OperationType::Policy, QString(), QString(),
             error, false);
+    if (ownsWakeGestures() && (patch.hasTap || patch.hasTilt) &&
+        !patch.hasAod && !patch.hasBlank)
+        return setWakeGestures(patch);
     if (!policySupported(patch))
         return rejectOperation(
             OperationType::Policy, QString(), QString(),
@@ -405,6 +408,22 @@ void DisplayController::notePhysicalWakeInput(
     scheduleNativeInactivity();
 }
 
+bool DisplayController::wakeGestureEnabled(WakeGesture gesture) const
+{
+    return gesture == WakeGesture::Tap ? m_tapToWake : m_tiltToWake;
+}
+
+bool DisplayController::handleWakeGesture(
+    WakeGesture gesture, qint64 inputMonotonicNs,
+    qint64 lifecycleRequestMonotonicNs)
+{
+    if (!ownsWakeGestures() || !wakeGestureEnabled(gesture) ||
+        !m_displayKnown || displayOn())
+        return false;
+    notePhysicalWakeInput(inputMonotonicNs, lifecycleRequestMonotonicNs);
+    return true;
+}
+
 quint64 DisplayController::acquireInputLease(
     const QString &owner, const QString &purpose, int ttlMs)
 {
@@ -527,8 +546,11 @@ QJsonObject DisplayController::state() const
                     (operation.type == OperationType::AcquireLease ||
                      (operation.type == OperationType::Display && operation.displayOn));
             });
-    // False when always-on, tilt and tap wake can't be configured.
+    // False when always-on and the per-profile input policy can't be
+    // configured. Tap and tilt wake can be available without it.
     result[QStringLiteral("input_policy_supported")] = supportsInputPolicy();
+    const bool gestures = ownsWakeGestures();
+    result[QStringLiteral("wake_gestures_supported")] = gestures;
     result[QStringLiteral("fault")] =
         m_fault.isEmpty() ? m_unknownReason : m_fault;
     result[QStringLiteral("fault_retryable")] = m_faultRetryable;
@@ -541,9 +563,9 @@ QJsonObject DisplayController::state() const
     result[QStringLiteral("aod_enabled")] =
         m_appliedPolicy.aodEnabled;
     result[QStringLiteral("tilt_enabled")] =
-        m_appliedPolicy.tiltEnabled;
+        gestures ? m_tiltToWake.load() : m_appliedPolicy.tiltEnabled;
     result[QStringLiteral("tap_enabled")] =
-        m_appliedPolicy.tapEnabled;
+        gestures ? m_tapToWake.load() : m_appliedPolicy.tapEnabled;
     result[QStringLiteral("blank_policy")] =
         m_appliedPolicy.blankPolicy;
     result[QStringLiteral("inactivity_timeout_ms")] = m_inactivityTimeoutMs;
@@ -1713,12 +1735,15 @@ void DisplayController::issueDisplayRequest(
     if (state == QLatin1String("on")) {
         emit displayOnRequested();
     } else if (!supportsInputPolicy()) {
-        // The panel takes the touch controller to sleep. With easy-wake left
-        // set by anyone it would keep scanning and drain the battery.
+        // The panel takes the touch controller to sleep. With easy-wake set
+        // it keeps scanning for a tap, which drains the battery, so that is
+        // only left on for someone who wants tap to wake.
+        const bool easyWake = m_tapToWake;
         QString reason;
-        if (!m_touchQuiesce(&reason)) {
+        if (!m_touchQuiesce(easyWake, &reason)) {
             qInfo().noquote()
-                << "DisplayController: easy-wake not cleared:" << reason;
+                << "DisplayController: easy-wake not"
+                << (easyWake ? "set:" : "cleared:") << reason;
         }
     }
     const quint64 requestId = m_backend->requestDisplayState(
@@ -2453,4 +2478,65 @@ bool DisplayController::setInactivityTimeoutMs(int ms)
     return true;
 }
 
+bool DisplayController::ownsWakeGestures() const
+{
+    return !supportsInputPolicy() && supportsDisplayLeases();
+}
 
+void DisplayController::setWakeGestureStatePath(const QString &path)
+{
+    m_wakeGestureStatePath = path;
+    loadWakeGestures();
+}
+
+void DisplayController::loadWakeGestures()
+{
+    QFile file(m_wakeGestureStatePath);
+    if (!ownsWakeGestures() || !file.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject saved =
+        QJsonDocument::fromJson(file.readAll()).object();
+    m_tapToWake = saved.value(QStringLiteral("tap")).toBool();
+    m_tiltToWake = saved.value(QStringLiteral("tilt")).toBool();
+}
+
+bool DisplayController::saveWakeGestures(bool tap, bool tilt)
+{
+    if (m_wakeGestureStatePath.isEmpty())
+        return true;
+    QDir().mkpath(QFileInfo(m_wakeGestureStatePath).absolutePath());
+    QSaveFile file(m_wakeGestureStatePath);
+    if (openStateFile(file)) {
+        file.write(QJsonDocument(QJsonObject{
+            {QStringLiteral("tap"), tap},
+            {QStringLiteral("tilt"), tilt}}).toJson(QJsonDocument::Compact));
+        if (file.commit())
+            return true;
+    }
+    qWarning() << "Display: cannot save wake gestures," << file.errorString();
+    return false;
+}
+
+quint64 DisplayController::setWakeGestures(const PolicyPatch &patch)
+{
+    const bool tap = patch.hasTap ? patch.tapEnabled : m_tapToWake.load();
+    const bool tilt = patch.hasTilt ? patch.tiltEnabled : m_tiltToWake.load();
+    const bool changed = tap != m_tapToWake || tilt != m_tiltToWake;
+    if (changed && !saveWakeGestures(tap, tilt))
+        return rejectOperation(
+            OperationType::Policy, QString(), QString(),
+            QStringLiteral("wake-gestures-not-saved"), true);
+    m_tapToWake = tap;
+    m_tiltToWake = tilt;
+    const quint64 operationId = ++m_nextOperationId;
+    QTimer::singleShot(0, this, [this, operationId]() {
+        QJsonObject result = resultBase(QStringLiteral("applied"));
+        result[QStringLiteral("retryable")] = false;
+        emit operationFinished(operationId, result);
+    });
+    if (changed) {
+        emit wakeGesturesChanged();
+        publishState(true);
+    }
+    return operationId;
+}

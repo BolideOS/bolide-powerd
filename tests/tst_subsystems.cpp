@@ -401,7 +401,19 @@ public:
         return applied;
     }
 
+    bool setWristTilt(bool enabled) override
+    {
+        ++tiltRequests;
+        if (enabled && tiltFailures-- > 0)
+            return false;
+        tilt = enabled;
+        return true;
+    }
+
     int quiesceCount = 0;
+    int tiltFailures = 0;
+    int tiltRequests = 0;
+    bool tilt = false;
 };
 
 class ReplayFailSensorController : public PreActiveSensorController
@@ -477,6 +489,7 @@ private slots:
     void testLeaseOwnsSubsystemUntilRelease();
     void testSettledEmptyOwnersArePruned();
     void testLeaseBurstReusesRecentObservations();
+    void testTouchOwnedByDisplayIsLeftAlone();
     void testStaleObservationsAreProbedAgain();
     void testEmptyOwnerRefreshDuringStartupSettles();
     void testCancelledInflightStartRemainsPending();
@@ -496,6 +509,7 @@ private slots:
     void testAudioIdleWatchdogOnlyTrustsAFullIdleStretch();
     void testAudioIdleWatchdogSparesAlarmsAndIsOffWithoutProbe();
     void testSensorRouterClearsPreexistingStateBeforeLeases();
+    void testSensorRouterRetriesTiltAfterFailedStart();
     void testProfileReapplyKeepsActiveSensorLeases();
     void testSensorRouterKeepsBackendWhenReplayFails();
     void testSensorRouterAcceptsLateDiscovery();
@@ -1496,6 +1510,33 @@ void TestSubsystems::testLeaseBurstReusesRecentObservations()
     QVERIFY2(runner.commands.isEmpty(),
              qPrintable(QStringLiteral("unexpected probes: %1")
                             .arg(runner.commands.size())));
+}
+
+void TestSubsystems::testTouchOwnedByDisplayIsLeftAlone()
+{
+    FakeSubsystemRunner runner;
+    for (const char *name : {"wifi", "bluetooth", "audio", "modem", "gnss"})
+        runner.states[QString::fromLatin1(name)] =
+            QStringLiteral("inactive");
+    // Armed for a tap by the display, which a touch job would undo.
+    runner.states[QStringLiteral("touch")] = QStringLiteral("active");
+    SubsystemController controller(&runner);
+    controller.setTouchOwnedByDisplay(true);
+    const QString sensors = QStringLiteral("sensors");
+    const QString tilt = QStringLiteral("wake-gesture");
+    QVERIFY(controller.requestRequirements(
+        tilt, {sensors}, QStringLiteral("tilt to wake")));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        controller.isApplied(tilt, sensors) &&
+            !controller.isTransitioning(), 5000);
+    QVERIFY(controller.requestRequirements(
+        tilt, {}, QStringLiteral("off")));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !controller.isApplied(tilt, sensors) &&
+            !controller.isTransitioning(), 5000);
+    for (const auto &command : runner.commands)
+        QVERIFY2(!command.second.contains(QStringLiteral("touch")),
+                 qPrintable(command.second.join(QLatin1Char(' '))));
 }
 
 void TestSubsystems::testStaleObservationsAreProbedAgain()
@@ -2501,6 +2542,36 @@ void TestSubsystems::testSensorRouterKeepsBackendWhenReplayFails()
     QVERIFY(router.isReady());
     QVERIFY(created->quiesceCount > 0);
     QVERIFY(router.setSensorInterval(QStringLiteral("heart_rate"), 1000));
+}
+
+void TestSubsystems::testSensorRouterRetriesTiltAfterFailedStart()
+{
+    FakeSubsystemRunner runner;
+    SubsystemController controller(&runner);
+    QVERIFY(controller.setRequirements(
+        QStringLiteral("health"), {QStringLiteral("sensors")},
+        QStringLiteral("health")));
+    PreActiveSensorController *backend = nullptr;
+    SensorControllerRouter router(&controller, [&](QObject *parent) {
+        return backend = new PreActiveSensorController(parent);
+    }, 0);
+    QVERIFY(router.isReady());
+    QTimer *retry = router.findChild<QTimer *>(QStringLiteral("tiltRetry"));
+    QVERIFY(retry);
+    retry->setInterval(1);
+
+    backend->tiltFailures = 2;
+    QVERIFY(!router.setWristTilt(true));
+    QTRY_VERIFY(backend->tilt);
+    QCOMPARE(backend->tiltRequests, 3);
+    QVERIFY(!retry->isActive());
+
+    // Turning it off ends the retries.
+    backend->tiltFailures = 1;
+    QVERIFY(!router.setWristTilt(true));
+    QVERIFY(router.setWristTilt(false));
+    QVERIFY(!retry->isActive());
+    QVERIFY(!backend->tilt);
 }
 
 void TestSubsystems::testProfileReapplyKeepsActiveSensorLeases()

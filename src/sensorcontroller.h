@@ -95,6 +95,13 @@ public:
     virtual bool setSensorInterval(const QString &sensorName, int intervalMs) = 0;
     virtual int appliedIntervalMs(const QString &sensorName) const = 0;
 
+    // Watch for the wrist being lifted, also while the panel is dark and the
+    // system suspended.
+    virtual bool setWristTilt(bool enabled)
+    {
+        return !enabled;
+    }
+
     // Read last sensor value (returns -1 if unavailable)
     virtual int lastHeartRate() const = 0;
     virtual qint64 lastStepCount() const = 0;
@@ -129,6 +136,7 @@ signals:
     void accelerometerReadingAvailable(
         const SensorReading &reading);
     void gpsReadingAvailable(const SensorReading &reading);
+    void wristTilted();
     void sensorError(const QString &sensorName, const QString &error);
     void backendChanged(const QString &backendName);
     void discoveryFinished(bool available);

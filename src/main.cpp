@@ -63,6 +63,15 @@ bool eventTypesContain(const unsigned char *types, int type)
     return types[type / 8] & (1U << (type % 8));
 }
 
+void holdForPhysicalInput()
+{
+    QString error;
+    if (!KernelWakeLock::acquire(
+            QStringLiteral("/sys/power"),
+            QByteArrayLiteral("bolide_native_input"), 2000, &error))
+        qWarning() << "Physical input suspend hold failed:" << error;
+}
+
 std::vector<PhysicalWakeInput> openPhysicalWakeInputs()
 {
     std::vector<PhysicalWakeInput> result;
@@ -75,7 +84,9 @@ std::vector<PhysicalWakeInput> openPhysicalWakeInputs()
 
     for (size_t i = 0; i < matches.gl_pathc; ++i) {
         const char *path = matches.gl_pathv[i];
-        int fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        int fd = ::open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) {
             qWarning() << "Cannot open physical wake input" << path
                        << strerror(errno);
@@ -204,6 +215,9 @@ int main(int argc, char *argv[])
         displayBackend.get(), &subsystems, &batteryMonitor, &app);
     displayController.setInactivityTimeoutStatePath(
         configDir + QLatin1String("/display-timeout.conf"));
+    displayController.setWakeGestureStatePath(
+        configDir + QLatin1String("/wake-gestures.conf"));
+    subsystems.setTouchOwnedByDisplay(nativeDisplayBackend != nullptr);
     SystemController systemController(&app);
     qInfo() << "System controller initialized, systemd available:"
             << systemController.isSystemdAvailable();
@@ -475,6 +489,31 @@ int main(int argc, char *argv[])
         QStringLiteral("health"),
         healthSubsystemRequirements(healthMonitor.effectiveSettings()),
         QStringLiteral("background health"));
+    auto applyTiltToWake = [&]() {
+        const bool tilt = displayController.wakeGestureEnabled(
+            DisplayController::WakeGesture::Tilt);
+        subsystems.requestRequirements(
+            QStringLiteral("wake-gesture"),
+            tilt ? QSet<QString>{QStringLiteral("sensors")}
+                 : QSet<QString>(),
+            QStringLiteral("tilt to wake"));
+        sensorRouter.setWristTilt(tilt);
+    };
+    QObject::connect(
+        &displayController, &DisplayController::wakeGesturesChanged,
+        &sensorRouter, applyTiltToWake);
+    // Does nothing while the sensor runs, and restarts one that was lost.
+    QObject::connect(
+        &displayController, &DisplayController::displayStateChanged,
+        &sensorRouter, [&](const QString &state) {
+        if (state == QLatin1String("off") &&
+            displayController.wakeGestureEnabled(
+                DisplayController::WakeGesture::Tilt))
+            sensorRouter.setWristTilt(true);
+    });
+    if (displayController.wakeGestureEnabled(
+            DisplayController::WakeGesture::Tilt))
+        applyTiltToWake();
 
     QDBusConnection bus = QDBusConnection::systemBus();
     if (!bus.isConnected()) {
@@ -896,9 +935,36 @@ int main(int argc, char *argv[])
         mcuHistory.setEnabled(true);
         mcuHistory.requestSync(QStringLiteral("boot"));
     });
-    // Physical buttons control wake/toggle. Pointer devices are observed only
-    // while active to extend the current on-screen interaction window; their
-    // key edges never wake a powered-off display.
+    // A lifted wrist or a tap lights a dark panel if the user wants that, and
+    // never turns a lit one off. Callable from any thread.
+    const auto wakeByGesture = [&userLifecycle, &displayController,
+                                nativeDisplayBackend](
+                                   DisplayController::WakeGesture gesture,
+                                   qint64 timestampNs) {
+        if (!displayController.wakeGestureEnabled(gesture))
+            return;
+        holdForPhysicalInput();
+        QMetaObject::invokeMethod(
+            &userLifecycle,
+            [&userLifecycle, &displayController, nativeDisplayBackend,
+             gesture, timestampNs]() {
+                if (!displayController.handleWakeGesture(
+                        gesture, timestampNs, monotonicNanoseconds()))
+                    return;
+                userLifecycle.notePhysicalWakeInput();
+                userLifecycle.handleSystemWake(
+                    nativeDisplayBackend && displayController.available());
+            },
+            Qt::QueuedConnection);
+    };
+    QObject::connect(
+        &sensorRouter, &SensorController::wristTilted, &userLifecycle,
+        [wakeByGesture]() {
+            wakeByGesture(DisplayController::WakeGesture::Tilt,
+                          monotonicNanoseconds());
+        });
+    // Physical buttons control wake/toggle. Pointer devices extend the current
+    // on-screen interaction window, and wake a dark panel with tap to wake.
     MceCompatibilityBridge *mceBridge = mceCompatibility.get();
     int wakeInputStopPipe[2] = {-1, -1};
     std::thread wakeInputThread;
@@ -907,7 +973,7 @@ int main(int argc, char *argv[])
                    << strerror(errno);
     } else {
         wakeInputThread = std::thread([&userLifecycle, &displayController,
-                                       mceBridge,
+                                       mceBridge, wakeByGesture,
                                        &wakeInputStopPipe,
                                        nativeDisplayBackend]() {
             runPhysicalInputReader(
@@ -927,12 +993,23 @@ int main(int argc, char *argv[])
                                       static_cast<qint64>(event.input_event_usec) *
                                           1000
                                 : monotonicNanoseconds();
+                        if (isTapWakeKey(event)) {
+                            liftStuckContacts(input);
+                            wakeByGesture(
+                                DisplayController::WakeGesture::Tap,
+                                timestampNs);
+                        }
                         // Contact edges bypass the throttle: a stationary
                         // held finger emits no further events, so the display
                         // must learn about the press and the lift directly.
                         if (updateTouchContact(input, event)) {
                             input.lastInteractionNs = timestampNs;
                             const bool contactDown = input.contactDown;
+                            if (contactDown) {
+                                wakeByGesture(
+                                    DisplayController::WakeGesture::Tap,
+                                    timestampNs);
+                            }
                             QMetaObject::invokeMethod(
                                 &displayController,
                                 [&displayController, contactDown]() {
@@ -956,19 +1033,6 @@ int main(int argc, char *argv[])
                         return;
                     }
                     if (event.type == EV_KEY && event.value == 1) {
-                        if (nativeDisplayBackend) {
-                            QString error;
-                            // Cover the reader-to-Qt handoff without touching
-                            // QObject state from this input thread.
-                            if (!KernelWakeLock::acquire(
-                                    QStringLiteral("/sys/power"),
-                                    QByteArrayLiteral("bolide_native_input"),
-                                    2000, &error)) {
-                                qWarning() << "Physical input suspend hold failed:"
-                                           << error;
-                            }
-                        }
-                        const bool physicalButton = true;
                         const qint64 timestampNs =
                             input.monotonicTimestamp
                                 ? static_cast<qint64>(event.input_event_sec) *
@@ -976,37 +1040,35 @@ int main(int argc, char *argv[])
                                       static_cast<qint64>(event.input_event_usec) *
                                           1000
                                 : monotonicNanoseconds();
+                        // Beluga's sensor hub raises this key for a lifted
+                        // wrist. It is no button and must not toggle.
+                        if (event.code == KEY_F11) {
+                            wakeByGesture(
+                                DisplayController::WakeGesture::Tilt,
+                                timestampNs);
+                            return;
+                        }
+                        // Cover the reader-to-Qt handoff without touching
+                        // QObject state from this input thread.
+                        if (nativeDisplayBackend)
+                            holdForPhysicalInput();
                         QMetaObject::invokeMethod(
                             &userLifecycle,
                             [&userLifecycle, &displayController,
                              mceBridge,
                              nativeDisplayBackend,
-                             physicalButton,
                              timestampNs]() {
-                                const qint64 lifecycleRequestNs =
-                                    monotonicNanoseconds();
-                                const bool wake =
-                                    physicalButton
-                                    ? displayController
-                                        .handlePhysicalButtonInput(
-                                            timestampNs,
-                                            lifecycleRequestNs)
-                                    : true;
-                                if (wake) {
-                                    if (!physicalButton) {
-                                        displayController.notePhysicalWakeInput(
-                                            timestampNs,
-                                            lifecycleRequestNs);
-                                    }
-                                    userLifecycle.notePhysicalWakeInput();
-                                    if (mceBridge &&
-                                        physicalButton) {
-                                        mceBridge->notePhysicalWakeInput();
-                                    }
-                                    userLifecycle.handleSystemWake(
-                                        nativeDisplayBackend &&
-                                        displayController.available());
-                                }
+                                if (!displayController
+                                         .handlePhysicalButtonInput(
+                                             timestampNs,
+                                             monotonicNanoseconds()))
+                                    return;
+                                userLifecycle.notePhysicalWakeInput();
+                                if (mceBridge)
+                                    mceBridge->notePhysicalWakeInput();
+                                userLifecycle.handleSystemWake(
+                                    nativeDisplayBackend &&
+                                    displayController.available());
                             },
                             Qt::QueuedConnection);
                     }

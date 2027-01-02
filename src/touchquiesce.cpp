@@ -26,9 +26,10 @@ bool fail(QString *reason, const char *text)
 
 namespace TouchQuiesce {
 
-bool disableEasyWake(const QString &driverRoot, bool requireSysDevices,
-                     QString *reason)
+bool setEasyWake(bool enable, const QString &driverRoot,
+                 bool requireSysDevices, QString *reason)
 {
+    const QByteArray wanted(enable ? "1" : "0");
     const QDir root(driverRoot);
     if (!root.exists())
         return fail(reason, "touch-driver-missing");
@@ -75,7 +76,7 @@ bool disableEasyWake(const QString &driverRoot, bool requireSysDevices,
     const QString node = device + QLatin1String("/easy_wakeup_enable");
     if (!readTrimmed(node, &value))
         return fail(reason, "touch-read-failed");
-    if (value == QLatin1String("0"))
+    if (value == QLatin1String(wanted))
         return true;
 
     // The controller drops the write once it is asleep, so refuse to try then.
@@ -87,21 +88,21 @@ bool disableEasyWake(const QString &driverRoot, bool requireSysDevices,
     QFile out(node);
     if (!out.open(QIODevice::WriteOnly | QIODevice::Unbuffered))
         return fail(reason, "touch-node-not-writable");
-    const bool written = out.write("0\n") == 2;
+    const bool written = out.write(wanted + '\n') == 2;
     out.close();
     if (!written)
         return fail(reason, "touch-write-failed");
     if (!readTrimmed(node, &value))
         return fail(reason, "touch-read-failed");
-    if (value != QLatin1String("0"))
+    if (value != QLatin1String(wanted))
         return fail(reason, "touch-readback-mismatch");
     return true;
 }
 
-bool disableEasyWake(QString *reason)
+bool setEasyWake(bool enable, QString *reason)
 {
-    return disableEasyWake(
-        QString::fromLatin1(kDefaultDriverRoot), true, reason);
+    return setEasyWake(
+        enable, QString::fromLatin1(kDefaultDriverRoot), true, reason);
 }
 
 } // namespace TouchQuiesce

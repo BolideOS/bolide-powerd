@@ -24,6 +24,12 @@ struct PhysicalWakeInput {
 // reported one; input.contactDown then holds the new state.
 bool updateTouchContact(PhysicalWakeInput &input, const input_event &event);
 
+// The cyttsp5 kernel driver reports a tap on a sleeping panel as a finger at a
+// fixed spot followed by KEY_WAKEUP, and never lifts that finger. Every reader
+// would see it held until the slot is used again, so lift it for all of them.
+bool isTapWakeKey(const input_event &event);
+void liftStuckContacts(const PhysicalWakeInput &input);
+
 using PhysicalInputDiscovery = std::function<std::vector<PhysicalWakeInput>()>;
 using PhysicalInputCallback =
     std::function<void(PhysicalWakeInput &, const input_event &)>;

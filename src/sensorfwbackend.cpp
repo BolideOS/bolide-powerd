@@ -144,6 +144,7 @@ private:
 namespace {
 
 const auto SENSOR_SERVICE = QStringLiteral("com.nokia.SensorService");
+const auto WRIST_SENSOR = QStringLiteral("wristgesturesensor");
 const auto SENSOR_MANAGER_PATH = QStringLiteral("/SensorManager");
 const auto SENSOR_MANAGER_INTERFACE = QStringLiteral("local.SensorManager");
 
@@ -296,6 +297,7 @@ SensorFwBackend::SensorFwBackend(
     m_sensorInterfaceMap[QStringLiteral("pressuresensor")] = QStringLiteral("local.PressureSensor");
     m_sensorInterfaceMap[QStringLiteral("compasssensor")] = QStringLiteral("local.CompassSensor");
     m_sensorInterfaceMap[QStringLiteral("alssensor")] = QStringLiteral("local.ALSSensor");
+    m_sensorInterfaceMap[WRIST_SENSOR] = QStringLiteral("local.WristGestureSensor");
 
     connect(&m_gnss, &GnssReceiver::fix, this, &SensorFwBackend::onGpsFix);
     connect(&m_gnss, &GnssReceiver::fault,
@@ -1602,6 +1604,7 @@ void SensorFwBackend::drainSensorDataSocket(
     QLocalSocket *socket = it->dataSocket;
     const bool accelerometer =
         sensorId == sensorIdFor(QStringLiteral("accelerometer"));
+    bool received = false;
     QList<SensorFwTimedXyz> accelerometerSamples;
     for (int chunk = 0;
          chunk < SENSOR_DATA_DRAIN_CHUNKS &&
@@ -1615,6 +1618,7 @@ void SensorFwBackend::drainSensorDataSocket(
         if (bytes <= 0) {
             break;
         }
+        received = true;
         if (!accelerometer)
             continue;
         it = m_activeSensors.find(sensorId);
@@ -1628,6 +1632,17 @@ void SensorFwBackend::drainSensorDataSocket(
     for (const SensorFwTimedXyz &sample : accelerometerSamples)
         processAccelerometerSample(
             sample.timestamp, sample.x, sample.y, sample.z);
+    // The sensor reports once per gesture, so the report is all that matters.
+    if (received && sensorId == WRIST_SENSOR)
+        emit wristTilted();
+}
+
+bool SensorFwBackend::setWristTilt(bool enabled)
+{
+    // On change only, so the interval has no cost. The override keeps it
+    // going while the panel is dark.
+    return enabled ? startSensor(WRIST_SENSOR, 200, true)
+                   : stopSensor(WRIST_SENSOR);
 }
 
 bool SensorFwBackend::releaseSensorSession(
@@ -1856,7 +1871,8 @@ bool SensorFwBackend::startSensor(const QString &sensorId, int intervalMs,
         return false;
     }
     if (active->standbyOverride != standbyOverride) {
-        // Only a health/workout lease overrides SensorFW's display-off standby.
+        // Only a health/workout lease or tilt to wake overrides SensorFW's
+        // display-off standby.
         const QDBusReply<bool> overrideReply = callSensor(
             session, QStringLiteral("setStandbyOverride"),
             QVariantList{sessionId, standbyOverride});

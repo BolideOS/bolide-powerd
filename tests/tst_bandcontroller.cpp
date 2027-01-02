@@ -218,6 +218,7 @@ private slots:
     void testPolicyValidation();
     void testPolicyPersistence();
     void testHeartRate();
+    void testTiltToWake();
     void testMidWindowStart();
     void testPolicyChangeInWindow();
     void testManualEnter_data();
@@ -747,8 +748,9 @@ void TestBandController::testJsonShape()
                           "estimated_percent_per_hour_min", "heart_rate",
                           "heart_rate_supported", "last",
                           "min_battery_percent", "next_entry_epoch",
-                          "next_wake_epoch", "state", "vetoes",
-                          "wake_minute"}));
+                          "next_wake_epoch", "state", "tilt_to_wake",
+                          "vetoes", "wake_minute"}));
+    QCOMPARE(object.value(QStringLiteral("tilt_to_wake")).toBool(), false);
     QCOMPARE(object.value(QStringLiteral("heart_rate")).toBool(), false);
     QCOMPARE(object.value(QStringLiteral("heart_rate_supported")).toBool(),
              false);
@@ -983,7 +985,7 @@ void TestBandController::testEntryWritesRequestAndLaunches()
     QVERIFY(!rig.abortAtLaunch);
     QCOMPARE(rig.request(),
              QStringLiteral("issued_unix=%1\nexpires_unix=%2\n"
-                            "wake_epoch=%3\nreason=window\n")
+                            "wake_epoch=%3\nreason=window\ntilt=0\n")
                  .arg(issued).arg(issued + 60).arg(wake));
     QVERIFY(QFileInfo(rig.requestPath()).permissions() &
             QFileDevice::ReadOther);
@@ -1428,6 +1430,10 @@ void TestBandController::testPolicyValidation_data()
         << QStringLiteral("{\"heart_rate\":true}") << true << true;
     QTest::newRow("heart rate already off")
         << QStringLiteral("{\"heart_rate\":false}") << true << false;
+    QTest::newRow("tilt to wake on")
+        << QStringLiteral("{\"tilt_to_wake\":true}") << true << true;
+    QTest::newRow("tilt to wake as a number")
+        << QStringLiteral("{\"tilt_to_wake\":1}") << false << false;
     QTest::newRow("empty object") << QStringLiteral("{}") << true << false;
     QTest::newRow("same values")
         << QStringLiteral("{\"enabled\":false,\"bedtime_minute\":1380}")
@@ -1605,7 +1611,7 @@ void TestBandController::testHeartRate()
         rig.entryTimer->fire();
         QCOMPARE(rig.launches, 1);
         QVERIFY2(rig.request().endsWith(
-                     QStringLiteral("reason=window\nhr=%1\n").arg(on ? 1 : 0)),
+                     QStringLiteral("reason=window\nhr=%1\ntilt=0\n").arg(on ? 1 : 0)),
                  qPrintable(rig.request()));
     }
 
@@ -1619,6 +1625,26 @@ void TestBandController::testHeartRate()
     QCOMPARE(spy.count(), 1);
     QCOMPARE(rig.entryTimer->atMs, due);
     QCOMPARE(rig.band->state(), BandController::State::WaitingIdle);
+}
+
+void TestBandController::testTiltToWake()
+{
+    Rig rig;
+    rig.begin(true);
+    const qint64 due = rig.entryTimer->atMs;
+    rig.advance(120000);
+    QVERIFY(rig.band->setSchedule(QStringLiteral("{\"tilt_to_wake\":true}")));
+    QCOMPARE(rig.entryTimer->atMs, due);
+
+    // The choice survives a restart and reaches the helper.
+    rig.band = rig.makeController();
+    rig.band->start();
+    QCOMPARE(rig.json().value(QStringLiteral("tilt_to_wake")).toBool(), true);
+    rig.advance(600000);
+    rig.entryTimer->fire();
+    QCOMPARE(rig.launches, 1);
+    QVERIFY2(rig.request().endsWith(QStringLiteral("\ntilt=1\n")),
+             qPrintable(rig.request()));
 }
 
 void TestBandController::testMidWindowStart()
@@ -1734,7 +1760,7 @@ void TestBandController::testManualEnter()
     QCOMPARE(rig.launches, 1);
     QCOMPARE(rig.request(),
              QStringLiteral("issued_unix=%1\nexpires_unix=%2\n"
-                            "wake_epoch=%3\nreason=manual\n")
+                            "wake_epoch=%3\nreason=manual\ntilt=0\n")
                  .arg(issued).arg(issued + 60).arg(issued + seconds));
     QCOMPARE(reply.value(QStringLiteral("detail")).toString(),
              QStringLiteral("entering wake_epoch=%1").arg(issued + seconds));
@@ -1789,7 +1815,7 @@ void TestBandController::testManualVetoes()
                 .value(QStringLiteral("ok")).toBool());
     QCOMPARE(later.request(),
              QStringLiteral("issued_unix=%1\nexpires_unix=%2\n"
-                            "wake_epoch=%3\nreason=manual\n")
+                            "wake_epoch=%3\nreason=manual\ntilt=0\n")
                  .arg(later.wallMs / 1000)
                  .arg(later.wallMs / 1000 + 60)
                  .arg(later.wallMs / 1000 + 3600 - 120));
@@ -1861,7 +1887,7 @@ void TestBandController::testManualIgnoresWindowRules()
     const qint64 now = rig.wallMs / 1000;
     QCOMPARE(rig.request(),
              QStringLiteral("issued_unix=%1\nexpires_unix=%2\n"
-                            "wake_epoch=%3\nreason=manual\n")
+                            "wake_epoch=%3\nreason=manual\ntilt=0\n")
                  .arg(now).arg(now + 60).arg(now + 600));
     QCOMPARE(rig.band->enterBand(QStringLiteral("manual"))
                  .value(QStringLiteral("detail")).toString(),

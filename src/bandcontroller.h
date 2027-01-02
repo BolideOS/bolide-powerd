@@ -158,6 +158,10 @@ public:
         // persisted switch for NORMAL and BAND, so a BAND entry with this
         // off turns it off and the exit hook turns it back on.
         bool heartRate = false;
+        // Let a wrist lift light the BAND face. Off means only the side
+        // button does, which also costs less battery. Like heart rate it is a
+        // switch the MCU keeps, so the exit hook turns it back on.
+        bool tiltToWake = false;
         int idleBeforeEnterS = 600;
     };
 
@@ -211,9 +215,9 @@ public:
 
     QJsonObject toJson();
     // Partial update of enabled, bedtime_minute, wake_minute,
-    // min_battery_percent and heart_rate (bool; it only applies from the
-    // next entry and leaves the window state alone). Anything else, or any
-    // out-of-range value, changes nothing.
+    // min_battery_percent, heart_rate and tilt_to_wake (bools; they only
+    // apply from the next entry and leave the window state alone). Anything
+    // else, or any out-of-range value, changes nothing.
     bool setSchedule(const QString &json);
     // {"ok": bool, "detail": string}. "manual[:s]" enters now; "idle[:s]"
     // turns the panel off first and enters once it is off.

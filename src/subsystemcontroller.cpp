@@ -458,9 +458,18 @@ void SubsystemController::beginAsyncRequirements()
         appliedUnion().contains(touch) != desiredUnion().contains(touch) &&
         withoutTouch(m_appliedRequirements) == withoutTouch(m_asyncSnapshot);
 
-    const QMap<QString, State> trusted =
+    QMap<QString, State> trusted =
         settled && !resetSensors && !touchOnly
             ? trustedObservations(m_asyncSnapshot) : QMap<QString, State>();
+    if (m_touchOwnedByDisplay && !desiredUnion().contains(touch)) {
+        State &state = trusted[touch];
+        state = State();
+        state.value = QStringLiteral("inactive");
+        state.reason = QStringLiteral("consumers-stopped-hardware-stopped");
+        state.hardwareValue = QStringLiteral("inactive");
+        state.hardwareReason = QStringLiteral("stopped");
+        state.verifiedAtMs = QDateTime::currentMSecsSinceEpoch();
+    }
 
     if (!m_asyncTransactions) {
         const AsyncResult result =
