@@ -11,6 +11,8 @@ struct PhysicalWakeInput {
     bool monotonicTimestamp;
     bool physicalButton;
     qint64 lastInteractionNs = 0;
+    // Keys of a button device that the wearer may give an action.
+    std::vector<int> assignableKeys;
     // Pointer contact state, derived from MT protocol B slots or BTN_TOUCH.
     int mtSlot = 0;
     quint64 mtActiveSlots = 0;

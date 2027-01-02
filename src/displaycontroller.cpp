@@ -328,6 +328,18 @@ bool DisplayController::handlePhysicalButtonInput(
     return true;
 }
 
+bool DisplayController::wakeForButton(
+    qint64 physicalInputMonotonicNs,
+    qint64 lifecycleRequestMonotonicNs)
+{
+    noteUserInteraction();
+    if (displayOn() && !m_blankOwed)
+        return false;
+    notePhysicalWakeInput(
+        physicalInputMonotonicNs, lifecycleRequestMonotonicNs);
+    return true;
+}
+
 void DisplayController::noteUserInteraction()
 {
     cancelPendingInactivityBlank();

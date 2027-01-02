@@ -26,6 +26,7 @@ class DisplayController;
 class SystemController;
 class RadioSyncScheduler;
 class BandController;
+class ButtonActions;
 class HeartRateStrap;
 class McuHistorySync;
 class PhoneHealth;
@@ -55,6 +56,7 @@ public:
     // history, and relays its imports as HealthDataUpdated.
     void setMcuHistorySync(McuHistorySync *sync);
     void setHeartRateStrap(HeartRateStrap *strap);
+    void setButtonActions(ButtonActions *buttons);
     // Which callers may pair a phone, and which is the sync service itself.
     using CallerCheck = std::function<bool(const QString &caller)>;
     void setPhoneSync(PhoneSync *sync, PhoneHealth *health,
@@ -190,6 +192,10 @@ public Q_SLOTS:
     // Connects for a minute. False without a strap.
     bool CheckHeartRateStrap();
 
+    // The buttons beside the power key and what each of them does.
+    QString GetButtons();
+    bool SetButtonAction(int code, const QString &action);
+
     // Sync with the phone. SyncNow turns Bluetooth on for it and returns
     // "started", "already_on", "running", "airplane" or "failed".
     QString SyncNow();
@@ -239,6 +245,9 @@ Q_SIGNALS:
     void RadioOffScheduleChanged();
     void BandScheduleChanged();
     void HeartRateStrapChanged();
+    void ButtonsChanged();
+    // `woke`: the press lit the screen.
+    void ButtonPressed(int code, const QString &action, bool woke);
     void PhoneSyncChanged();
     void PhoneHealthChanged(bool urgent);
     void PhoneSearchSlowed();
@@ -286,6 +295,7 @@ private:
     BandController *m_band;
     McuHistorySync *m_mcuSync = nullptr;
     HeartRateStrap *m_strap = nullptr;
+    ButtonActions *m_buttons = nullptr;
     PhoneSync *m_phoneSync = nullptr;
     PhoneHealth *m_phoneHealth = nullptr;
     CallerCheck m_isUser;

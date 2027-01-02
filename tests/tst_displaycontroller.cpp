@@ -373,6 +373,7 @@ private slots:
     void rapidTogglingNeverWaitsForTouch();
     void wakeGesturesAreChosenAndKept();
     void wakeGestureOnlyLightsADarkPanel();
+    void openingButtonNeverBlanks();
     void buttonGoesDarkWhileLeaseHoldsScreen();
     void touchQuiesceWritesEasyWakeOnlyWhenSafe();
     void lowPowerDisplayCapabilitiesDefaultToFalse();
@@ -726,6 +727,30 @@ void TestDisplayController::wakeGestureOnlyLightsADarkPanel()
     // The panel goes dark again by itself.
     QTRY_VERIFY_WITH_TIMEOUT(
         m_display->m_nativeInactivityTimer.isActive(), 1000);
+}
+
+void TestDisplayController::openingButtonNeverBlanks()
+{
+    startNativeOn();
+    QVERIFY(!m_display->wakeForButton(2000000, 2005000));
+    QVERIFY(m_display->displayOn());
+    QCOMPARE(pendingOff(), quint64(0));
+
+    // A press while the panel is on its way off still ends up lit.
+    m_display->requestDisplayState(false);
+    QTRY_VERIFY_WITH_TIMEOUT(pendingOff() != 0, 1000);
+    QVERIFY(m_display->wakeForButton(3000000, 3005000));
+    finishBlank();
+    finishDisplayReadback(QStringLiteral("on"));
+    QVERIFY(m_display->displayOn());
+
+    m_display->requestDisplayState(false);
+    finishBlank();
+    QTRY_VERIFY_WITH_TIMEOUT(m_display->m_currentOperationId == 0, 1000);
+    QVERIFY(!m_display->displayOn());
+    QVERIFY(m_display->wakeForButton(4000000, 4005000));
+    finishDisplayReadback(QStringLiteral("on"));
+    QVERIFY(m_display->displayOn());
 }
 
 void TestDisplayController::rapidTogglingNeverWaitsForTouch()

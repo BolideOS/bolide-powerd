@@ -12,6 +12,7 @@
 #include <QDBusPendingReply>
 #include <QDBusServer>
 #include <array>
+#include <linux/input.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -26,6 +27,7 @@
 #include "audioleasemanager.h"
 #include "wakeleasemanager.h"
 #include "bandcontroller.h"
+#include "buttonactions.h"
 #include "heartratestrap.h"
 #include "subsystemcontroller.h"
 
@@ -148,6 +150,7 @@ private slots:
     void testAudioLeaseApi();
     void testWakeLeaseApi();
     void testHeartRateStrapApi();
+    void testButtonApi();
     void testBandApi();
     void testGetHealthSummary();
     void testHealthSettingsDbusAndFileShareValidationAndSignal();
@@ -1065,6 +1068,10 @@ void TestDBusInterface::testDisplayDbusContract()
          QStringLiteral("s->s")},
         {QStringLiteral("CancelBand"),
          QStringLiteral("->b")},
+        {QStringLiteral("GetButtons"),
+         QStringLiteral("->s")},
+        {QStringLiteral("SetButtonAction"),
+         QStringLiteral("is->b")},
         {QStringLiteral("GetHeartRateStrap"),
          QStringLiteral("->s")},
         {QStringLiteral("SetHeartRateStrap"),
@@ -1089,6 +1096,9 @@ void TestDBusInterface::testDisplayDbusContract()
         QString());
     QVERIFY(signalSignatures.contains(
         QStringLiteral("HeartRateStrapChanged")));
+    QCOMPARE(signalSignatures.value(
+        QStringLiteral("ButtonPressed")),
+        QStringLiteral("isb"));
 }
 
 void TestDBusInterface::testGetHealthSummary()
@@ -2742,6 +2752,60 @@ void TestDBusInterface::testHeartRateStrapApi()
     QCOMPARE(state.value(QStringLiteral("bpm")).toInt(-1), 0);
     QVERIFY(m_interface->CheckHeartRateStrap());
     m_interface->setHeartRateStrap(nullptr);
+}
+
+void TestDBusInterface::testButtonApi()
+{
+    QCOMPARE(m_interface->GetButtons(), QStringLiteral("[]"));
+    QVERIFY(!m_interface->SetButtonAction(750, QStringLiteral("today")));
+
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    const QString path = root.filePath(QStringLiteral("new/buttons.json"));
+    const auto actions = [](const QString &json) {
+        QMap<int, QString> result;
+        for (const auto &button :
+             QJsonDocument::fromJson(json.toUtf8()).array()) {
+            const QJsonObject object = button.toObject();
+            result.insert(object.value(QStringLiteral("code")).toInt(),
+                          object.value(QStringLiteral("action")).toString());
+        }
+        return result;
+    };
+    {
+        ButtonActions buttons(path);
+        m_interface->setButtonActions(&buttons);
+        QSignalSpy changed(m_interface, &DBusInterface::ButtonsChanged);
+        QSignalSpy pressed(m_interface, &DBusInterface::ButtonPressed);
+        QVERIFY(!ButtonActions::assignable(KEY_POWER));
+        buttons.setAvailable({751, 750, 750});
+        QCOMPARE(changed.count(), 1);
+        buttons.setAvailable({750, 751});
+        QCOMPARE(changed.count(), 1);
+
+        QVERIFY(!m_interface->SetButtonAction(752, QStringLiteral("today")));
+        QVERIFY(!m_interface->SetButtonAction(750, QStringLiteral("a b")));
+        QCOMPARE(changed.count(), 1);
+        QVERIFY(m_interface->SetButtonAction(751, QStringLiteral("workout")));
+        QCOMPARE(changed.count(), 2);
+        QCOMPARE(actions(m_interface->GetButtons()),
+                 (QMap<int, QString>{{750, QString()},
+                                     {751, QStringLiteral("workout")}}));
+        buttons.press(751, true);
+        QCOMPARE(pressed.count(), 1);
+        QCOMPARE(pressed.first(), (QVariantList{
+            751, QStringLiteral("workout"), true}));
+        m_interface->setButtonActions(nullptr);
+    }
+    // The choice outlives the daemon, also for a button not found yet.
+    ButtonActions reloaded(path);
+    QCOMPARE(reloaded.toJson(), QStringLiteral("[]"));
+    reloaded.setAvailable({751});
+    QCOMPARE(actions(reloaded.toJson()),
+             (QMap<int, QString>{{751, QStringLiteral("workout")}}));
+    QVERIFY(reloaded.setAction(751, QString()));
+    QCOMPARE(actions(reloaded.toJson()),
+             (QMap<int, QString>{{751, QString()}}));
 }
 
 void TestDBusInterface::testBandApi()

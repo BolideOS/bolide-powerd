@@ -52,6 +52,7 @@
 #include "displaycontroller.h"
 #include "unixsignalnotifier.h"
 #include "physicalinputreader.h"
+#include "buttonactions.h"
 #include "monotonic.h"
 #include "kernelwakelock.h"
 #include "common.h"
@@ -61,6 +62,19 @@ namespace {
 bool eventTypesContain(const unsigned char *types, int type)
 {
     return types[type / 8] & (1U << (type % 8));
+}
+
+std::vector<int> assignableKeys(int fd)
+{
+    std::vector<int> result;
+    unsigned char keys[(KEY_MAX + 8) / 8] = {};
+    if (::ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0)
+        return result;
+    for (int code = 0; code <= KEY_MAX; ++code) {
+        if (eventTypesContain(keys, code) && ButtonActions::assignable(code))
+            result.push_back(code);
+    }
+    return result;
 }
 
 void holdForPhysicalInput()
@@ -128,6 +142,8 @@ std::vector<PhysicalWakeInput> openPhysicalWakeInputs()
             input_absinfo slot = {};
             if (::ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &slot) == 0)
                 result.back().mtSlot = slot.value;
+        } else {
+            result.back().assignableKeys = assignableKeys(fd);
         }
     }
     globfree(&matches);
@@ -230,6 +246,7 @@ int main(int argc, char *argv[])
         &profileManager, &subsystems, sensorController, &sensorLeases,
         &healthMonitor, &healthStore);
     UserLifecycleController userLifecycle;
+    ButtonActions buttonActions(configDir + QLatin1String("/buttons.json"));
 
     // Automation engine
     AutomationEngine automationEngine(&profileManager, &batteryMonitor);
@@ -756,6 +773,7 @@ int main(int argc, char *argv[])
                             &displayController, &systemController,
                             &audioLeases, &wakeLeases, &radioSync,
                             &radioOffSchedule, &band);
+    dbusIface.setButtonActions(&buttonActions);
     QObject::connect(&phoneSearch, &PhoneSearch::slowed,
                      &dbusIface, &DBusInterface::PhoneSearchSlowed);
     dbusIface.setPhoneSync(
@@ -973,12 +991,27 @@ int main(int argc, char *argv[])
                    << strerror(errno);
     } else {
         wakeInputThread = std::thread([&userLifecycle, &displayController,
+                                       &buttonActions,
                                        mceBridge, wakeByGesture,
                                        &wakeInputStopPipe,
                                        nativeDisplayBackend]() {
             runPhysicalInputReader(
                 wakeInputStopPipe[0], QStringLiteral("/dev/input"),
-                openPhysicalWakeInputs,
+                [&buttonActions]() {
+                    auto inputs = openPhysicalWakeInputs();
+                    QList<int> buttons;
+                    for (const auto &input : inputs) {
+                        for (const int key : input.assignableKeys)
+                            buttons.append(key);
+                    }
+                    QMetaObject::invokeMethod(
+                        &buttonActions,
+                        [&buttonActions, buttons]() {
+                            buttonActions.setAvailable(buttons);
+                        },
+                        Qt::QueuedConnection);
+                    return inputs;
+                },
                 [&](PhysicalWakeInput &input, const input_event &event) {
                     if (!input.physicalButton) {
                         if (event.type != EV_SYN &&
@@ -1055,20 +1088,35 @@ int main(int argc, char *argv[])
                         QMetaObject::invokeMethod(
                             &userLifecycle,
                             [&userLifecycle, &displayController,
-                             mceBridge,
+                             &buttonActions, mceBridge,
                              nativeDisplayBackend,
-                             timestampNs]() {
-                                if (!displayController
-                                         .handlePhysicalButtonInput(
-                                             timestampNs,
-                                             monotonicNanoseconds()))
+                             code = event.code, timestampNs]() {
+                                const bool opens =
+                                    ButtonActions::assignable(code) &&
+                                    buttonActions.action(code) !=
+                                        ButtonActions::Screen;
+                                if (opens && buttonActions.action(code) ==
+                                                 ButtonActions::None)
                                     return;
-                                userLifecycle.notePhysicalWakeInput();
-                                if (mceBridge)
+                                const qint64 nowNs = monotonicNanoseconds();
+                                const bool wakes = opens
+                                    ? displayController.wakeForButton(
+                                          timestampNs, nowNs)
+                                    : displayController
+                                          .handlePhysicalButtonInput(
+                                              timestampNs, nowNs);
+                                // A press also quiets a ringing alarm. One
+                                // that blanks reports that by itself.
+                                if (mceBridge && (wakes || opens))
                                     mceBridge->notePhysicalWakeInput();
-                                userLifecycle.handleSystemWake(
-                                    nativeDisplayBackend &&
-                                    displayController.available());
+                                if (wakes) {
+                                    userLifecycle.notePhysicalWakeInput();
+                                    userLifecycle.handleSystemWake(
+                                        nativeDisplayBackend &&
+                                        displayController.available());
+                                }
+                                if (opens)
+                                    buttonActions.press(code, wakes);
                             },
                             Qt::QueuedConnection);
                     }

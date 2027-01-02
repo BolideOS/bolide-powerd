@@ -10,6 +10,7 @@
 #include "userlifecyclecontroller.h"
 #include "displaycontroller.h"
 #include "systemcontroller.h"
+#include "buttonactions.h"
 #include "heartratestrap.h"
 #include "phonehealth.h"
 #include "phonesync.h"
@@ -679,6 +680,17 @@ void DBusInterface::setMcuHistorySync(McuHistorySync *sync)
         });
 }
 
+void DBusInterface::setButtonActions(ButtonActions *buttons)
+{
+    m_buttons = buttons;
+    if (!m_buttons)
+        return;
+    connect(buttons, &ButtonActions::changed,
+            this, &DBusInterface::ButtonsChanged);
+    connect(buttons, &ButtonActions::pressed,
+            this, &DBusInterface::ButtonPressed);
+}
+
 void DBusInterface::setHeartRateStrap(HeartRateStrap *strap)
 {
     m_strap = strap;
@@ -1226,6 +1238,16 @@ QString DBusInterface::EnterBand(const QString &reason)
 bool DBusInterface::CancelBand()
 {
     return m_band && m_band->cancel();
+}
+
+QString DBusInterface::GetButtons()
+{
+    return m_buttons ? m_buttons->toJson() : QStringLiteral("[]");
+}
+
+bool DBusInterface::SetButtonAction(int code, const QString &action)
+{
+    return m_buttons && m_buttons->setAction(code, action);
 }
 
 QString DBusInterface::GetHeartRateStrap()

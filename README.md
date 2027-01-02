@@ -700,7 +700,8 @@ connection after a bounded owner preflight. Timed wake events
 acquire a 60-second wake lock, and physical button wake emits the existing
 alarm `powerkey` feedback signal. A physical button press while the display
 is already on requests a verified native blank at once, even while an app holds
-a display lease, instead of another wake.
+a display lease, instead of another wake. The other buttons of a watch can
+open something instead; see [Buttons](#buttons).
 Touchscreen/pointer edges extend an already armed inactivity window while the
 display is on, but never wake a powered-off display.
 
@@ -1598,6 +1599,23 @@ request before an MCE display-on event can be reasserted off by committed Week
 policy. MCE display rebounds remain policy events; they do not synthesize a
 physical wake.
 
+### Buttons
+
+The power key always works the screen. What another button does is the wearer's
+choice, kept per key code in `buttons.json` in powerd's configuration
+directory. Powerd carries out `screen` (the same as the power key) and `none`
+(the press does not even wake the screen). With any other action it lights the
+screen, silences a ringing alarm like every physical press, and sends
+`ButtonPressed`; the shell opens the page or app. An action is up to 64
+characters of `a-z`, `0-9`, `.`, `_`, `:` and `-`. An empty one means the wearer
+has not chosen yet, and the shell then uses its default.
+
+`ButtonActions::assignable()` lists the key codes that can be assigned, now the
+stem keys 750 to 759. The bottom button of the OPPO Watch is 750. Other watches
+report volume or function keys for their extra buttons; those codes need adding
+there, but headsets and keyboards send the volume keys too, so they must be
+limited to the watch's own input device.
+
 Permanent input errors and hangups retire the affected descriptor instead of
 spinning. An inotify device event triggers rediscovery; no periodic scan or
 idle wake is added, and the shutdown pipe remains active while inputs are absent.
@@ -1753,6 +1771,8 @@ Interface: `org.bolideos.powerd.ProfileManager`
 | `CancelPairPhone` | none | | Ends that at once. Only for the user `ceres` |
 | `GetPhoneSyncState` | none | JSON string | `{active, live, paused, airplane, pairing, starting, name, phone_known, apps, last_result, last_ms, last_synced_ms}`; `apps` are those that have completed a sync (`link` is SilentPulse, `microcore`); `live` is whether the user chose instant; `paused` is why [instant](#instant) waits: `airplane`, `bluetooth_off`, `low_battery`, `band` or `failed`, else empty; `starting` while Bluetooth comes up; `PhoneSyncChanged` follows it |
 | `BeginPhoneSync`, `FinishPhoneSync`, `HoldPhoneSync`, `SetPhoneSearch`, `RequestPhoneHealth`, `AcknowledgePhoneHealth` | see the XML | | For `bolide-syncd` only |
+| `GetButtons` | none | JSON string | The [buttons](#buttons) that can be assigned: `[{"code":750,"action":"today"}]`. An empty action was never chosen |
+| `SetButtonAction` | `code: int, action: string` | bool | Save what a button does; an empty action forgets the choice. False, without a change, for an unknown button or an invalid action |
 | `GetHeartRateStrap` | none | JSON string | The saved Bluetooth heart rate strap and its state; `{}` without the feature; see [Bluetooth heart rate strap](#bluetooth-heart-rate-strap) |
 | `SetHeartRateStrap` | `address: string, name: string` | bool | Save the strap to use in workouts and check it. An empty address forgets it. An invalid address returns false and changes nothing |
 | `CheckHeartRateStrap` | none | bool | Look for the saved strap for up to a minute and show its reading; false without a saved strap |
@@ -2046,6 +2066,8 @@ capacity remains unavailable.
 | `WorkoutStateChanged` | `stateJson: string` | Confirmed transition or five-second metric update. The five-second update has no `samples` or `recent_workouts` |
 | `BatteryLevelChanged` | `level, charging` | Battery level changes |
 | `BandScheduleChanged` | none | The BAND policy, or the state it publishes, changed (see below) |
+| `ButtonsChanged` | none | The assignable buttons or their actions changed |
+| `ButtonPressed` | `code: int, action: string, woke: bool` | A button with an action for the shell was pressed; `woke` is true when that press lit the screen |
 | `HeartRateStrapChanged` | none | The saved strap, its state, its reading or the outcome of a check changed |
 
 ## Building

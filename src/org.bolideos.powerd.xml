@@ -347,6 +347,15 @@
       <arg name="messageJson" type="s" direction="in"/>
       <arg name="accepted" type="b" direction="out"/>
     </method>
+    <!-- The buttons beside the power key. The JSON is in the README. -->
+    <method name="GetButtons">
+      <arg name="result" type="s" direction="out"/>
+    </method>
+    <method name="SetButtonAction">
+      <arg name="code" type="i" direction="in"/>
+      <arg name="action" type="s" direction="in"/>
+      <arg name="accepted" type="b" direction="out"/>
+    </method>
     <!-- Bluetooth chest strap for workouts. The JSON is in the README. -->
     <method name="GetHeartRateStrap">
       <arg name="result" type="s" direction="out"/>
@@ -373,6 +382,12 @@
     <signal name="BandScheduleChanged"/>
 
     <signal name="HeartRateStrapChanged"/>
+    <signal name="ButtonsChanged"/>
+    <signal name="ButtonPressed">
+      <arg name="code" type="i"/>
+      <arg name="action" type="s"/>
+      <arg name="woke" type="b"/>
+    </signal>
     <signal name="PhoneSyncChanged"/>
     <signal name="PhoneHealthChanged">
       <arg name="urgent" type="b"/>

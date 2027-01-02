@@ -36,6 +36,11 @@ public:
     bool handlePhysicalButtonInput(
         qint64 physicalInputMonotonicNs,
         qint64 lifecycleRequestMonotonicNs = 0);
+    // A button that opens something: lights a dark panel and keeps a lit one
+    // lit. Returns whether the panel has to be lit.
+    bool wakeForButton(
+        qint64 physicalInputMonotonicNs,
+        qint64 lifecycleRequestMonotonicNs = 0);
     void noteUserInteraction();
     // Pointer contact edges from the input thread. A stationary held finger
     // produces no events, so an active contact defers the inactivity blank.
