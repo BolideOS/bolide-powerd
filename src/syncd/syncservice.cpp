@@ -125,7 +125,8 @@ void SyncService::start(const PowerdClient::Terms &terms)
     SessionTracker::Timing timing = m_timing;
     if (isPairing()) {
         // powerd says when it is over.
-        timing.silenceMs = timing.afterCompletionMs = timing.limitMs;
+        timing.silenceMs = timing.afterCompletionMs = timing.capMs =
+            timing.limitMs;
         m_server.setAdvertisedName(QSysInfo::machineHostName());
     }
     m_tracker->setTiming(timing);

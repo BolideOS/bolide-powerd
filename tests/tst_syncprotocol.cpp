@@ -128,6 +128,7 @@ private slots:
     void testTrackerHardLimit();
     void testTrackerComingBackExtendsNothing_data();
     void testTrackerComingBackExtendsNothing();
+    void testTrackerWaitsForAnAppThatWasCutOff();
     void testTrackerLetsANewAppIn();
 
 private:
@@ -712,8 +713,9 @@ void TestSyncProtocol::testTrackerComingBackExtendsNothing_data()
     QTest::addColumn<bool>("otherStalls");
     QTest::addColumn<int>("atLeastMs");
     QTest::newRow("both are done") << true << false << 100;
-    QTest::newRow("the other never came") << false << false << 300;
-    QTest::newRow("the other went quiet") << false << true << 600;
+    // The phone could be bringing it each time.
+    QTest::newRow("the other never came") << false << false << 800;
+    QTest::newRow("the other went quiet") << false << true << 800;
 }
 
 void TestSyncProtocol::testTrackerComingBackExtendsNothing()
@@ -722,7 +724,7 @@ void TestSyncProtocol::testTrackerComingBackExtendsNothing()
     QFETCH(bool, otherStalls);
     QFETCH(int, atLeastMs);
     SessionTracker tracker({kLink, kMicrocore});
-    tracker.setTiming({600, 300, 100, 9000});
+    tracker.setTiming({600, 300, 100, 9000, 800});
     QSignalSpy finished(&tracker, &SessionTracker::finished);
     tracker.start();
     tracker.noteTraffic(kMicrocore);
@@ -748,6 +750,36 @@ void TestSyncProtocol::testTrackerComingBackExtendsNothing()
     QCOMPARE(finished.first().first().toString(),
              otherStalls ? QStringLiteral("incomplete")
                          : QStringLiteral("synced"));
+}
+
+// As on the watch, 50 times as fast: SilentPulse was done at 0 s, the link dropped
+// at 10.5 s and was back at 18 s, and 20 s was the end of it.
+void TestSyncProtocol::testTrackerWaitsForAnAppThatWasCutOff()
+{
+    SessionTracker tracker({kLink, kMicrocore});
+    tracker.setTiming({2400, 400, 60, 12000, 2400});
+    QSignalSpy finished(&tracker, &SessionTracker::finished);
+    tracker.start();
+    tracker.noteConnection();
+    tracker.noteTraffic(kMicrocore);
+    tracker.noteTraffic(kLink);
+    tracker.noteCompleted(kLink);
+    QTest::qWait(210);
+    tracker.noteDisconnection();
+    QTest::qWait(150);
+    tracker.noteConnection();
+    // Subscribing is not seen.
+    QTest::qWait(200);
+    QCOMPARE(finished.count(), 0);
+    tracker.noteTraffic(kMicrocore);
+    QTest::qWait(500);
+    QCOMPARE(finished.count(), 0);
+    tracker.noteCompleted(kMicrocore);
+    // Now nobody is missing.
+    tracker.noteDisconnection();
+    tracker.noteConnection();
+    QVERIFY(finished.wait(200));
+    QCOMPARE(finished.first().first().toString(), QStringLiteral("synced"));
 }
 
 // Only one app is known, and the other one has just been set up.

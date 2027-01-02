@@ -1395,9 +1395,11 @@ to the phone meanwhile.
 
 A sync ends 3 s after every app that has synced before is done (for `SyncNow`:
 both apps), 20 s after the last one when another may still come, after 2 minutes
-of silence, or after 10 minutes; `PairPhone` waits all of its 5 minutes. Once an
-app is done, a phone that connects again, or an app that starts over, extends
-nothing until it is done once more; what it began may be cut off. Its results are `synced`, `incomplete` (an app that began is not done),
+of silence, or after 10 minutes; `PairPhone` waits all of its 5 minutes. An app
+that is still missing gets its time again when the phone connects or its exchange is
+cut off, but the sync ends at most 2 minutes after the first app was done. Once all
+are done, a phone that connects again or an app that starts over extends nothing;
+what it began may be cut off. Its results are `synced`, `incomplete` (an app that began is not done),
 `no_phone` and `failed`.
 
 The first app finds the watch by either service UUID, under the watch's host
